@@ -21,6 +21,7 @@ clap = { workspace = true, features = ["derive"] }
 color-eyre = { workspace = true }
 controller_handler = { workspace = true }
 detection.workspace = true
+debug_marker = { workspace = true }
 fall_detection = { workspace = true }
 fall_down_state_receiver = { workspace = true }
 field_mark_association = { workspace = true }

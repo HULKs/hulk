@@ -269,6 +269,7 @@ async fn spawn_all(
     );
     join_set.spawn_on(button_event_handler::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(controller_handler::run_boxed(ctx.clone()), &motion_handle);
+    join_set.spawn_on(debug_marker::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(fall_detection::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(
         hardware_interface::run_boxed(ctx.clone(), booster_session.clone()),
