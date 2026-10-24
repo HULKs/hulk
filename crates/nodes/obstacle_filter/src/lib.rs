@@ -236,7 +236,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     let own_player_number = player_number_cache
                         .get_latest()
                         .map(|player_number| *player_number);
-                    let network_player_states = new_network_player_states(
+                    let network_player_states = take_new_network_player_states(
                         &player_states,
                         own_player_number,
                         &mut last_processed_player_state_times,
@@ -588,7 +588,7 @@ fn measured_object_positions(
     })
 }
 
-fn new_network_player_states(
+fn take_new_network_player_states(
     players: &Players<Option<TimeWrapper<PlayerState>>>,
     own_player_number: Option<PlayerNumber>,
     last_processed_player_state_times: &mut Players<Option<Time>>,
@@ -597,24 +597,23 @@ fn new_network_player_states(
         return Vec::new();
     };
 
-    players
-        .iter()
-        .filter_map(|(player_number, player_state)| {
-            let player_state = player_state.as_ref()?;
-            if last_processed_player_state_times[player_number]
-                .is_some_and(|last_processed| player_state.time <= last_processed)
-            {
-                return None;
-            }
-            last_processed_player_state_times[player_number] = Some(player_state.time);
+    let mut updates = Vec::new();
+    for (player_number, player_state) in players.iter() {
+        let Some(player_state) = player_state else {
+            continue;
+        };
+        if last_processed_player_state_times[player_number]
+            .is_some_and(|last_processed| player_state.time <= last_processed)
+        {
+            continue;
+        }
+        last_processed_player_state_times[player_number] = Some(player_state.time);
 
-            if player_number == own_player_number {
-                return None;
-            }
-
-            Some((player_state.time, player_state.inner))
-        })
-        .collect()
+        if player_number != own_player_number {
+            updates.push((player_state.time, player_state.inner));
+        }
+    }
+    updates
 }
 
 fn measured_player_position(
@@ -725,7 +724,7 @@ mod tests {
         };
         let mut last_processed_player_state_times = Players::new(None);
 
-        let entries = new_network_player_states(
+        let entries = take_new_network_player_states(
             &players,
             Some(PlayerNumber::Two),
             &mut last_processed_player_state_times,
@@ -743,7 +742,7 @@ mod tests {
             Some(Time::from_nanos(4))
         );
 
-        let repeated_entries = new_network_player_states(
+        let repeated_entries = take_new_network_player_states(
             &players,
             Some(PlayerNumber::Two),
             &mut last_processed_player_state_times,
@@ -763,7 +762,7 @@ mod tests {
             ..players.clone()
         };
 
-        let newer_entries = new_network_player_states(
+        let newer_entries = take_new_network_player_states(
             &updated_players,
             Some(PlayerNumber::Two),
             &mut last_processed_player_state_times,
