@@ -2330,7 +2330,6 @@ dependencies = [
  "booster",
  "color-eyre",
  "ros-z",
- "tracing",
  "types",
 ]
 
