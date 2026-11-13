@@ -233,7 +233,10 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             && !output.ball_percepts.is_empty()
         {
             sound_pub
-                .publish(&SpeakerRequest::PlaySound { sound: Sound::Ball })
+                .publish(
+                    node.clock().now(),
+                    &SpeakerRequest::PlaySound { sound: Sound::Ball },
+                )
                 .await?;
         }
         filter_state_pub

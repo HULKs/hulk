@@ -645,7 +645,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             )
         {
             sound_pub
-                .publish(&SpeakerRequest::PlaySound { sound })
+                .publish(node.clock().now(), &SpeakerRequest::PlaySound { sound })
                 .await?;
         }
     }

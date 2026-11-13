@@ -56,7 +56,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             && let Some(sound) = sound_for_buttons(&soundboard, &buttons)
         {
             sound_pub
-                .publish(&SpeakerRequest::PlaySound { sound })
+                .publish(node.clock().now(), &SpeakerRequest::PlaySound { sound })
                 .await?;
         }
     }

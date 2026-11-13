@@ -97,7 +97,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         walking_velocity_limits_pub
             .publish(node.clock().now(), &parameters.walking_velocity_limits)
             .await?;
-        soundboard_pub.publish(&parameters.soundboard).await?;
+        soundboard_pub
+            .publish(node.clock().now(), &parameters.soundboard)
+            .await?;
 
         parameters_receiver.changed().await?;
     }

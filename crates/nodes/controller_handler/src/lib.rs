@@ -61,7 +61,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             &mut emergency_button_was_pressed,
         ) {
             sound_pub
-                .publish(&SpeakerRequest::PlaySound { sound })
+                .publish(node.clock().now(), &SpeakerRequest::PlaySound { sound })
                 .await?;
         }
     }

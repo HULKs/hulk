@@ -86,7 +86,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 game_controller_filter.alert_if_multiple_game_controllers(&time, parameters)
         {
             sound_pub
-                .publish(&SpeakerRequest::PlaySound { sound })
+                .publish(node.clock().now(), &SpeakerRequest::PlaySound { sound })
                 .await?;
         }
 
