@@ -1,5 +1,6 @@
 pub mod alignment;
 pub mod ekf;
+pub mod ekf_tracking;
 pub mod heading;
 mod parameters;
 mod pose;
