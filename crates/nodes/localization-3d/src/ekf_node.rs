@@ -2,6 +2,7 @@ use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration
 
 use booster::ImuState;
 use color_eyre::{Result, eyre::eyre};
+use field_mark_association::{AssociationMap, FieldMarkAssociationParameters};
 use kinematics::robot_kinematics::RobotKinematics;
 use processor::Processor;
 use ros_z::{
@@ -14,11 +15,13 @@ use ros_z_streams::{CreateFutureMapBuilder, FutureMap, FutureQueueSubscriber, Fu
 use tokio::{sync::mpsc, task::JoinSet};
 use types::{
     camera_geometry::{CameraGeometry, camera_geometry_at},
+    field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     object_detection::{Object, RobocupObjectLabel},
     odometry::KinematicOdometryDelta,
     primary_state::PrimaryState,
     time_wrapper::TimeWrapper,
+    visual_localization::{GlobalLocalizationDebug, VisualLocalizationFrame},
     visual_odometry::VisualOdometer,
 };
 
@@ -104,6 +107,22 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
     settings.add_validation_hook(move |candidate| baseline.typed().validate_update(candidate))?;
     let startup = settings.snapshot();
     let startup = startup.typed();
+    // Match the final detections against the EKF state at exposure time.
+    let mut map = AssociationMap::default();
+    let association = ctx.create_node("field_mark_association").build().await?;
+    let association_settings = association
+        .bind_parameter_as::<FieldMarkAssociationParameters>("field_mark_association")?;
+    association_settings.add_validation_hook(FieldMarkAssociationParameters::validate)?;
+    let visual = association
+        .publisher::<TimeWrapper<VisualLocalizationFrame>>(
+            "field_mark_association/visual_localization",
+        )
+        .build()
+        .await?;
+    let debug = association
+        .publisher::<Option<GlobalLocalizationDebug>>("debug/global_localization")
+        .build()
+        .await?;
     let cameras = node
         .subscriber::<TimeWrapper<CameraGeometry>>("camera_geometry")
         .cache(startup.inputs.camera_cache)
@@ -115,6 +134,12 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         history: QosHistory::KeepLast(NonZeroUsize::MIN),
         ..Default::default()
     };
+    let field = node
+        .subscriber::<FieldDimensions>("field_dimensions")
+        .qos(latched)
+        .cache(startup.inputs.field_cache)
+        .build()
+        .await?;
     let primary = node
         .subscriber::<PrimaryState>("primary_state")
         .qos(latched)
@@ -173,9 +198,32 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         let p = config.typed();
         for (time, measurements) in batch.into_iter().flatten() {
             let now = node.clock().now();
-            processor.process(time, now, measurements, p, || {
-                camera_geometry_at(&cameras, time, p.timing.max_camera_gap)
-            });
+            let output = processor.process(
+                time,
+                now,
+                measurements,
+                p,
+                || camera_geometry_at(&cameras, time, p.timing.max_camera_gap),
+                |tracker, objects, camera| {
+                    let field = field.get_latest()?;
+                    let snapshot = association_settings.snapshot();
+                    let parameters = snapshot.typed();
+                    if now.abs_diff(time) > parameters.max_detection_age {
+                        return None;
+                    }
+                    Some(tokio::task::block_in_place(|| {
+                        processor::associate(tracker, &mut map, objects, camera, &field, parameters)
+                    }))
+                },
+            );
+            if let Some(output) = output {
+                if let Some(frame) = output.frame {
+                    visual.publish(association.clock().now(), &frame).await?;
+                }
+                debug
+                    .publish(association.clock().now(), &output.debug)
+                    .await?;
+            }
         }
         let estimate = processor.finish_batch(node.clock().now(), p);
         let tracker = &processor.tracker;

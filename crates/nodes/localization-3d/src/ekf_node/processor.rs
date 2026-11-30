@@ -1,14 +1,22 @@
 use std::time::Duration;
 
 use booster::ImuState;
+use field_mark_association::{
+    AssociationInput, AssociationMap, FieldMarkAssociationParameters, find_detected_visual_features,
+};
 use kinematics::robot_kinematics::RobotKinematics;
+use linear_algebra::Orientation3;
 use ros_z::time::Time;
 use types::{
-    camera_geometry::CameraGeometry, localization::LocalizationEstimate,
-    odometry::KinematicOdometryDelta, time_wrapper::TimeWrapper,
+    camera_geometry::CameraGeometry,
+    field_dimensions::FieldDimensions,
+    localization::{LocalizationEstimate, LocalizationState},
+    odometry::KinematicOdometryDelta,
+    time_wrapper::TimeWrapper,
+    visual_localization::{GlobalLocalizationDebug, VisualLocalizationFrame},
 };
 
-use super::Measurements;
+use super::{Detections, Measurements};
 use crate::{
     Localization3dParameters,
     ekf_tracking::{Motion, Tracking},
@@ -25,6 +33,12 @@ pub(super) struct Processor {
     last_foot: Option<Time>,
     latest_feet: Option<TimeWrapper<RobotKinematics>>,
     updated: bool,
+}
+
+#[derive(Default)]
+pub(super) struct VisualOutput {
+    pub frame: Option<TimeWrapper<VisualLocalizationFrame>>,
+    pub debug: Option<GlobalLocalizationDebug>,
 }
 
 impl Processor {
@@ -132,12 +146,13 @@ impl Processor {
         &mut self,
         time: Time,
         now: Time,
-        (imu, _objects, legs, vo, feet): Measurements,
+        (imu, objects, legs, vo, feet): Measurements,
         p: &Localization3dParameters,
         camera: impl FnOnce() -> Option<CameraGeometry>,
-    ) {
+        associate: impl FnOnce(&Tracking, Detections, CameraGeometry) -> Option<VisualOutput>,
+    ) -> Option<VisualOutput> {
         if !self.accept(time, now, p.tracking_timeout) {
-            return;
+            return None;
         }
         self.check_timeout(now, p);
         let imu = imu.filter(|imu| {
@@ -154,17 +169,29 @@ impl Processor {
         }
         self.advance(time, imu, p);
         self.observe_legs(time, legs);
-        let Some(motion) = &mut self.tracker.motion else {
-            return;
-        };
+        let motion = self.tracker.motion.as_mut()?;
+        let camera = (objects.is_some() || vo.is_some()).then(camera).flatten();
         if let Some(vo) = vo {
-            motion.filter.observe_visual_odometry(vo, camera());
+            motion.filter.observe_visual_odometry(vo, camera);
+        }
+        let mut output = objects.zip(camera).and_then(|(objects, camera)| {
+            self.tracker.refresh_heading(p);
+            associate(&self.tracker, objects, camera)
+        });
+        if let Some(frame) = output.as_mut().and_then(|output| output.frame.as_mut()) {
+            self.tracker.visual(&mut frame.inner, p);
         }
         self.updated = true;
-        if !motion.filter.finite() {
+        if self
+            .tracker
+            .motion
+            .as_ref()
+            .is_some_and(|motion| !motion.filter.finite())
+        {
             tracing::warn!("nonfinite EKF state; restarting local trajectory");
             self.restart_motion(time);
         }
+        output
     }
 
     pub fn finish_batch(
@@ -187,6 +214,52 @@ impl Processor {
     }
 }
 
+pub(super) fn associate(
+    tracker: &Tracking,
+    map: &mut AssociationMap,
+    objects: Detections,
+    camera: CameraGeometry,
+    field: &FieldDimensions,
+    parameters: &FieldMarkAssociationParameters,
+) -> VisualOutput {
+    let Some(motion) = &tracker.motion else {
+        return VisualOutput::default();
+    };
+    let status = &tracker.status;
+    let time = motion.filter.time();
+    let tracking = if status.state == LocalizationState::Tracking {
+        motion.filter.field_estimate()
+    } else {
+        None
+    };
+    let features = find_detected_visual_features(&objects);
+    let input = AssociationInput {
+        status,
+        attitude: Some(Orientation3::wrap(motion.attitude().inner.cast())),
+        tracking: tracking.as_ref(),
+        visual_features: &features,
+        robot_to_camera: camera.robot_to_camera,
+        camera_intrinsic: camera.intrinsics,
+        field_dimensions: field,
+        time,
+    };
+    let Some(result) = map.associate(input, parameters) else {
+        return VisualOutput::default();
+    };
+    let frame = VisualLocalizationFrame {
+        epoch: status.epoch,
+        generation: status.generation,
+        source: result.source,
+        robot_to_camera: camera.robot_to_camera,
+        camera_intrinsic: camera.intrinsics,
+        associations: result.associations,
+    };
+    VisualOutput {
+        frame: Some(TimeWrapper { time, inner: frame }),
+        debug: result.debug,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +276,7 @@ mod tests {
             inner: RobotKinematics::default(),
         });
         let inputs = (imu, None, None, None, feet);
-        processor.process(time, now, inputs, &parameters(), || None);
+        let _ = processor.process(time, now, inputs, &parameters(), || None, |_, _, _| None);
     }
 
     fn seeded() -> Processor {
@@ -271,5 +344,49 @@ mod tests {
             assert!(processor.finish_batch(deadline, &p).is_none());
             assert_eq!(processor.tracker.status.state, LocalizationState::LostTrack);
         }
+    }
+
+    #[test]
+    fn only_confirmed_acquisition_publishes_canonical_marks() -> Result<(), &'static str> {
+        let mut p = parameters();
+        let mut processor = Processor::new(ms(0));
+        let pose = nalgebra::Isometry3::translation(0.0, 0.0, 1.0);
+        processor.tracker.motion = Some(Motion::new(ms(0), ImuState::default(), pose, &p));
+        let mut raw = crate::test_support::image();
+        // Positive field x forces startup to choose the opposite field half.
+        for mark in &mut raw.associations {
+            mark.field_point.inner.x += 2.0;
+        }
+        let detections = || (None, Some(vec![]), None, None, None);
+        let camera = || Some(CameraGeometry::default());
+        for (time, state, sign) in [
+            (ms(1), LocalizationState::Startup, 1.0_f32),
+            (ms(2), LocalizationState::Tracking, -1.0),
+        ] {
+            let inner = raw.clone();
+            let frame = Some(TimeWrapper { time, inner });
+            let frame = processor
+                .process(time, time, detections(), &p, camera, |_, _, _| {
+                    Some(VisualOutput { frame, debug: None })
+                })
+                .and_then(|output| output.frame)
+                .ok_or("missing visual frame")?;
+            assert_eq!(processor.tracker.status.state, state);
+            assert_eq!(frame.inner.associations.len(), raw.associations.len());
+            for (published, original) in frame.inner.associations.iter().zip(&raw.associations) {
+                assert_eq!(published.detection, original.detection);
+                let expected = original.field_point.inner.coords * sign;
+                assert_eq!(published.field_point.inner.coords, expected);
+            }
+        }
+
+        p.max_heading_error *= 0.5;
+        let mut matcher_threshold = None;
+        let _ = processor.process(ms(3), ms(3), detections(), &p, camera, |tracker, _, _| {
+            matcher_threshold = tracker.status.heading.map(|h| h.max_error);
+            None
+        });
+        assert_eq!(matcher_threshold, Some(p.max_heading_error));
+        Ok(())
     }
 }
