@@ -1,12 +1,15 @@
+use std::ops::AddAssign;
+
 use crate::{alignment::valid_visual_frame, parameters::VisualParameters};
 use coordinate_systems::{Field, Robot};
 use linear_algebra::Isometry3 as Transform;
 use nalgebra::{
-    Cholesky, Const, Isometry3, Matrix2x3, Matrix3, Rotation2, SMatrix, Vector2, Vector3,
+    Cholesky, Const, Isometry3, Matrix2, Matrix2x3, Matrix3, Rotation2, SMatrix, Vector2, Vector3,
 };
 use types::visual_localization::{FieldMarkAssociation, VisualLocalizationFrame};
 
 use super::state::*;
+use super::{CHI_SQUARED_2D_99, Innovation};
 
 struct AlignmentFit {
     normal_factor: Cholesky<f64, Const<3>>,
@@ -157,5 +160,72 @@ impl State {
         self.covariance
             .fixed_view_mut::<3, 3>(ALIGNMENT, ALIGNMENT)
             .copy_from(&alignment_covariance);
+    }
+
+    pub(super) fn correct_alignment(
+        &mut self,
+        measurement_jacobian: SMatrix<f64, 2, DIM>,
+        residual: Vector2<f64>,
+        planar_map: SMatrix<f64, 3, DIM>,
+    ) -> Option<()> {
+        let noise = Matrix2::identity() * self.visual_feature_noise_variance;
+        let Innovation {
+            cross: state_innovation_cross,
+            covariance: innovation_covariance,
+            factor,
+        } = self.gated_innovation(measurement_jacobian, residual, noise, CHI_SQUARED_2D_99)?;
+        let planar_innovation_cross = planar_map * state_innovation_cross;
+        let gain = factor
+            .solve(&planar_innovation_cross.transpose())
+            .transpose();
+        let step = gain * residual;
+        if !step.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+
+        // Only the alignment rows have nonzero Kalman gain. The Joseph update changes their
+        // cross-covariance with Local while leaving the Local covariance intact.
+        let row_reduction = gain * state_innovation_cross.transpose();
+        let alignment_reduction = row_reduction.fixed_columns::<3>(ALIGNMENT);
+        let alignment_covariance = self.covariance.fixed_view::<3, 3>(ALIGNMENT, ALIGNMENT)
+            - alignment_reduction
+            - alignment_reduction.transpose()
+            + gain * innovation_covariance * gain.transpose();
+        self.covariance
+            .fixed_rows_mut::<3>(ALIGNMENT)
+            .add_assign(-row_reduction);
+        let local_alignment_cross = self
+            .covariance
+            .fixed_view::<3, ALIGNMENT>(ALIGNMENT, 0)
+            .transpose();
+        self.covariance
+            .fixed_view_mut::<ALIGNMENT, 3>(0, ALIGNMENT)
+            .copy_from(&local_alignment_cross);
+        self.covariance
+            .fixed_view_mut::<3, 3>(ALIGNMENT, ALIGNMENT)
+            .copy_from(&alignment_covariance.symmetric_part());
+        self.inject_alignment(step);
+        Some(())
+    }
+
+    /// Apply all marks to a copy so the caller can reject the whole exposure if any mark fails or
+    /// the tracking state disallows the update.
+    pub fn corrected_by_marks(
+        &self,
+        frame: &VisualLocalizationFrame,
+        visual: &VisualParameters,
+    ) -> Option<Self> {
+        if !valid_visual_frame(frame, visual) {
+            return None;
+        }
+        let camera = Projection::new(frame);
+        let mut trial = self.clone();
+        for mark in &frame.associations {
+            let (pose, pose_map) = trial.field_pose_map()?;
+            let (pose_jacobian, residual) = camera.mark_model(&pose, mark, visual)?;
+            let planar_map = Self::planar_correction_map(&pose, &pose_map)?;
+            trial.correct_alignment(pose_jacobian * pose_map, residual, planar_map)?;
+        }
+        Some(trial)
     }
 }

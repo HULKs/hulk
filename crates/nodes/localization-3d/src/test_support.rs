@@ -1,7 +1,11 @@
 use std::time::Duration;
 
-use linear_algebra::Vector3;
-use nalgebra::Vector2;
+use linear_algebra::{IntoTransform, Vector3, point};
+use nalgebra::{Isometry3, Vector2};
+use projection::intrinsic::Intrinsic;
+use types::visual_localization::{
+    FieldMarkAssociation, VisualAssociationSource, VisualLocalizationFrame,
+};
 
 use crate::{
     AccelerometerParameters, ImuBiasParameters, ImuParameters, InputParameters,
@@ -75,5 +79,22 @@ pub(crate) fn accelerometer() -> AccelerometerParameters {
         scale: nalgebra::Vector3::repeat(1.0),
         position: Vector3::zeros(),
         noise_density: 0.3,
+    }
+}
+
+pub(crate) fn image() -> VisualLocalizationFrame {
+    VisualLocalizationFrame {
+        epoch: 0,
+        generation: 0,
+        source: VisualAssociationSource::Global,
+        robot_to_camera: Isometry3::rotation(nalgebra::Vector3::x() * std::f32::consts::PI)
+            .framed_transform(),
+        camera_intrinsic: Intrinsic::new(Vector2::repeat(400.), point![320., 240.]),
+        associations: [(-0.5, -0.4), (0.5, -0.4), (0.5, 0.4), (-0.5, 0.4)]
+            .map(|(x, y)| FieldMarkAssociation {
+                detection: point![320. + 400. * x, 240. - 400. * y],
+                field_point: point![x, y, 0.],
+            })
+            .to_vec(),
     }
 }

@@ -2,9 +2,7 @@ use std::{ops::AddAssign, time::Duration};
 
 use coordinate_systems::{Field, Local, Robot};
 use linear_algebra::{Isometry2, Isometry3, Vector3};
-#[cfg(test)]
-use nalgebra::Vector2;
-use nalgebra::{Isometry3 as Pose, Matrix3, SMatrix, SVector, Vector6};
+use nalgebra::{Isometry3 as Pose, Matrix3, SMatrix, SVector, Vector2, Vector6};
 use ros_z::time::Time;
 use types::{camera_geometry::CameraGeometry, localization::PoseEstimate};
 
@@ -139,7 +137,7 @@ impl State {
     }
 
     /// Pose, velocity, biases and covariance all refer to this source time.
-    pub fn time(&self) -> Time {
+    pub(crate) fn time(&self) -> Time {
         self.time
     }
 
@@ -150,7 +148,6 @@ impl State {
         map
     }
 
-    #[cfg(test)]
     pub(crate) fn field_pose(&self) -> Option<Isometry3<Robot, Field, f64>> {
         Some(self.local_to_field?.to_3d() * self.robot_to_local)
     }
@@ -167,7 +164,6 @@ impl State {
 
     /// Map a state error to a left correction of Local → Field that produces the same change in
     /// the robot's field position and heading.
-    #[cfg(test)]
     pub(super) fn planar_correction_map(
         pose: &Pose<f64>,
         map: &SMatrix<f64, 6, DIM>,
@@ -196,7 +192,7 @@ impl State {
         })
     }
 
-    pub fn local_estimate(&self) -> PoseEstimate<Robot, Local> {
+    pub(crate) fn local_estimate(&self) -> PoseEstimate<Robot, Local> {
         let pose = self.robot_to_local;
         let map = lie::adjoint(&pose.inner.inverse()) * Self::local_pose_map();
         PoseEstimate {

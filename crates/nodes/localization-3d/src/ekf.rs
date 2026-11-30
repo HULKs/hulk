@@ -19,6 +19,7 @@ const CHI_SQUARED_6D_99: f64 = 16.81;
 
 struct Innovation<const M: usize> {
     cross: SMatrix<f64, DIM, M>,
+    covariance: SMatrix<f64, M, M>,
     factor: Cholesky<f64, Const<M>>,
 }
 
@@ -37,7 +38,11 @@ impl State {
         {
             return None;
         }
-        Some(Innovation { cross, factor })
+        Some(Innovation {
+            cross,
+            covariance,
+            factor,
+        })
     }
 
     fn correct<const M: usize>(
@@ -60,6 +65,8 @@ impl State {
         self.covariance = (self.covariance - gain * cross.transpose()).symmetric_part();
         self.inject(&step);
     }
+
+    pub const DIMENSION: usize = DIM;
 
     pub fn finite(&self) -> bool {
         let finite_pose = |pose: &nalgebra::Isometry3<f64>| {

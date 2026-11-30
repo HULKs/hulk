@@ -1,16 +1,16 @@
 use super::state::*;
-use crate::test_support::{accelerometer, parameters};
+use crate::test_support::{accelerometer, image, parameters};
 
+use super::alignment::Projection;
 use booster::ImuState;
 use linear_algebra::{IntoTransform, Isometry2, vector};
-use nalgebra::{Isometry3, SVector, Vector3};
+use nalgebra::{Isometry3, Matrix2, SMatrix, SVector, Vector2, Vector3};
 use ros_z::time::Time;
+use types::visual_odometry::VisualOdometryDelta;
 use types::{
     camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
     visual_odometry::VisualOdometer,
 };
-
-use types::visual_odometry::VisualOdometryDelta;
 
 fn ms(value: i64) -> Time {
     Time::from_nanos(value * 1_000_000)
@@ -106,34 +106,119 @@ fn check_held_transition(mut state: State) {
 }
 
 #[test]
-fn rotations_cross_pi_without_discontinuity() {
-    let mut s = filter(Isometry3::rotation(
-        Vector3::z() * (std::f64::consts::PI - 0.001),
+fn observation_jacobians_match_left_group_perturbations() {
+    fn check<const M: usize>(
+        s: &State,
+        model: impl Fn(&State) -> Option<(SMatrix<f64, M, DIM>, SVector<f64, M>)>,
+    ) {
+        let (analytic, _) = model(s).unwrap();
+        for axis in 0..DIM {
+            let residual = |epsilon| {
+                let mut shifted = s.clone();
+                let mut step = SVector::zeros();
+                step[axis] = epsilon;
+                shifted.inject(&step);
+                model(&shifted).unwrap().1
+            };
+            let numeric = (residual(-1e-6) - residual(1e-6)) / 2e-6;
+            assert!(
+                (numeric - analytic.column(axis)).amax() < 2e-6,
+                "observation column {axis}"
+            );
+        }
+    }
+    let previous = Isometry3::new(Vector3::new(1.2, -1.5, 0.9), Vector3::new(-0.2, 0.3, 1.3));
+    let mut s = filter(previous);
+    s.clone_pose_covariance(LEG);
+    s.clone_pose_covariance(CAMERA);
+    s.leg = Some((ms(0), s.robot_to_local));
+    s.camera = Some((ms(0), CameraGeometry::default(), s.robot_to_local));
+    let delta = Isometry3::new(
+        Vector3::new(0.2, -0.04, 0.05),
+        Vector3::new(0.05, 0.12, -0.2),
+    );
+    s.robot_to_local = (previous * delta).framed_transform();
+    let frame = image();
+    s.local_to_field = Some(linear_algebra::Isometry2::new(
+        linear_algebra::Vector2::zeros(),
+        0.1,
     ));
-    let before = s.robot_to_local.inner.rotation;
-    s.predict(
-        ms(10),
-        &ImuState {
-            angular_velocity: vector![0., 0., 0.2],
-            ..rest()
-        },
-        linear_algebra::Vector3::zeros(),
-    )
-    .unwrap();
-    assert!(s.robot_to_local.inner.rotation.scaled_axis().z < 0.);
-    assert!((s.robot_to_local.inner.rotation.angle_to(&before) - 0.002).abs() < 1e-9);
-    assert!(s.local_estimate().covariance.cholesky().is_some());
+    check(&s, |s| s.leg_model(Vector2::new(0.2, -0.04)));
+    check(&s, |s| {
+        s.camera_model(delta * Isometry3::rotation(Vector3::new(0.04, -0.06, 0.1)))
+    });
+    check(&s, |s| {
+        let (pose, map) = s.field_pose_map()?;
+        let (j, residual) = Projection::new(&frame).mark_model(
+            &pose,
+            &frame.associations[0],
+            &parameters().visual,
+        )?;
+        Some((j * map, residual))
+    });
 }
 
 #[test]
-fn height_uses_ground_contact_only_on_supported_intervals() {
-    let mut state = filter(Isometry3::translation(0., 0., 0.7));
-    let feet = [Vector3::new(0., 0.05, -0.5), Vector3::new(0., -0.05, -0.4)];
-    let before = state.robot_to_local;
-    state.observe_feet(feet, false);
-    assert_eq!(before, state.robot_to_local);
-    state.observe_feet(feet, true);
-    assert!((state.robot_to_local.inner.translation.z - 0.5).abs() < 0.001);
+fn projected_alignment_matches_robot_field_motion() {
+    let mut s = filter(Isometry3::new(
+        Vector3::new(2., -1., 0.5),
+        Vector3::new(0.2, -0.3, 0.7),
+    ));
+    s.local_to_field = Some(linear_algebra::Isometry2::wrap(
+        nalgebra::Isometry2::identity(),
+    ));
+    s.inject_alignment(Vector3::new(0.4, -1., 3.));
+    let (pose, field_map) = s.field_pose_map().unwrap();
+    let map = State::planar_correction_map(&pose, &field_map).unwrap();
+    for axis in 0..DIM {
+        let mut step = SVector::zeros();
+        step[axis] = 1e-6;
+        let mut full = s.clone();
+        full.inject(&step);
+        let mut planar = s.clone();
+        planar.inject_alignment(map * step);
+        let planar_pose = |state: &State| {
+            let field = state.field_pose().unwrap().inner;
+            Vector3::new(
+                field.rotation.euler_angles().2,
+                field.translation.x,
+                field.translation.y,
+            )
+        };
+        assert!(
+            (planar_pose(&full) - planar_pose(&planar)).amax() < 1e-11,
+            "axis {axis}"
+        );
+    }
+}
+
+#[test]
+fn projected_mark_covariance_matches_dense_joseph_update() {
+    let p = parameters();
+    let mut s = filter(Isometry3::translation(0., 0., 1.));
+    let frame = image();
+    s = s
+        .with_alignment(s.robot_to_local.inner.framed_transform(), &frame, &p.visual)
+        .unwrap();
+    s.clone_pose_covariance(LEG);
+    let (pose, map) = s.field_pose_map().unwrap();
+    let (j, _) = Projection::new(&frame)
+        .mark_model(&pose, &frame.associations[0], &p.visual)
+        .unwrap();
+    let h = j * map;
+    let planar = State::planar_correction_map(&pose, &map).unwrap();
+    let noise = Matrix2::identity() * s.visual_feature_noise_variance;
+    let cross = s.covariance * h.transpose();
+    let innovation = h * cross + noise;
+    let mut gain = SMatrix::<f64, DIM, 2>::zeros();
+    gain.fixed_rows_mut::<3>(ALIGNMENT)
+        .copy_from(&(planar * cross * innovation.try_inverse().unwrap()));
+    let remaining = Covariance::identity() - gain * h;
+    let expected =
+        remaining * s.covariance * remaining.transpose() + gain * noise * gain.transpose();
+    // With zero innovation the estimate stays fixed, so the tangent reset has no effect.
+    s.correct_alignment(h, Vector2::zeros(), planar).unwrap();
+    assert!((s.covariance - expected).amax() < 1e-12);
 }
 
 #[track_caller]
@@ -179,6 +264,37 @@ fn clone_covariance_and_interleaved_stream_gaps() {
     s.observe_visual_odometry(camera_sample(20, 15, 3, Isometry3::identity()), None);
     s.observe_visual_odometry(camera_sample(20, 15, 2, Isometry3::identity()), camera);
     assert!(s.camera.is_none());
+}
+
+#[test]
+fn rotations_cross_pi_without_discontinuity() {
+    let mut s = filter(Isometry3::rotation(
+        Vector3::z() * (std::f64::consts::PI - 0.001),
+    ));
+    let before = s.robot_to_local.inner.rotation;
+    s.predict(
+        ms(10),
+        &ImuState {
+            angular_velocity: vector![0., 0., 0.2],
+            ..rest()
+        },
+        linear_algebra::Vector3::zeros(),
+    )
+    .unwrap();
+    assert!(s.robot_to_local.inner.rotation.scaled_axis().z < 0.);
+    assert!((s.robot_to_local.inner.rotation.angle_to(&before) - 0.002).abs() < 1e-9);
+    assert!(s.local_estimate().covariance.cholesky().is_some());
+}
+
+#[test]
+fn height_uses_ground_contact_only_on_supported_intervals() {
+    let mut state = filter(Isometry3::translation(0., 0., 0.7));
+    let feet = [Vector3::new(0., 0.05, -0.5), Vector3::new(0., -0.05, -0.4)];
+    let before = state.robot_to_local;
+    state.observe_feet(feet, false);
+    assert_eq!(before, state.robot_to_local);
+    state.observe_feet(feet, true);
+    assert!((state.robot_to_local.inner.translation.z - 0.5).abs() < 0.001);
 }
 
 #[test]
@@ -232,38 +348,4 @@ fn relative_motion_observations_recover_injected_bias() {
         "{:?}",
         s.accelerometer_bias
     );
-}
-
-#[test]
-fn projected_alignment_matches_robot_field_motion() {
-    let mut s = filter(Isometry3::new(
-        Vector3::new(2., -1., 0.5),
-        Vector3::new(0.2, -0.3, 0.7),
-    ));
-    s.local_to_field = Some(linear_algebra::Isometry2::wrap(
-        nalgebra::Isometry2::identity(),
-    ));
-    s.inject_alignment(Vector3::new(0.4, -1., 3.));
-    let (pose, field_map) = s.field_pose_map().unwrap();
-    let map = State::planar_correction_map(&pose, &field_map).unwrap();
-    for axis in 0..DIM {
-        let mut step = SVector::zeros();
-        step[axis] = 1e-6;
-        let mut full = s.clone();
-        full.inject(&step);
-        let mut planar = s.clone();
-        planar.inject_alignment(map * step);
-        let planar_pose = |state: &State| {
-            let field = state.field_pose().unwrap().inner;
-            Vector3::new(
-                field.rotation.euler_angles().2,
-                field.translation.x,
-                field.translation.y,
-            )
-        };
-        assert!(
-            (planar_pose(&full) - planar_pose(&planar)).amax() < 1e-11,
-            "axis {axis}"
-        );
-    }
 }
