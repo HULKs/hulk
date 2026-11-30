@@ -16,6 +16,8 @@ use crate::{
     assignment::unique_assignment, features::FilteredDetection, map::LandmarkMap,
 };
 
+const MIN_TRIANGLE_DENOMINATOR: f32 = 1.0e-12;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Detection {
     pub id: usize,
@@ -313,6 +315,88 @@ impl<'a> Search<'a> {
             }
         }
     }
+
+    fn refine(&mut self, mut candidate: Candidate) -> Option<Candidate> {
+        for _ in 0..2 {
+            self.spend(GravityCamera::REFINEMENT_WORK_PER_OBSERVATION * candidate.pairs.len())?;
+            let observations = candidate
+                .pairs
+                .iter()
+                .map(|&(d, m)| {
+                    (
+                        self.map.landmarks[m].xy.inner.coords.cast::<f64>(),
+                        self.detections[d].pixel.inner.coords.cast::<f64>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let Some(pose) = self
+                .camera
+                .refine(candidate.pose, &observations, |pose| self.valid_pose(pose))
+            else {
+                break;
+            };
+            let next = self.score(pose)?;
+            if self.refinement_weakens_evidence(&candidate, &next) {
+                break;
+            }
+            let unchanged = next.pairs == candidate.pairs;
+            candidate = next;
+            if unchanged {
+                break;
+            }
+        }
+        Some(candidate)
+    }
+
+    // Keep the stronger score if refinement weakens a plausible partial match.
+    fn refinement_weakens_evidence(&self, current: &Candidate, next: &Candidate) -> bool {
+        self.admissible_rival(current)
+            && (!self.admissible_rival(next)
+                || next.score < current.score
+                || (self.consensus(current) && !self.consensus(next)))
+    }
+
+    fn consensus(&self, candidate: &Candidate) -> bool {
+        let config = self.config;
+        let minimum = minimum_inliers(self.observation_count, config);
+        candidate.pairs.len() >= minimum
+            && candidate.rms <= f64::from(config.max_rms_px)
+            && spread(
+                &candidate.pairs,
+                self.detections,
+                self.map,
+                candidate.pose.height,
+                config,
+            )
+    }
+
+    fn admissible_rival(&self, candidate: &Candidate) -> bool {
+        self.valid_pose(candidate.pose)
+            && candidate.pairs.len() >= 3
+            && candidate.rms <= f64::from(self.config.max_rms_px)
+    }
+
+    fn certify(&mut self, pose: GroundPose) -> Option<Candidate> {
+        self.predict(pose)?;
+        let n = self.detections.len();
+        let m = self.map.landmarks.len();
+        self.spend(n.checked_mul(n)?.checked_mul(n + 1)?)?;
+        let mut benefits = Array2::zeros((n, m + n));
+        for d in 0..n {
+            for l in 0..m {
+                if let Some(edge) = self.edge(d, l) {
+                    benefits[(d, l)] = edge.benefit as f32;
+                }
+            }
+        }
+        let pairs = unique_assignment(&mut benefits, m, self.config.score_ratio)?;
+        self.edges.clear();
+        for (d, m) in pairs {
+            self.edges.push(self.edge(d, m)?);
+        }
+        let winner = self.finish_candidate(pose);
+        self.consensus(&winner).then_some(winner)
+    }
 }
 
 fn class_penalty(
@@ -332,4 +416,55 @@ fn class_penalty(
     } else {
         None
     }
+}
+
+fn minimum_inliers(observations: usize, config: &GlobalAssociationConfig) -> usize {
+    if observations == 3 {
+        config.min_inliers
+    } else {
+        config
+            .min_inliers
+            .max(4)
+            .max((observations as f32 * config.min_inlier_fraction).ceil() as usize)
+    }
+}
+
+fn triangle_quality(mut points: [Vector2<f32>; 3]) -> f32 {
+    // Fix the subtraction order too, so rounding cannot depend on the pair order.
+    points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    let [a, b, c] = points;
+    let u = b - a;
+    let v = c - a;
+    // Average the two-edge denominator over all three choices of origin.
+    let scale = (u.norm_squared() + v.norm_squared() + (c - b).norm_squared()) * (2.0 / 3.0);
+    u.perp(&v).abs() / scale.max(MIN_TRIANGLE_DENOMINATOR)
+}
+
+fn spread(
+    pairs: &[(usize, usize)],
+    detections: &[Detection],
+    map: &LandmarkMap,
+    height: f64,
+    config: &GlobalAssociationConfig,
+) -> bool {
+    let n = pairs.len().min(config.seed_pool_size);
+    let long_enough = |edge: Vector2<f32>| {
+        f64::from(edge.norm()) * height >= f64::from(config.min_detection_baseline)
+    };
+    for a in 0..n {
+        for b in a + 1..n {
+            for c in b + 1..n {
+                let triple = [pairs[a], pairs[b], pairs[c]];
+                let [x, y, z] = triple.map(|(d, _)| detections[d].xy);
+                if [x - y, y - z, z - x].into_iter().all(long_enough)
+                    && triangle_quality([x, y, z]) > config.min_seed_quality
+                    && triangle_quality(triple.map(|(_, m)| map.landmarks[m].xy.inner.coords))
+                        > config.min_seed_quality
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

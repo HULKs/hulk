@@ -189,6 +189,9 @@ impl GravityCamera {
 
     const REFINEMENT_STEPS: usize = 8;
     const DAMPING_TRIALS: [f64; 4] = [1.0e-5, 1.0e-3, 0.1, 10.0];
+    // Budget for the initial residual, normal equations and all damping trials per step.
+    pub(crate) const REFINEMENT_WORK_PER_OBSERVATION: usize =
+        Self::REFINEMENT_STEPS * (2 + Self::DAMPING_TRIALS.len());
 
     /// Refine the seed with up to eight damped Gauss–Newton steps, each a 4×4 solve. Keep the
     /// current pose when a trial fails.
