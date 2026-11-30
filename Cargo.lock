@@ -5807,6 +5807,7 @@ dependencies = [
  "kinematics",
  "linear_algebra",
  "ros-z",
+ "ros-z-streams",
  "types",
 ]
 
