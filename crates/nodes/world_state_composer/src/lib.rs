@@ -5,7 +5,7 @@ use color_eyre::Result;
 
 use coordinate_systems::{Field, Ground};
 use hsl_network_messages::PlayerNumber;
-use linear_algebra::{Isometry2, Point2};
+use linear_algebra::Point2;
 use ros_z::{prelude::*, qos::QosDurability};
 use types::fall_detection::FallDetection;
 use types::{
@@ -39,10 +39,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let _ball_sub = node.subscriber::<BallState>("ball_state").build().await?;
     let _filtered_game_controller_state_sub = node
         .subscriber::<FilteredGameControllerState>("filtered_game_controller_state")
-        .build()
-        .await?;
-    let _ground_to_field_sub = node
-        .subscriber::<Isometry2<Ground, Field>>("ground_to_field")
         .build()
         .await?;
     let _hypothetical_ball_position_sub = node
