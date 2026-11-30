@@ -3,6 +3,9 @@ pub mod heading;
 mod parameters;
 mod pose;
 
+#[cfg(test)]
+mod test_support;
+
 pub use parameters::{
     AccelerometerParameters, ImuBiasParameters, ImuParameters, InputParameters,
     KinematicOdometryNoise, Localization3dParameters, ModelParameters, TimingParameters,
