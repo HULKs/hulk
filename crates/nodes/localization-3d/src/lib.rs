@@ -1,3 +1,4 @@
+pub mod ekf;
 pub mod heading;
 mod parameters;
 mod pose;
