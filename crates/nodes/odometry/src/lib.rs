@@ -11,6 +11,7 @@ use ros_z::prelude::*;
 use ros_z::time::Time;
 use ros_z_streams::CreateAnnouncingPublisher;
 use types::fall_detection::FallDetection;
+use types::odometry::KinematicOdometryDelta;
 use types::time_wrapper::TimeWrapper;
 
 mod estimator;
@@ -46,6 +47,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let mut estimator = OdometryEstimator::default();
+    let deltas = node
+        .announcing_publisher::<KinematicOdometryDelta>("odometry/kinematic_delta")
+        .await?;
     let mut imu_history = CacheInner::new(128);
 
     loop {
@@ -81,6 +85,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 .await?
                 .publish(&pose)
                 .await?;
+        }
+        if let Some(delta) = estimator.take_delta() {
+            deltas.announce(delta.time).await?.publish(&delta).await?;
         }
     }
 }

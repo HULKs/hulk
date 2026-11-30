@@ -9,8 +9,10 @@ use ros_z::{Message, time::Time};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use types::fall_detection::{FallDetection, Posture};
+use types::odometry::KinematicOdometryDelta;
 use types::time_wrapper::TimeWrapper;
 
+const DELTA_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const MAX_SAMPLE_GAP: Duration = Duration::from_millis(100);
 
 /// Parameters controlling contact-aware odometry integration.
@@ -57,6 +59,8 @@ pub struct OdometryEstimator {
     support_side: Option<SoleSide>,
     previous_contacts: Option<[Vector2<Robot>; 2]>,
     previous_double_support: bool,
+    pending_delta: Option<KinematicOdometryDelta>,
+    delta: Option<KinematicOdometryDelta>,
 }
 
 impl OdometryEstimator {
@@ -65,6 +69,7 @@ impl OdometryEstimator {
         input: EstimatorInput<'_>,
         parameters: &Parameters,
     ) -> Option<Pose2<Odometry>> {
+        self.delta = None;
         let Some(robot_kinematics) = input.robot_kinematics else {
             self.clear_contact_tracking();
             return None;
@@ -188,6 +193,16 @@ impl OdometryEstimator {
         let current_to_odometry = previous_to_odometry * current_to_previous;
         self.pose = pose_with_yaw(current_to_odometry.as_pose(), yaw);
 
+        let pending = self.pending_delta.get_or_insert(KinematicOdometryDelta {
+            previous_time: self.last_time?,
+            time,
+            current_to_previous: Isometry2::identity(),
+        });
+        pending.current_to_previous = pending.current_to_previous * current_to_previous;
+        pending.time = time;
+        if pending.time.duration_since(pending.previous_time) >= DELTA_INTERVAL {
+            self.delta = self.pending_delta.take();
+        }
         self.previous_contacts = Some(contacts);
         self.previous_double_support = double_support;
         self.last_yaw = Some(yaw);
@@ -197,9 +212,18 @@ impl OdometryEstimator {
     }
 
     fn clear_contact_tracking(&mut self) {
+        if let Some(delta) = self.pending_delta.take() {
+            self.delta = Some(delta);
+        }
         self.support_side = None;
         self.previous_contacts = None;
         self.last_yaw = None;
+    }
+
+    /// Take the batch from the latest update. If the estimator reset, return the motion it
+    /// accepted before the reset.
+    pub fn take_delta(&mut self) -> Option<KinematicOdometryDelta> {
+        self.delta.take()
     }
 
     fn anchor(
@@ -491,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_times_control_speed_limits_despite_imu_skew_and_duplicates() {
+    fn encoder_times_control_speed_limits_and_deltas_despite_imu_skew_and_duplicates() {
         let mut estimator = OdometryEstimator::default();
         let mut parameters = parameters();
         parameters.max_linear_speed = 0.5;
@@ -499,7 +523,7 @@ mod tests {
         let ready = upright();
         let mut update = |encoder_ms, imu_ms: i64, x| {
             let feet = sample(encoder_ms, kinematics(x, 0.0));
-            estimator.update(
+            let pose = estimator.update(
                 EstimatorInput {
                     time: Time::from_nanos(imu_ms * 1_000_000),
                     imu_state: &imu,
@@ -507,41 +531,172 @@ mod tests {
                     fall_detection: Some(&ready),
                 },
                 &parameters,
-            )
+            );
+            (pose, estimator.take_delta())
         };
 
-        update(1000, 1090, 0.0).unwrap();
+        assert!(update(1000, 1090, 0.0).1.is_none());
         // The encoder timestamps give 0.4 m/s. Using the IMU timestamps would double that speed.
-        let pose = update(1020, 1100, -0.008).unwrap();
-        assert!((pose.position().x() - 0.008).abs() < 1e-6);
-        assert!(update(1020, 1101, -0.008).is_none());
-        assert!(update(1000, 1102, 0.0).is_none());
-        let pose = update(1050, 1103, -0.02).unwrap();
-        assert!((pose.position().x() - 0.02).abs() < 1e-6);
+        let (pose, delta) = update(1020, 1100, -0.008);
+        assert!((pose.unwrap().position().x() - 0.008).abs() < 1e-6);
+        assert!(delta.is_none());
+        assert!(matches!(update(1020, 1101, -0.008), (None, None)));
+        assert!(matches!(update(1000, 1102, 0.0), (None, None)));
+
+        let (pose, delta) = update(1050, 1103, -0.02);
+        assert!((pose.unwrap().position().x() - 0.02).abs() < 1e-6);
+        let delta = delta.unwrap();
+        assert_eq!(delta.previous_time, Time::from_nanos(1_000_000_000));
+        assert_eq!(delta.time, Time::from_nanos(1_050_000_000));
+        assert!((delta.current_to_previous.translation().x() - 0.02).abs() < 1e-6);
 
         // A slow IMU trigger must not hide the 2 m/s measured by the encoders.
-        let pose = update(1060, 1153, -0.04).unwrap();
-        assert!((pose.position().x() - 0.02).abs() < 1e-6);
-        assert!(update(1060, 1154, -0.04).is_none());
+        let (pose, delta) = update(1060, 1153, -0.04);
+        assert!((pose.unwrap().position().x() - 0.02).abs() < 1e-6);
+        assert!(delta.is_none());
+        assert!(matches!(update(1060, 1154, -0.04), (None, None)));
     }
 
     #[test]
-    fn double_support_rejects_disagreement_and_resumes_from_the_new_anchor() {
+    fn reset_tails_compose_without_bridging_rejected_intervals() -> Result<(), &'static str> {
+        for reset in [
+            "support switch",
+            "missing kinematics",
+            "missing fall state",
+            "invalid attitude",
+            "sample gap",
+            "speed rejection",
+            "feet disagree",
+        ] {
+            let parameters = parameters();
+            let mut estimator = anchored_estimator(&parameters);
+            let ready = upright();
+            let reset_ms = if reset == "sample gap" { 1200 } else { 1020 };
+            let feet = |x, z, right_x| kinematics_with_heights(x, z, right_x, 0.0);
+            let mut update = |milliseconds, yaw, feet, valid: bool, state| {
+                let feet = sample(milliseconds, feet);
+                let pose = estimator.update(
+                    EstimatorInput {
+                        time: feet.time,
+                        imu_state: &imu(yaw),
+                        robot_kinematics: valid.then_some(&feet),
+                        fall_detection: state,
+                    },
+                    &parameters,
+                );
+                (pose, estimator.take_delta())
+            };
+            assert!(
+                update(1010, 0.02, feet(-0.01, 0.0, -0.01), true, Some(&ready))
+                    .1
+                    .is_none()
+            );
+            let height = if reset == "support switch" { 0.02 } else { 0.0 };
+            let yaw = if reset == "invalid attitude" {
+                f32::NAN
+            } else {
+                0.02
+            };
+            let right_x = if reset == "feet disagree" { -0.01 } else { 0.5 };
+            let (_, tail) = update(
+                reset_ms,
+                yaw,
+                feet(0.5, height, right_x),
+                reset != "missing kinematics",
+                (reset != "missing fall state").then_some(&ready),
+            );
+            let tail = tail.ok_or("reset lost the accepted tail")?;
+            assert_eq!(tail.previous_time, Time::from_nanos(1_000_000_000));
+            assert_eq!(tail.time, Time::from_nanos(1_010_000_000));
+            assert!(tail.current_to_previous.translation().coords().norm() > 0.0);
+            let (_, delta) = update(
+                reset_ms + 10,
+                0.02,
+                feet(0.5, height, right_x),
+                true,
+                Some(&ready),
+            );
+            assert!(
+                delta.is_none(),
+                "{reset}: reset must not produce a measurement"
+            );
+            let (pose, delta) = update(
+                reset_ms + 60,
+                0.03,
+                feet(0.49, height, right_x - 0.01),
+                true,
+                Some(&ready),
+            );
+            let delta = delta.ok_or("resumed interval missing")?;
+            assert!(delta.previous_time >= Time::from_nanos(reset_ms * 1_000_000));
+            assert_eq!(delta.time, Time::from_nanos((reset_ms + 60) * 1_000_000));
+            let composed = tail.current_to_previous * delta.current_to_previous;
+            let pose = pose.ok_or("resumed pose missing")?;
+            assert!(
+                (composed.translation().inner - pose.position().inner).norm() < 1e-6,
+                "{reset}"
+            );
+            assert!(
+                (composed.inner.rotation.angle() - pose.orientation().angle()).abs() < 1e-6,
+                "{reset}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn measured_stops_in_double_support_are_distinct_from_rejected_intervals() {
         let mut estimator = OdometryEstimator::default();
         let parameters = parameters();
         let imu = imu(0.0);
         let ready = upright();
-        let mut update = |time, left, right| {
-            let feet = sample(time, kinematics_with_heights(left, 0.0, right, 0.0));
-            estimator
-                .update(input(&imu, &feet, Some(&ready)), &parameters)
-                .unwrap()
-                .position()
-                .x()
-        };
-        assert!(update(1000, 0.0, 0.0).abs() < 1e-6);
-        assert!((update(1050, -0.02, -0.02) - 0.02).abs() < 1e-6);
-        assert!((update(1100, -0.10, -0.02) - 0.02).abs() < 1e-6);
-        assert!((update(1150, -0.12, -0.04) - 0.04).abs() < 1e-6);
+        let fallen = fallen();
+        let mut update =
+            |milliseconds: i64, x, right_x, height, valid: bool, state: &FallDetection| {
+                let feet = sample(
+                    milliseconds,
+                    kinematics_with_heights(x, height, right_x, 0.0),
+                );
+                estimator.update(
+                    EstimatorInput {
+                        time: Time::from_nanos(milliseconds * 1_000_000),
+                        imu_state: &imu,
+                        robot_kinematics: valid.then_some(&feet),
+                        fall_detection: Some(state),
+                    },
+                    &parameters,
+                );
+                estimator.take_delta()
+            };
+        assert!(update(1000, 0.0, 0.0, -0.02, true, &ready).is_none());
+        let walking = update(1050, -0.02, 0.0, -0.02, true, &ready).unwrap();
+        assert!((walking.current_to_previous.translation().x() - 0.02).abs() < 1e-6);
+        let stopped = update(1100, -0.02, 0.0, 0.0, true, &ready).unwrap();
+        assert!(stopped.current_to_previous.translation().coords().norm() < 1e-6);
+        assert!(update(1150, -0.02, 0.0, 0.0, true, &ready).is_some());
+        // During double support, reject motion if the feet disagree.
+        assert!(update(1200, -0.1, 0.0, 0.0, true, &ready).is_none());
+        // Switching feet sets a new reference. It tells us nothing about the distance travelled.
+        assert!(update(1250, -0.1, 0.0, 0.02, true, &ready).is_none());
+        assert!(update(1300, -0.1, -5.0, 0.02, true, &ready).is_none());
+        assert!(update(1350, -0.1, -5.0, 0.02, false, &ready).is_none());
+        assert!(update(1400, -0.1, -5.0, 0.02, true, &ready).is_none());
+        assert!(update(1450, -0.1, -5.0, 0.02, true, &fallen).is_none());
+        assert!(update(1500, -0.1, -5.0, 0.02, true, &ready).is_none());
+        assert!(update(1500, -0.1, -5.0, 0.02, true, &ready).is_none());
+        assert!(update(1550, -0.1, -5.0, 0.02, true, &ready).is_some());
+        assert!(update(1800, -0.1, -5.0, 0.02, true, &ready).is_none());
+        let resumed = update(1850, -0.1, -5.0, 0.02, true, &ready).unwrap();
+        assert_eq!(resumed.previous_time, Time::from_nanos(1_800_000_000));
+        assert!(update(1860, -0.1, -5.0, 0.02, true, &ready).is_none());
+        let tail = update(1870, -0.1, -5.0, 0.02, false, &ready);
+        assert!(
+            matches!(tail, Some(delta) if delta.previous_time == Time::from_nanos(1_850_000_000)
+            && delta.time == Time::from_nanos(1_860_000_000)
+            && delta.current_to_previous == Isometry2::identity())
+        );
+        assert!(update(1880, -0.1, -5.0, 0.02, true, &ready).is_none());
+        let resumed = update(1930, -0.1, -5.0, 0.02, true, &ready).unwrap();
+        assert_eq!(resumed.previous_time, Time::from_nanos(1_880_000_000));
     }
 }
