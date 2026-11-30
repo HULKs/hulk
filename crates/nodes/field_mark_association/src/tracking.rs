@@ -71,6 +71,205 @@ fn covariance_floor(
     current_covariance
 }
 
+fn prediction_log_likelihoods(
+    detections: &[FilteredDetection],
+    map: &LandmarkMap,
+    predictions: &[Option<Prediction>],
+    mahalanobis_gate: f32,
+) -> Option<Array2<f32>> {
+    let n = detections.len();
+    let m = map.landmarks.len();
+    // After normalization the extra n columns let detections go unmatched at zero benefit.
+    let mut log_likelihoods = Array2::from_elem((n, m + n), f32::NEG_INFINITY);
+    for (landmark, prediction) in predictions.iter().enumerate() {
+        let Some(prediction) = prediction else {
+            continue;
+        };
+        let cholesky = prediction.covariance.cholesky()?;
+        let log_determinant = 2.0 * cholesky.l().diagonal().iter().map(|x| x.ln()).sum::<f64>();
+        let information = cholesky.inverse();
+        for (row, (_, _, detection)) in detections
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, class, _))| *class == map.landmarks[landmark].class)
+        {
+            let error = (prediction.pixel - detection.pixel).inner.cast::<f64>();
+            let mahalanobis = error.dot(&(information * error));
+            // Score distant alternatives before applying the output distance limit.
+            if (0.0..f64::from(mahalanobis_gate)).contains(&mahalanobis) {
+                log_likelihoods[(row, landmark)] = (-0.5 * (mahalanobis + log_determinant)) as f32;
+            }
+        }
+    }
+    Some(log_likelihoods)
+}
+
+fn joint_assignment<const D: usize>(
+    detections: &[FilteredDetection],
+    predictions: &[Option<Prediction>],
+    gated: &Array2<f32>,
+    noise: &PredictionNoise,
+    parameters: &FieldMarkAssociationParameters,
+) -> Option<Vec<(usize, usize)>> {
+    let n = detections.len();
+    debug_assert_eq!(D, 2 * n);
+    if detections
+        .iter()
+        .any(|(_, _, detection)| detection.confidence == 0.0)
+    {
+        return None;
+    }
+    let candidates = (0..n)
+        .map(|row| {
+            (0..predictions.len())
+                .filter(|&column| gated[(row, column)].is_finite())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    if candidates.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let mut best = None;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut rival_score = f64::NEG_INFINITY;
+    let mut best_error = f64::INFINITY;
+    let mut remaining_work = parameters.global_localizer.max_work;
+    let mut columns = [0; 5];
+    let mut next_candidate_index = [0; 5];
+    let mut depth = 0;
+    // Only columns[..depth] and the matching covariance block belong to this path. Each level
+    // remembers which candidate to try next when we backtrack.
+    let mut covariance = SMatrix::<f64, D, D>::zeros();
+    let mut error = SVector::<f64, D>::zeros();
+    // Count every step of the depth-first search, including attempts to reuse an ID.
+    // Each complete assignment costs one solve (at most 10×10). If the budget runs out,
+    // reject the frame even if we already found a match.
+    loop {
+        if next_candidate_index[depth] == candidates[depth].len() {
+            if depth == 0 {
+                break;
+            }
+            next_candidate_index[depth] = 0;
+            depth -= 1;
+            continue;
+        }
+        remaining_work = remaining_work.checked_sub(1)?;
+        let column = candidates[depth][next_candidate_index[depth]];
+        next_candidate_index[depth] += 1;
+        if columns[..depth].contains(&column) {
+            continue;
+        }
+        columns[depth] = column;
+        let prediction = predictions[column]?;
+        let projected_covariance = prediction.jacobian * noise.pose;
+        // Backtracking preserves the covariance of the shared prefix. Fill just the new row and
+        // column using C_ij = J_i (P + Q) J_j^T and add pixel noise on the diagonal blocks. We
+        // still score every distinct assignment that passes the gates.
+        for (row, &other) in columns[..depth].iter().enumerate() {
+            let other = predictions[other]?;
+            let block = projected_covariance * other.jacobian.transpose();
+            covariance
+                .fixed_view_mut::<2, 2>(2 * depth, 2 * row)
+                .copy_from(&block);
+            covariance
+                .fixed_view_mut::<2, 2>(2 * row, 2 * depth)
+                .copy_from(&block.transpose());
+        }
+        covariance
+            .fixed_view_mut::<2, 2>(2 * depth, 2 * depth)
+            .copy_from(&prediction.covariance);
+        error.fixed_rows_mut::<2>(2 * depth).copy_from(
+            &(prediction.pixel - detections[depth].2.pixel)
+                .inner
+                .cast::<f64>(),
+        );
+        if depth + 1 < n {
+            depth += 1;
+            continue;
+        }
+        // Use f64 so the pixel noise floor survives cancellation between large shared errors.
+        // If we can't score an alternative, we can't rule it out.
+        let cholesky = covariance.cholesky()?;
+        let mahalanobis = error.dot(&cholesky.solve(&error));
+        let log_determinant = 2.0 * cholesky.l().diagonal().iter().map(|x| x.ln()).sum::<f64>();
+        let score = -0.5 * (mahalanobis + log_determinant);
+        if !score.is_finite() || mahalanobis < 0.0 {
+            return None;
+        }
+        // Confidence and the Gaussian normalizer cancel when comparing full assignments.
+        if score > best_score {
+            rival_score = best_score;
+            best_score = score;
+            best_error = mahalanobis;
+            best = Some(columns);
+        } else {
+            rival_score = rival_score.max(score);
+        }
+    }
+    let best = best?;
+    // Also check the full 2n-dimensional residual at the 2D gate's tail probability. Leave the
+    // individual gates and candidate scores unchanged.
+    let joint_gate = joint_mahalanobis_gate(parameters.global_localizer.mahalanobis_gate, n);
+    if best_error >= joint_gate
+        || best_score - rival_score <= f64::from(parameters.tracking.score_ratio).ln()
+    {
+        return None;
+    }
+    Some(best[..n].iter().copied().enumerate().collect())
+}
+
+fn joint_mahalanobis_gate(marginal_gate: f32, features: usize) -> f64 {
+    let gate = f64::from(marginal_gate);
+    debug_assert!((1..=5).contains(&features));
+    if features == 1 {
+        return gate;
+    }
+    // For two degrees of freedom, P(χ² > g) = exp(-g/2). With n marks we fit no parameters, so we
+    // use 2n degrees of freedom: log P(χ² > x) = -x/2 + ln(sum_{k=0}^{n-1} (x/2)^k/k!).
+    let log_tail = |x: f64| {
+        let half = x / 2.0;
+        if half < 1.0 {
+            // Near zero the terms above cancel. Compute the lower tail instead: CDF = exp(-x/2) *
+            // sum_{k=n}^{infinity} (x/2)^k/k!, then take log1p(-CDF).
+            let mut term = 1.0;
+            for k in 1..=features {
+                term *= half / k as f64;
+            }
+            let mut sum = term;
+            for k in features + 1..=features + 32 {
+                term *= half / k as f64;
+                sum += term;
+            }
+            (-(sum * (-half).exp())).ln_1p()
+        } else {
+            let mut term = 1.0;
+            let mut sum = term;
+            for k in 1..features {
+                term *= half / k as f64;
+                sum += term;
+            }
+            sum.ln() - half
+        }
+    };
+    let mut lower = gate;
+    // Laurent–Massart gives P(χ²(2n) > 2n + 2√(ng) + g) ≤ exp(-g/2).
+    // This bounds the search interval. Bisection finds the actual cutoff.
+    let mut upper = gate + 2.0 * (features as f64 * gate).sqrt() + 2.0 * features as f64;
+    for _ in 0..128 {
+        let midpoint = lower + (upper - lower) / 2.0;
+        if midpoint == lower || midpoint == upper {
+            break;
+        }
+        if log_tail(midpoint) > -gate / 2.0 {
+            lower = midpoint;
+        } else {
+            upper = midpoint;
+        }
+    }
+    // Round down so floating-point error cannot widen the gate.
+    lower
+}
+
 fn project_landmark(
     point_robot: Point3<Robot>,
     robot_to_camera: Isometry3<Robot, Camera>,
