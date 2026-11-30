@@ -20,6 +20,25 @@ struct PreviousPoint {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct RelativePose {
+    pub(crate) rotation: Mat3AF32,
+    pub(crate) translation: Vec3AF32,
+}
+
+impl From<&PnPResult> for RelativePose {
+    fn from(pose: &PnPResult) -> Self {
+        Self {
+            rotation: pose.rotation,
+            translation: pose.translation,
+        }
+    }
+}
+
+struct EvaluatedPose {
+    pose: RelativePose,
+}
+
+#[derive(Clone, Copy)]
 struct RightImageObservation {
     pixel: Vec2F32,
     disparity: f32,
@@ -80,6 +99,10 @@ impl OdometryScratch {
 
     pub fn diagnostics(&self) -> OdometryDiagnostics {
         self.diagnostics
+    }
+
+    pub fn reset_diagnostics(&mut self) {
+        self.diagnostics = OdometryDiagnostics::default();
     }
 }
 
@@ -209,7 +232,7 @@ pub fn estimate_previous_to_current(
     parameters: &StereoVisualOdometryPoseEstimationParameters,
     scratch: &mut OdometryScratch,
 ) -> Option<na::Isometry3<f32>> {
-    scratch.diagnostics = OdometryDiagnostics::default();
+    scratch.reset_diagnostics();
     scratch.correspondences.clear();
     fill_right_observations_by_left_index(current_points, scratch);
 
@@ -266,13 +289,18 @@ pub fn estimate_previous_to_current(
         &mut scratch.pnp_image_points,
     );
 
-    let pose = if let Some(pose) = estimate_outlier_free_pose(triangulator, parameters, scratch) {
-        pose
-    } else {
-        estimate_ransac_pose(triangulator, parameters, scratch)?
-    };
+    let pose = estimate_outlier_free_pose(triangulator, parameters, scratch)
+        .or_else(|| estimate_ransac_pose(triangulator, parameters, scratch))?;
 
-    Some(pnp_pose_to_isometry(&pose))
+    Some(pose_to_isometry(&pose.pose))
+}
+
+#[cfg(test)]
+fn identity_pose() -> RelativePose {
+    RelativePose {
+        rotation: Mat3AF32::IDENTITY,
+        translation: Vec3AF32::ZERO,
+    }
 }
 
 fn right_observation_weight(left_pixel: Vec2F32, observation: RightImageObservation) -> f32 {
@@ -298,20 +326,16 @@ fn estimate_outlier_free_pose(
     triangulator: &StereoTriangulator,
     parameters: &StereoVisualOdometryPoseEstimationParameters,
     scratch: &mut OdometryScratch,
-) -> Option<PnPResult> {
-    let pose = match solve_pnp(
+) -> Option<EvaluatedPose> {
+    let pose = solve_pnp(
         &scratch.pnp_world_points,
         &scratch.pnp_image_points,
         triangulator.intrinsics_f32(),
         None,
         PnPMethod::EPnPDefault,
-    ) {
-        Ok(pose) => pose,
-        Err(error) => {
-            tracing::trace!(?error, "all-correspondence PnP failed");
-            return None;
-        }
-    };
+    )
+    .inspect_err(|error| tracing::trace!(?error, "all-correspondence PnP failed"))
+    .ok()?;
 
     if !pose
         .reproj_rmse
@@ -320,16 +344,16 @@ fn estimate_outlier_free_pose(
         return None;
     }
 
-    scratch.diagnostics.used_outlier_free_pose = true;
     let mut diagnostics = scratch.diagnostics;
     let pose = refine_pose(
-        &pose,
+        &RelativePose::from(&pose),
         &scratch.correspondences,
         triangulator,
         parameters,
         true,
         &mut diagnostics,
     );
+    diagnostics.used_outlier_free_pose = pose.is_some();
     scratch.diagnostics = diagnostics;
     pose
 }
@@ -338,7 +362,7 @@ fn estimate_ransac_pose(
     triangulator: &StereoTriangulator,
     parameters: &StereoVisualOdometryPoseEstimationParameters,
     scratch: &mut OdometryScratch,
-) -> Option<PnPResult> {
+) -> Option<EvaluatedPose> {
     let params = RansacParams {
         max_iterations: parameters.ransac_max_iterations,
         reproj_threshold_px: parameters.ransac_reprojection_threshold_px,
@@ -346,24 +370,22 @@ fn estimate_ransac_pose(
         random_seed: None,
         refine: false,
     };
-    let result = match solve_pnp_ransac(
+    let result = solve_pnp_ransac(
         &scratch.pnp_world_points,
         &scratch.pnp_image_points,
         triangulator.intrinsics_f32(),
         None,
         PnPMethod::EPnPDefault,
         &params,
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            tracing::debug!(
-                ?error,
-                correspondences = scratch.correspondences.len(),
-                "left PnP RANSAC failed"
-            );
-            return None;
-        }
-    };
+    )
+    .inspect_err(|error| {
+        tracing::debug!(
+            ?error,
+            correspondences = scratch.correspondences.len(),
+            "left PnP RANSAC failed"
+        );
+    })
+    .ok()?;
 
     if result.inliers.len() < parameters.minimum_pnp_correspondences {
         return None;
@@ -373,7 +395,7 @@ fn estimate_ransac_pose(
     scratch.diagnostics.left_ransac_inliers = scratch.inlier_correspondences.len();
 
     let ransac_metrics = reprojection_metrics(
-        &result.pose,
+        &RelativePose::from(&result.pose),
         &scratch.inlier_correspondences,
         triangulator.intrinsics_f32(),
         triangulator.baseline(),
@@ -393,38 +415,31 @@ fn estimate_ransac_pose(
     .ok();
     let refit_metrics = refit_pose.as_ref().and_then(|pose| {
         reprojection_metrics(
-            pose,
+            &RelativePose::from(pose),
             &scratch.inlier_correspondences,
             triangulator.intrinsics_f32(),
             triangulator.baseline(),
         )
     });
 
-    if let (Some(refit_pose), Some(refit_metrics), Some(ransac_metrics)) =
-        (refit_pose.as_ref(), refit_metrics, ransac_metrics)
-        && refit_is_left_consistent(ransac_metrics, refit_metrics)
-    {
-        scratch.diagnostics.refit_used = true;
-        let mut diagnostics = scratch.diagnostics;
-        let pose = refine_pose(
-            refit_pose,
-            &scratch.inlier_correspondences,
-            triangulator,
-            parameters,
-            true,
-            &mut diagnostics,
-        );
-        scratch.diagnostics = diagnostics;
-        return pose;
-    }
+    let (initial_pose, allow_initial_fallback) =
+        if let Some(((refit_pose, refit_metrics), ransac_metrics)) =
+            refit_pose.as_ref().zip(refit_metrics).zip(ransac_metrics)
+            && refit_is_left_consistent(ransac_metrics, refit_metrics)
+        {
+            scratch.diagnostics.refit_used = true;
+            (refit_pose, true)
+        } else {
+            (&result.pose, false)
+        };
 
     let mut diagnostics = scratch.diagnostics;
     let pose = refine_pose(
-        &result.pose,
+        &RelativePose::from(initial_pose),
         &scratch.inlier_correspondences,
         triangulator,
         parameters,
-        false,
+        allow_initial_fallback,
         &mut diagnostics,
     );
     scratch.diagnostics = diagnostics;
@@ -433,24 +448,24 @@ fn estimate_ransac_pose(
 
 fn collect_left_inlier_correspondences(result: &PnPRansacResult, scratch: &mut OdometryScratch) {
     scratch.inlier_correspondences.clear();
-    for &index in &result.inliers {
-        if let Some(correspondence) = scratch.correspondences.get(index).copied() {
-            scratch.inlier_correspondences.push(correspondence);
-        }
-    }
+    scratch.inlier_correspondences.extend(
+        result
+            .inliers
+            .iter()
+            .filter_map(|&index| scratch.correspondences.get(index).copied()),
+    );
 }
 
 fn refine_pose(
-    initial_pose: &PnPResult,
+    initial_pose: &RelativePose,
     correspondences: &[PoseCorrespondence],
     triangulator: &StereoTriangulator,
     parameters: &StereoVisualOdometryPoseEstimationParameters,
     allow_initial_fallback: bool,
     diagnostics: &mut OdometryDiagnostics,
-) -> Option<PnPResult> {
+) -> Option<EvaluatedPose> {
     if correspondences.len() < parameters.minimum_pnp_correspondences {
-        return allow_initial_fallback
-            .then(|| pose_with_metrics(initial_pose, correspondences, triangulator))?;
+        return None;
     }
 
     let initial_metrics = reprojection_metrics(
@@ -459,7 +474,9 @@ fn refine_pose(
         triangulator.intrinsics_f32(),
         triangulator.baseline(),
     )?;
-    let initial_pose = with_stereo_rmse(initial_pose.clone(), initial_metrics);
+    let initial = EvaluatedPose {
+        pose: *initial_pose,
+    };
     diagnostics.lm_attempted = true;
     fill_diagnostics_before_lm(diagnostics, initial_metrics);
     let refined_pose = match refine_pose_lm_direct(
@@ -467,7 +484,7 @@ fn refine_pose(
         triangulator.intrinsics_f32(),
         triangulator.baseline(),
         parameters,
-        &initial_pose,
+        initial_pose,
     ) {
         Ok(refined_pose) => refined_pose,
         Err(error) => {
@@ -476,9 +493,15 @@ fn refine_pose(
                 correspondences = correspondences.len(),
                 "PnP LM refinement failed"
             );
-            return allow_initial_fallback.then_some(initial_pose);
+            return allow_initial_fallback.then_some(initial);
         }
     };
+    tracing::trace!(
+        iterations = refined_pose.iterations,
+        converged = refined_pose.converged,
+        "LM refinement finished"
+    );
+    let refined_pose = refined_pose.pose;
     let refined_metrics = reprojection_metrics(
         &refined_pose,
         correspondences,
@@ -486,36 +509,27 @@ fn refine_pose(
         triangulator.baseline(),
     );
 
-    match refined_metrics {
-        Some(refined_metrics)
-            if is_refinement_better(initial_metrics, refined_metrics)
-                && passes_soft_stereo_validation(
-                    refined_metrics,
-                    parameters.minimum_pnp_correspondences,
-                ) =>
-        {
-            diagnostics.lm_success = true;
+    if let Some(metrics) = refined_metrics {
+        let accepted = is_refinement_better(initial_metrics, metrics)
+            && passes_soft_stereo_validation(metrics, parameters.minimum_pnp_correspondences);
+        diagnostics.lm_success = true;
+        if accepted {
             diagnostics.lm_accepted = true;
-            fill_diagnostics_after_lm(diagnostics, refined_metrics);
-            fill_lm_delta(diagnostics, &initial_pose, &refined_pose);
-            Some(with_stereo_rmse(refined_pose, refined_metrics))
         }
-        refined_metrics => {
-            if let Some(refined_metrics) = refined_metrics {
-                diagnostics.lm_success = true;
-                fill_diagnostics_after_lm(diagnostics, refined_metrics);
-                fill_lm_delta(diagnostics, &initial_pose, &refined_pose);
-            }
-            tracing::debug!(
-                initial_left_rmse = initial_metrics.left_rmse(),
-                initial_stereo_rmse = initial_metrics.stereo_rmse(),
-                refined_left_rmse = refined_metrics.and_then(|metrics| metrics.left_rmse()),
-                refined_stereo_rmse = refined_metrics.and_then(|metrics| metrics.stereo_rmse()),
-                "stereo LM failed validation or worsened accepted reprojection metrics"
-            );
-            allow_initial_fallback.then_some(initial_pose)
+        fill_diagnostics_after_lm(diagnostics, metrics);
+        fill_lm_delta(diagnostics, initial_pose, &refined_pose);
+        if accepted {
+            return Some(EvaluatedPose { pose: refined_pose });
         }
     }
+    tracing::debug!(
+        initial_left_rmse = initial_metrics.left_rmse(),
+        initial_stereo_rmse = initial_metrics.stereo_rmse(),
+        refined_left_rmse = refined_metrics.and_then(|metrics| metrics.left_rmse()),
+        refined_stereo_rmse = refined_metrics.and_then(|metrics| metrics.stereo_rmse()),
+        "stereo LM failed validation or worsened accepted reprojection metrics"
+    );
+    allow_initial_fallback.then_some(initial)
 }
 
 fn disparity_weight(
@@ -529,22 +543,9 @@ fn disparity_weight(
     (disparity / parameters.full_weight_disparity_px).clamp(parameters.min_disparity_weight, 1.0)
 }
 
-fn pose_with_metrics(
-    pose: &PnPResult,
-    correspondences: &[PoseCorrespondence],
-    triangulator: &StereoTriangulator,
-) -> Option<PnPResult> {
-    let metrics = reprojection_metrics(
-        pose,
-        correspondences,
-        triangulator.intrinsics_f32(),
-        triangulator.baseline(),
-    )?;
-    Some(with_stereo_rmse(pose.clone(), metrics))
-}
-
+// Check the squared errors before applying the Huber weights used by LM.
 fn reprojection_metrics(
-    pose: &PnPResult,
+    pose: &RelativePose,
     correspondences: &[PoseCorrespondence],
     intrinsics: &Mat3AF32,
     baseline: f32,
@@ -597,11 +598,6 @@ fn reprojection_metrics(
     .then_some(metrics)
 }
 
-fn with_stereo_rmse(mut pose: PnPResult, metrics: ReprojectionMetrics) -> PnPResult {
-    pose.reproj_rmse = metrics.stereo_rmse();
-    pose
-}
-
 fn fill_diagnostics_before_lm(diagnostics: &mut OdometryDiagnostics, metrics: ReprojectionMetrics) {
     diagnostics.left_rmse_before_lm = metrics.left_rmse();
     diagnostics.right_rmse_before_lm = metrics.right_rmse();
@@ -614,11 +610,11 @@ fn fill_diagnostics_after_lm(diagnostics: &mut OdometryDiagnostics, metrics: Rep
 
 fn fill_lm_delta(
     diagnostics: &mut OdometryDiagnostics,
-    initial_pose: &PnPResult,
-    refined_pose: &PnPResult,
+    initial_pose: &RelativePose,
+    refined_pose: &RelativePose,
 ) {
-    let initial = pnp_pose_to_isometry(initial_pose);
-    let refined = pnp_pose_to_isometry(refined_pose);
+    let initial = pose_to_isometry(initial_pose);
+    let refined = pose_to_isometry(refined_pose);
     let delta = refined * initial.inverse();
     diagnostics.lm_delta_translation_m = Some(delta.translation.vector.norm());
     diagnostics.lm_delta_rotation_deg = Some(delta.rotation.angle().to_degrees());
@@ -674,7 +670,7 @@ fn is_refinement_better(initial: ReprojectionMetrics, refined: ReprojectionMetri
         && refined_left_rmse <= initial_left_rmse * MAX_LEFT_RMSE_REGRESSION_RATIO
 }
 
-fn pnp_pose_to_isometry(pose: &PnPResult) -> na::Isometry3<f32> {
+fn pose_to_isometry(pose: &RelativePose) -> na::Isometry3<f32> {
     let rotation = na::Rotation3::from_matrix_unchecked(matrix3_from_mat3a(&pose.rotation));
     na::Isometry3::from_parts(
         na::Translation3::new(pose.translation.x, pose.translation.y, pose.translation.z),
@@ -694,21 +690,6 @@ mod tests {
         )
     }
 
-    fn identity_pose(rmse: Option<f32>) -> PnPResult {
-        PnPResult {
-            rotation: Mat3AF32::from_cols(
-                Vec3AF32::new(1.0, 0.0, 0.0),
-                Vec3AF32::new(0.0, 1.0, 0.0),
-                Vec3AF32::new(0.0, 0.0, 1.0),
-            ),
-            translation: Vec3AF32::new(0.0, 0.0, 0.0),
-            rvec: Vec3AF32::new(0.0, 0.0, 0.0),
-            reproj_rmse: rmse,
-            num_iterations: None,
-            converged: None,
-        }
-    }
-
     fn correspondence(right_image_point: Option<Vec2F32>) -> PoseCorrespondence {
         PoseCorrespondence {
             world_point: Vec3AF32::new(0.0, 0.0, 10.0),
@@ -721,7 +702,7 @@ mod tests {
 
     #[test]
     fn metrics_mark_good_left_bad_right_correspondence_as_stereo_bad() {
-        let pose = identity_pose(None);
+        let pose = identity_pose();
         let correspondences = [correspondence(Some(Vec2F32::new(20.0, 0.0)))];
 
         let metrics = reprojection_metrics(&pose, &correspondences, &intrinsics(), 0.5)
@@ -734,7 +715,7 @@ mod tests {
 
     #[test]
     fn metrics_accept_matching_left_and_right_correspondence() {
-        let pose = identity_pose(None);
+        let pose = identity_pose();
         let correspondences = [correspondence(Some(Vec2F32::new(-5.0, 0.0)))];
 
         let metrics = reprojection_metrics(&pose, &correspondences, &intrinsics(), 0.5)
@@ -748,7 +729,7 @@ mod tests {
 
     #[test]
     fn metrics_are_left_only_when_right_observation_is_missing() {
-        let pose = identity_pose(None);
+        let pose = identity_pose();
         let correspondences = [correspondence(None)];
 
         let metrics = reprojection_metrics(&pose, &correspondences, &intrinsics(), 0.5)
