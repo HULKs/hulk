@@ -541,6 +541,148 @@ fn halfturn_equivalence_survives_center_landmarks_and_detection_reordering() {
     }
 }
 
+#[test]
+fn translated_triangle_orbits_are_rejected() {
+    let geometry = geometry();
+    let field = FieldDimensions {
+        penalty_area_length: FieldDimensions::SPL_2025.goal_box_area_length,
+        ..FieldDimensions::SPL_2025
+    };
+    // Shift by -(goal_box_width + penalty_box_width)/2 along the goal line. The second L,T,T
+    // triangle has the same side lengths and handedness as the first.
+    let features = project(
+        [
+            (
+                RobocupObjectLabel::LSpot,
+                field.goal_box_corner(Half::Opponent, Side::Left),
+            ),
+            (
+                RobocupObjectLabel::TSpot,
+                field.goal_box_goal_line_intersection(Half::Opponent, Side::Left),
+            ),
+            (
+                RobocupObjectLabel::TSpot,
+                field.penalty_box_goal_line_intersection(Half::Opponent, Side::Left),
+            ),
+        ],
+        &geometry,
+    );
+    let config = calibrated_parameters().global_localizer;
+    let mut input = input(&features, &geometry);
+    input.field_dimensions = &field;
+    assert!(associate_global_visual_features(global_input(input, &config)).is_none());
+}
+
+#[test]
+fn collinear_and_duplicate_seeds_do_not_certify() {
+    let geometry = geometry();
+    let field = FieldDimensions::SPL_2025;
+    let features = project(
+        [
+            (RobocupObjectLabel::XSpot, field.center()),
+            (RobocupObjectLabel::XSpot, field.x_crossing(Side::Left)),
+            (RobocupObjectLabel::XSpot, field.x_crossing(Side::Right)),
+        ],
+        &geometry,
+    );
+    assert!(
+        associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &global_config()
+        ))
+        .is_none()
+    );
+    let mut features = project(stationary_three(), &geometry);
+    features.goalposts[1] = features.goalposts[0];
+    assert!(
+        associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &global_config()
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn rich_frame_has_bounded_search_and_budget_exhaustion_rejects() {
+    let geometry = geometry();
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let features = project(map.landmarks.iter().map(|l| (l.class, l.xy)), &geometry);
+    let mut config = calibrated_parameters().global_localizer;
+    let result =
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len());
+    config.max_work = 1;
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+}
+
+#[test]
+fn tracking_keeps_opponent_half_prediction() {
+    let mut geometry = tracking_estimate(0.0001);
+    let features = project(stationary_three(), &geometry);
+    let mut map = crate::AssociationMap::default();
+    let parameters = parameters();
+    let frame = input(&features, &geometry);
+    let result = map.associate(frame, &parameters).unwrap();
+    assert_eq!(result.associations.len(), 3);
+    assert!(result.associations.iter().all(|a| a.field_point.x() > 0.0));
+
+    let goalposts = project(stationary_three().into_iter().take(2), &geometry);
+    let refreshed = map
+        .associate(input(&goalposts, &geometry), &parameters)
+        .unwrap();
+    assert_eq!(refreshed.associations.len(), 2);
+
+    let longer = FieldDimensions {
+        length: 12.0,
+        ..FieldDimensions::SPL_2025
+    };
+    assert!(
+        map.associate(
+            AssociationInput {
+                field_dimensions: &longer,
+                ..frame
+            },
+            &parameters
+        )
+        .is_none()
+    );
+    assert!(map.associate(frame, &parameters).is_some());
+    geometry.pose.inner.translation.x = f64::NAN;
+    assert!(
+        map.associate(input(&features, &geometry), &parameters)
+            .is_none()
+    );
+}
+
+#[test]
+fn tracking_covariance_widens_the_gate_but_not_the_distance_limit() {
+    for robot_x in [1.0, 2.0] {
+        let mut geometry = geometry();
+        geometry.pose.inner.translation.x = robot_x;
+        let features = project(stationary_three(), &geometry);
+        let mut parameters = calibrated_parameters();
+        // Generate the observations at the true pose, then shift the prior by 20 pixels.
+        geometry.pose.inner.translation.x += 20.0 * 0.55 / 500.0;
+        assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+        geometry.covariance = SMatrix::identity() * 0.001;
+        assert_eq!(
+            associate_visual_features(input(&features, &geometry), &parameters)
+                .unwrap()
+                .associations
+                .len(),
+            3,
+            "robot x {robot_x}"
+        );
+        parameters.tracking.max_pixel_distance = 19.0;
+        assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+    }
+}
+
 fn sparse_retained_covariance() -> Matrix6<f64> {
     // Diagonal covariance from the sparse simulator just before it lost tracking at 7.9 s.
     SMatrix::from_diagonal(&Vector6::new(
