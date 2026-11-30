@@ -93,6 +93,8 @@ pub enum Selection {
     Bracket { max_gap: Duration },
     /// All records in the inclusive interval `[at - before, at + after]`.
     Window { before: Duration, after: Duration },
+    /// Select the newest eligible record in the lookback window, including both endpoints.
+    LatestWithin { age: Duration },
 }
 
 impl Selection {
@@ -197,6 +199,20 @@ impl Source {
 
     pub fn exact(&self, at: Expr<Option<Time>>) -> Expr<Option<Sample>> {
         Expr::new(self.select(Selection::Exact, at).into_expr().node)
+    }
+
+    pub fn latest_within(
+        &self,
+        at: Expr<Option<Time>>,
+        age: Duration,
+        required: &[InputSpec],
+    ) -> Expr<Option<Sample>> {
+        Expr::new(
+            self.select(Selection::LatestWithin { age }, at)
+                .requiring(required.iter().cloned())
+                .into_expr()
+                .node,
+        )
     }
 }
 
@@ -795,25 +811,28 @@ fn selection_range(index: &dyn TimeIndex, cursor: Time, selection: &Selection) -
             range.end = Some(range.end.map_or(end, |old| old.min(end)));
         }
     };
-    match selection {
-        Selection::AtOrBefore { .. } | Selection::After { .. } => constrain(&Some),
-        Selection::Window { before, after } => {
-            constrain(&|time| Some(time.saturating_sub(*after)));
-            constrain(&|time| {
-                time.duration_since(Time::zero())
-                    .checked_add(*before)?
-                    .checked_add(Duration::from_nanos(1))
-                    .map(|d| Time::zero().saturating_add(d))
-            });
+    let (before, after) = match *selection {
+        Selection::AtOrBefore { .. } | Selection::After { .. } => {
+            constrain(&Some);
+            return range;
         }
-        _ => {
+        Selection::LatestWithin { age } => (age, Duration::ZERO),
+        Selection::Window { before, after } => (before, after),
+        Selection::Exact | Selection::Bracket { .. } => {
             return CursorRange {
                 start: cursor,
                 end: Some(cursor.saturating_add(Duration::from_nanos(1)))
                     .filter(|end| *end > cursor),
             };
         }
-    }
+    };
+    constrain(&|time| Some(time.saturating_sub(after)));
+    constrain(&|time| {
+        time.duration_since(Time::zero())
+            .checked_add(before)?
+            .checked_add(Duration::from_nanos(1))
+            .map(|d| Time::zero().saturating_add(d))
+    });
     range
 }
 
@@ -1054,14 +1073,13 @@ fn select_indices(
             false,
         ));
     }
-    if matches!(selection, Selection::Exact | Selection::Bracket { .. }) {
+    if let Selection::Bracket { max_gap } = selection {
         let before = find_eligible((0..upper).rev(), &mut eligible)?;
         if let Some(before) = before {
             if index.time(before) == at {
                 return Ok((vec![before], false));
             }
-            if let Selection::Bracket { max_gap } = selection
-                && let Some(after) = find_eligible(upper..index.len(), &mut eligible)?
+            if let Some(after) = find_eligible(upper..index.len(), &mut eligible)?
                 && index.time(after).duration_since(index.time(before)) <= *max_gap
             {
                 let end = index.partition_point(&|time| time <= index.time(after));
@@ -1074,6 +1092,12 @@ fn select_indices(
     }
     let (start, end, reverse, count) = match selection {
         Selection::AtOrBefore { count } => (0, upper, true, count.get()),
+        Selection::LatestWithin { age } => (
+            index.partition_point(&|time| time < at.saturating_sub(*age)),
+            upper,
+            true,
+            1,
+        ),
         Selection::After { count } => (upper, index.len(), false, count.get()),
         Selection::Window { before, after } => (
             index.partition_point(&|t| t < at.saturating_sub(*before)),
@@ -1160,7 +1184,7 @@ fn map_state<R, T>(
 fn single(node: &Node) -> bool {
     match node {
         Node::Select {
-            selection: Selection::Exact,
+            selection: Selection::Exact | Selection::LatestWithin { .. },
             ..
         } => true,
         Node::Select {
@@ -1262,6 +1286,12 @@ fn valid_selection(records: &[Sample], at: Time, selection: &Selection) -> bool 
             records.len() <= count.get() && records.iter().all(|r| r.record.time > at)
         }
         Selection::Exact => records.len() <= 1 && records.iter().all(|r| r.record.time == at),
+        Selection::LatestWithin { age } => {
+            records.len() <= 1
+                && records
+                    .iter()
+                    .all(|r| (at.saturating_sub(*age)..=at).contains(&r.record.time))
+        }
         Selection::Window { before, after } => records.iter().all(|r| {
             r.record.time >= at.saturating_sub(*before)
                 && r.record.time <= at.saturating_add(*after)
