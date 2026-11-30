@@ -10,10 +10,11 @@ use types::{
 use crate::{
     DetectedVisualFeatures, GlobalLocalizerParameters,
     features::{FilteredDetection, filter_detections},
+    global_association::solver,
     map::LandmarkMap,
 };
 
-pub struct PreparedAssociation {
+pub(crate) struct PreparedAssociation {
     pub map: LandmarkMap,
     pub detections: Vec<FilteredDetection>,
 }
@@ -55,4 +56,20 @@ pub struct AssociationResult {
     pub associations: Vec<FieldMarkAssociation>,
     pub source: VisualAssociationSource,
     pub debug: Option<GlobalLocalizationDebug>,
+}
+
+/// Generate poses from pairs of marks and refine them in image space. Without a trusted heading,
+/// crossing types must match exactly and the two field halves are indistinguishable. Return one
+/// of the two equivalent poses. Reject close scores, ambiguous matches at the chosen pose or an
+/// incomplete search due to the work limit. Sampling can still miss a competing pose.
+pub fn associate_global_visual_features(
+    input: GlobalAssociationInput<'_>,
+) -> Option<AssociationResult> {
+    input.parameters.validate().ok()?;
+    let prepared = PreparedAssociation::new(
+        input.visual_features,
+        input.field_dimensions,
+        *input.parameters,
+    )?;
+    solver::associate(input, &prepared)
 }

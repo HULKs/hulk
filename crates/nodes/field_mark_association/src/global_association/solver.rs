@@ -16,6 +16,11 @@ use crate::{
     assignment::unique_assignment, features::FilteredDetection, map::LandmarkMap,
 };
 
+const HYPOTHESES: usize = 128;
+const PROPOSALS: usize = HYPOTHESES * 16;
+const CANDIDATES: usize = 8;
+const MIN_PAIR_PIXELS: f32 = 20.0;
+const MIN_PAIR_DISTANCE: f32 = 1.0e-6;
 const MIN_TRIANGLE_DENOMINATOR: f32 = 1.0e-12;
 
 #[derive(Clone, Debug)]
@@ -467,4 +472,223 @@ fn spread(
         }
     }
     false
+}
+
+fn same_arrangement(candidate: &Candidate, other: &Candidate) -> bool {
+    const MAX_POSITION_DELTA_M: f64 = 0.4;
+    const MAX_YAW_DELTA_RAD: f64 = 0.12;
+    const MAX_HEIGHT_DELTA_M: f64 = 0.12;
+
+    if candidate.pairs == other.pairs {
+        return true;
+    }
+    let yaw = candidate.pose.yaw - other.pose.yaw;
+    (candidate.pose.position - other.pose.position).norm() <= MAX_POSITION_DELTA_M
+        && (candidate.pose.height - other.pose.height).abs() <= MAX_HEIGHT_DELTA_M
+        && yaw.sin().atan2(yaw.cos()).abs() <= MAX_YAW_DELTA_RAD
+        // The union must still be one-to-one, even for disjoint detection sets.
+        && candidate.pairs.iter().all(|&(d, m)| {
+            other.pairs.iter().all(|&(e, n)| (d == e) == (m == n))
+        })
+}
+
+fn keep(candidates: &mut Vec<Candidate>, candidate: Candidate) {
+    if candidate.pairs.len() < 3 {
+        return;
+    }
+    if let Some(index) = candidates
+        .iter()
+        .position(|other| same_arrangement(&candidate, other))
+    {
+        if candidates[index].score >= candidate.score {
+            return;
+        }
+        candidates.remove(index);
+    }
+    candidates.push(candidate);
+    candidates.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.pairs.cmp(&b.pairs))
+    });
+    candidates.truncate(CANDIDATES);
+}
+
+/// Sample deterministically within each frame, without shared RNG state or parallel workers.
+fn draw(state: &mut u64, limit: usize) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state as usize % limit
+}
+
+pub(crate) fn associate(
+    input: GlobalAssociationInput<'_>,
+    prepared: &PreparedAssociation,
+) -> Option<AssociationResult> {
+    if input.heading.is_some_and(|heading| !heading.is_valid()) {
+        return None;
+    }
+    let map = &prepared.map;
+    let observation_count = prepared.detections.len();
+    let rotation = camera_to_level(input)?;
+    let detections = project_detections(input, rotation, prepared);
+    let minimum = minimum_inliers(observation_count, input.parameters);
+    if detections.len() < minimum || map.landmarks.len() < minimum {
+        return None;
+    }
+    let mut search = Search::new(input, rotation, map, &detections, observation_count)?;
+    let candidates = generate_candidates(&mut search)?;
+    let winner = select_and_certify(&mut search, candidates)?;
+    Some(build_result(&mut search, winner))
+}
+
+fn weighted_pair_pool(search: &mut Search<'_>) -> Option<Vec<(f64, usize, usize)>> {
+    let map = search.map;
+    let detections = search.detections;
+    let mut pool = Vec::new();
+    let mut weight = 0.0;
+    for a in 0..detections.len() {
+        for b in a + 1..detections.len() {
+            search.spend(1)?;
+            let distance = (detections[a].pixel - detections[b].pixel).inner.norm();
+            if distance < MIN_PAIR_PIXELS {
+                continue;
+            }
+            weight += f64::from(
+                distance.min(200.0)
+                    * detections[a].confidence
+                    * detections[b].confidence
+                    * map.rarity_weight(detections[a].class)
+                    * map.rarity_weight(detections[b].class),
+            );
+            pool.push((weight, a, b));
+        }
+    }
+    (weight > 0.0).then_some(pool)
+}
+
+fn sample_hypothesis(
+    search: &Search<'_>,
+    pool: &[(f64, usize, usize)],
+    random: &mut u64,
+    visited: &mut HashSet<(usize, usize, usize, usize)>,
+) -> Option<GroundPose> {
+    let map = search.map;
+    let detections = search.detections;
+    let weight = pool.last()?.0;
+    let target = draw(random, 1_000_000) as f64 / 1_000_000.0 * weight;
+    let &(_, a, b) = &pool[pool
+        .partition_point(|&(w, _, _)| w < target)
+        .min(pool.len() - 1)];
+    let left = map.landmarks_for_class(detections[a].class);
+    let right = map.landmarks_for_class(detections[b].class);
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let m = left[draw(random, left.len())];
+    let n = right[draw(random, right.len())];
+    if m == n || !visited.insert((a, b, m, n)) {
+        return None;
+    }
+    let field = [
+        map.landmarks[m].xy.inner.coords.cast::<f64>(),
+        map.landmarks[n].xy.inner.coords.cast::<f64>(),
+    ];
+    if (field[0] - field[1]).norm() < f64::from(search.config.min_detection_baseline) {
+        return None;
+    }
+    let pose = GroundPose::from_pair(
+        [detections[a].xy.cast(), detections[b].xy.cast()],
+        field,
+        f64::from(MIN_PAIR_DISTANCE),
+    )?;
+    search.valid_pose(pose).then_some(pose)
+}
+
+fn generate_candidates(search: &mut Search<'_>) -> Option<Vec<Candidate>> {
+    let pool = weighted_pair_pool(search)?;
+    let detections = search.detections;
+    let mut random = detections.iter().fold(0x9e3779b97f4a7c15_u64, |state, d| {
+        state.rotate_left(7)
+            ^ u64::from(d.pixel.x().to_bits())
+            ^ (u64::from(d.pixel.y().to_bits()) << 32)
+    }) | 1;
+    let mut visited = HashSet::with_capacity(PROPOSALS);
+    let mut candidates = Vec::with_capacity(CANDIDATES + 1);
+    let mut hypotheses = 0;
+    for _ in 0..PROPOSALS {
+        if hypotheses == HYPOTHESES {
+            break;
+        }
+        search.spend(1)?;
+        let Some(pose) = sample_hypothesis(search, &pool, &mut random, &mut visited) else {
+            continue;
+        };
+        hypotheses += 1;
+        keep(&mut candidates, search.score(pose)?);
+    }
+    Some(candidates)
+}
+
+fn select_and_certify(search: &mut Search<'_>, candidates: Vec<Candidate>) -> Option<Candidate> {
+    let mut refined = Vec::with_capacity(CANDIDATES + 1);
+    let mut partial_rivals = Vec::new();
+    for candidate in candidates {
+        let candidate = search.refine(candidate)?;
+        if search.consensus(&candidate) {
+            keep(&mut refined, candidate);
+        } else if search.admissible_rival(&candidate) {
+            // Insufficient consensus cannot initialize, but can contradict a different arrangement.
+            keep(&mut partial_rivals, candidate);
+        }
+    }
+    let winner = refined.first()?;
+    if refined.iter().skip(1).chain(&partial_rivals).any(|rival| {
+        !same_arrangement(winner, rival)
+            && winner.score <= rival.score * f64::from(search.config.score_ratio)
+    }) {
+        return None;
+    }
+    // Exact assignment checks the winning pose only. RANSAC does not prove absence of unsampled poses.
+    search.certify(winner.pose)
+}
+
+fn pairwise_debug(search: &mut Search<'_>, winner: &Candidate) -> Option<GlobalLocalizationDebug> {
+    let association_count = winner.pairs.len();
+    let count = association_count.checked_mul(association_count.checked_sub(1)?)? / 2;
+    search.spend(count)?;
+    let map = search.map;
+    let detections = search.detections;
+    let mut squared = 0.0;
+    for (i, &(d, m)) in winner.pairs.iter().enumerate() {
+        for &(e, n) in &winner.pairs[..i] {
+            let distance =
+                f64::from((detections[d].xy - detections[e].xy).norm()) * winner.pose.height;
+            let metric = f64::from((map.landmarks[m].xy - map.landmarks[n].xy).inner.norm());
+            squared += (distance - metric).powi(2);
+        }
+    }
+    Some(GlobalLocalizationDebug {
+        association_count,
+        pairwise_distance_rms: (squared / count as f64).sqrt() as f32,
+    })
+}
+
+fn build_result(search: &mut Search<'_>, mut winner: Candidate) -> AssociationResult {
+    let map = search.map;
+    let detections = search.detections;
+    winner.pairs.sort_by_key(|&(d, _)| detections[d].id);
+    AssociationResult {
+        associations: winner
+            .pairs
+            .iter()
+            .map(|&(d, m)| FieldMarkAssociation {
+                detection: detections[d].pixel,
+                field_point: map.landmarks[m].xy.extend(0.0),
+            })
+            .collect(),
+        source: VisualAssociationSource::Global,
+        debug: pairwise_debug(search, &winner),
+    }
 }
