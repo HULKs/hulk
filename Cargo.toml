@@ -20,7 +20,6 @@ members = [
   "crates/kinematics",
   "crates/linear_algebra",
   "crates/linear_sum_assignment",
-  "crates/localization-factrs",
   "crates/microphones",
   "crates/nodes/active_vision",
   "crates/nodes/ball_filter",
@@ -151,7 +150,6 @@ egui_material_icons = { version = "0.9.0", default-features = false, features = 
 egui_plot = "0.38.0"
 egui_tiles = "0.18.0"
 enum-iterator = "2.1.0"
-env_logger = "0.11.8"
 event-listener = "5"
 fall_detection = { path = "crates/nodes/fall_detection" }
 fall_down_state_receiver = { path = "crates/nodes/fall_down_state_receiver" }
@@ -187,7 +185,6 @@ levenberg-marquardt = "0.15.0"
 linear_algebra = { path = "crates/linear_algebra" }
 linear_sum_assignment = { path = "crates/linear_sum_assignment" }
 localization-3d = { path = "crates/nodes/localization-3d" }
-localization-factrs = { path = "crates/localization-factrs" }
 log = "0.4.25"
 low_state_bridge = { path = "crates/nodes/low_state_bridge" }
 mcap = "0.25.0"
@@ -239,7 +236,6 @@ pyo3-async-runtimes = { version = "0.27.0", features = ["tokio-runtime"] }
 pyo3-log = "0.13.2"
 quote = "1.0.38"
 rand = "0.9.0"
-rand_chacha = { version = "0.9.0", features = ["serde"] }
 rand_distr = "0.5.0"
 regex = "1.11.1"
 repository = { path = "crates/repository" }
