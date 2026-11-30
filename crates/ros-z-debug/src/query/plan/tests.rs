@@ -280,6 +280,7 @@ fn frame_plan_matches_available_data_and_fixed_plan_preserves_missing_detections
     );
     assert!(matches!(&frames[0].inputs[1],State::Ready(records) if records.len()==2));
     assert!(matches!(&frames[0].inputs[2], State::Failed(_)));
+
     let fixed = images.latest(cursor()).attach(inputs).plan();
     let State::Ready(Value::Frames(frames)) = evaluate(&fixed, &data, 30).state else {
         panic!("frame")
@@ -292,6 +293,40 @@ fn frame_plan_matches_available_data_and_fixed_plan_preserves_missing_detections
         panic!("frame")
     };
     assert_eq!(frames[0].primary.record.time, Time::from_nanos(30));
+}
+
+#[test]
+fn latest_within_accepts_a_matching_image_at_the_lookback_limit() {
+    let objects = exact_input("/objects");
+    let camera = InputSpec {
+        source: source("/camera"),
+        selection: Selection::Bracket {
+            max_gap: Duration::from_nanos(6),
+        },
+    };
+    let query = source("/images")
+        .latest_within(
+            cursor(),
+            Duration::from_nanos(10),
+            &[objects.clone(), camera],
+        )
+        .attach([objects])
+        .plan();
+    let data: [(&str, &[i64]); 3] = [
+        ("/images", &[20, 28, 30]),
+        ("/objects", &[20, 28, 29]),
+        ("/camera", &[15, 21, 30]),
+    ];
+    let State::Ready(Value::Frames(frames)) = evaluate(&query, &data, 30).state else {
+        panic!("expected latest eligible exposure")
+    };
+    assert_eq!(frames[0].primary.record.time, Time::from_nanos(20));
+    assert!(
+        matches!(&frames[0].inputs[0], State::Ready(records) if records[0].record.time == Time::from_nanos(20))
+    );
+    assert!(
+        matches!(evaluate(&query, &data, 31).state, State::Ready(Value::Frames(frames)) if frames.is_empty())
+    );
 }
 
 #[test]
@@ -371,6 +406,9 @@ fn validity_ranges_preserve_real_plan_results_and_missing_input_diagnostics() {
         },
     ];
     let mut selections = vec![
+        Selection::LatestWithin {
+            age: Duration::from_nanos(10),
+        },
         Selection::AtOrBefore {
             count: NonZeroUsize::new(2).unwrap(),
         },
