@@ -219,7 +219,7 @@ pub fn estimate_previous_to_current(
     scratch.correspondences.clear();
     fill_right_observations_by_left_index(current_points, scratch);
 
-    for (previous_index, current_index, _score) in temporal_matches.left_to_right() {
+    for (previous_index, current_index) in temporal_matches.matched_pairs() {
         if !current_left.is_valid(current_index) {
             continue;
         }
