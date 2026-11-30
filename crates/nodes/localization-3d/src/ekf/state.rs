@@ -2,9 +2,7 @@ use std::{ops::AddAssign, time::Duration};
 
 use coordinate_systems::{Local, Robot};
 use linear_algebra::{Isometry3, Vector3};
-use nalgebra::SMatrix;
-#[cfg(test)]
-use nalgebra::{SVector, Vector6};
+use nalgebra::{SMatrix, SVector, Vector6};
 use ros_z::time::Time;
 use types::localization::PoseEstimate;
 
@@ -124,7 +122,6 @@ impl State {
     }
 
     /// Express the covariance in the tangent space of the updated estimate.
-    #[cfg(test)]
     fn reset<const N: usize>(&mut self, offset: usize, jacobian: SMatrix<f64, N, N>) {
         let rows = jacobian * self.covariance.fixed_rows::<N>(offset);
         self.covariance.fixed_rows_mut::<N>(offset).copy_from(&rows);
@@ -134,7 +131,6 @@ impl State {
             .copy_from(&cols);
     }
 
-    #[cfg(test)]
     pub(super) fn inject(&mut self, delta: &SVector<f64, DIM>) {
         let theta = delta.fixed_rows::<3>(ROTATION).into_owned();
         if delta.fixed_rows::<MOTION>(0).norm_squared() != 0.0 {

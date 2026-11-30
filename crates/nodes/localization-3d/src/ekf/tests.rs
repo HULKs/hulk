@@ -98,3 +98,14 @@ fn rotations_cross_pi_without_discontinuity() {
     assert!((s.robot_to_local.inner.rotation.angle_to(&before) - 0.002).abs() < 1e-9);
     assert!(s.local_estimate().covariance.cholesky().is_some());
 }
+
+#[test]
+fn height_uses_ground_contact_only_on_supported_intervals() {
+    let mut state = filter(Isometry3::translation(0., 0., 0.7));
+    let feet = [Vector3::new(0., 0.05, -0.5), Vector3::new(0., -0.05, -0.4)];
+    let before = state.robot_to_local;
+    state.observe_feet(feet, false);
+    assert_eq!(before, state.robot_to_local);
+    state.observe_feet(feet, true);
+    assert!((state.robot_to_local.inner.translation.z - 0.5).abs() < 0.001);
+}
