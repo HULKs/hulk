@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports)]
 use coordinate_systems::{Camera, Field, Robot};
 use linear_algebra::{Isometry3, Orientation2, Orientation3, Point2, Rotation2, Rotation3, point};
 use nalgebra::{
@@ -1080,4 +1079,89 @@ fn sparse_retained_covariance() -> Matrix6<f64> {
         0.9564871,
         0.9908409,
     ))
+}
+
+#[test]
+fn tracking_uses_raw_image_features_even_when_their_rays_reach_the_horizon() {
+    let mut geometry = geometry();
+    geometry.pose = Isometry3::from_translation(linear_algebra::vector![0.0, 0.0, 0.45]);
+    let robot_to_camera = Isometry3::<Robot, Camera>::wrap(nalgebra::Isometry3::rotation(vector![
+        0.0,
+        -std::f32::consts::FRAC_PI_2,
+        0.0
+    ]));
+    let observe = |field: Point2<Field>| {
+        let pixel = intrinsic().project(
+            (robot_to_camera
+                * Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast()).inverse()
+                * field.extend(0.0))
+            .coords(),
+        );
+        // A shared camera height error can explain the elevation residuals. The observed rays are
+        // horizontal, though, so they never hit the ground.
+        DetectedVisualFeature {
+            pixel: point![320.0, pixel.y()],
+            confidence: 0.95,
+        }
+    };
+    let mut features = DetectedVisualFeatures {
+        goalposts: vec![
+            observe(stationary_three()[0].1),
+            observe(stationary_three()[1].1),
+        ],
+        penalty_spots: vec![observe(stationary_three()[2].1)],
+        ..Default::default()
+    };
+    features.goalposts.push(DetectedVisualFeature {
+        pixel: point![f32::NAN, 0.0],
+        confidence: 1.0,
+    });
+    features.penalty_spots.push(DetectedVisualFeature {
+        pixel: point![10.0, 10.0],
+        confidence: f32::NAN,
+    });
+    geometry.covariance[(5, 5)] = 0.25_f64.powi(2);
+    let mut input = input(&features, &geometry);
+    input.robot_to_camera = robot_to_camera;
+    assert!(
+        solver::preprocess(global_input(input, &global_config()))
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    let result = associate_visual_features(input, &parameters()).unwrap();
+    assert_eq!(result.associations.len(), 3);
+    assert!(result.associations.iter().all(|a| a.field_point.x() > 0.0));
+    assert!(
+        result.debug.is_none(),
+        "pixel residuals must not be labeled as metric RMS"
+    );
+}
+
+#[test]
+fn tracking_filters_duplicates_but_rejects_input_and_retained_overflow() {
+    let geometry = tracking_estimate(0.0001);
+    let parameters = parameters();
+    let mut features = project(stationary_three(), &geometry);
+    let duplicate = features.goalposts[0];
+    features.goalposts.push(duplicate);
+    assert_eq!(
+        associate_visual_features(input(&features, &geometry), &parameters)
+            .unwrap()
+            .associations
+            .len(),
+        3
+    );
+    features.goalposts.extend(repeat_n(duplicate, 125));
+    assert_eq!(features.supported_feature_count(), 129);
+    assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+    let mut features = project(stationary_three(), &geometry);
+    features
+        .goalposts
+        .extend((0..30).map(|i| DetectedVisualFeature {
+            pixel: point![40000.0 + i as f32 * 10.0, 40000.0],
+            confidence: 0.95,
+        }));
+    assert_eq!(features.supported_feature_count(), 33);
+    assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
 }
