@@ -1,4 +1,4 @@
-use super::super::tests::RecordedStartup;
+use super::super::recordings::RecordedStartup;
 use super::*;
 use crate::test_support::global_config;
 use crate::{
@@ -80,7 +80,7 @@ fn recorded_epoch4_partial_rival_prevents_premature_bootstrap() {
     assert!(!same_arrangement(&full, &partial));
     assert!(partial.score > full.score * f64::from(config.score_ratio));
     assert!(partial.rms < full.rms);
-    let certified = search.certify(full.pose).unwrap();
+    let certified = search.certify(full).unwrap();
     search.remaining_work = 5; // Four matches require six pairwise comparisons.
     let result = build_result(&mut search, certified);
     assert_eq!(result.associations.len(), 4);
@@ -97,6 +97,50 @@ fn search<'a>(
 ) -> Search<'a> {
     let rotation = camera_to_level(input).unwrap();
     Search::new(input, rotation, map, detections, observation_count).unwrap()
+}
+
+#[test]
+fn exact_rematching_lifts_a_rival_above_the_ambiguity_cutoff() {
+    let frame = RecordedStartup::load();
+    let features = frame.features();
+    let config = GlobalAssociationConfig {
+        mahalanobis_gate: 10.0,
+        score_ratio: 1.2,
+        ..global_config()
+    };
+    let input = frame.input(&features, &config);
+    let map = LandmarkMap::new(input.field_dimensions);
+    let pixels = [1.0, -1.5, 10.0, 20.0];
+    let detections: [Detection; 4] = std::array::from_fn(|id| Detection {
+        id,
+        class: RobocupObjectLabel::GoalPost,
+        pixel: Point2::wrap(nalgebra::Point2::new(pixels[id], 0.0)),
+        confidence: 1.0,
+        xy: map.landmarks[id].xy.inner.coords,
+    });
+    let mut search = search(input, &map, &detections, detections.len());
+    let pose = GroundPose {
+        position: Vector2::zeros(),
+        yaw: 0.0,
+        height: 1.0,
+    };
+    let mut score = |xs: [f64; 4], precision: f64| {
+        for (slot, x) in search.predictions.iter_mut().zip(xs) {
+            *slot = Some(Prediction {
+                pixel: Vector2::new(x, 0.0),
+                information: Matrix2::identity() * precision,
+            });
+        }
+        search.score_predictions(pose, None).unwrap()
+    };
+    let winner = score(pixels.map(f64::from), 4.0);
+    let rival = score([0.0, 3.0, 10.0, 20.0], 1.0);
+    // Greedy takes 9 and strands detection 1. Rematching earns 6 + 7.75 instead.
+    let weight = f64::from(map.rarity_weight(RobocupObjectLabel::GoalPost));
+    let cutoff = winner.score / f64::from(config.score_ratio);
+    assert!(29.0 * weight < cutoff && cutoff < rival.score);
+    assert!(search.consensus(&winner) && search.admissible_rival(&rival));
+    assert!(select_winner(&search, vec![winner, rival]).is_none());
 }
 
 #[test]
@@ -340,7 +384,7 @@ fn partial_rival_survives_refinement_and_blocks_a_conflicting_full_consensus() {
     let cutoff = full.score / f64::from(config.score_ratio);
     // Refinement alone would push the competing score below the ambiguity cutoff.
     assert!(rival.score >= cutoff && trial.score < cutoff);
-    assert!(search.certify(full.pose).is_some());
+    assert!(search.certify(full).is_some());
     let retained = search.refine(rival.clone()).unwrap();
     assert_eq!(retained.score, rival.score);
     assert!(!search.consensus(&retained));

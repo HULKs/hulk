@@ -31,11 +31,21 @@ pub struct DetectedVisualFeatures {
 impl DetectedVisualFeatures {
     /// Counts detections from classes supported by global localization.
     pub fn supported_feature_count(&self) -> usize {
-        self.goalposts.len()
-            + self.l_spots.len()
-            + self.t_spots.len()
-            + self.penalty_spots.len()
-            + self.x_spots.len()
+        self.groups().map(|(_, features)| features.len()).sum()
+    }
+
+    fn groups(&self) -> impl Iterator<Item = (RobocupObjectLabel, &[DetectedVisualFeature])> {
+        [
+            (RobocupObjectLabel::GoalPost, self.goalposts.as_slice()),
+            (RobocupObjectLabel::LSpot, self.l_spots.as_slice()),
+            (RobocupObjectLabel::TSpot, self.t_spots.as_slice()),
+            (RobocupObjectLabel::XSpot, self.x_spots.as_slice()),
+            (
+                RobocupObjectLabel::PenaltySpot,
+                self.penalty_spots.as_slice(),
+            ),
+        ]
+        .into_iter()
     }
 }
 
@@ -43,21 +53,18 @@ impl DetectedVisualFeatures {
 pub fn raw_detections(
     features: &DetectedVisualFeatures,
 ) -> impl Iterator<Item = (RobocupObjectLabel, DetectedVisualFeature)> + '_ {
-    [
-        (RobocupObjectLabel::GoalPost, features.goalposts.as_slice()),
-        (RobocupObjectLabel::LSpot, features.l_spots.as_slice()),
-        (RobocupObjectLabel::TSpot, features.t_spots.as_slice()),
-        (RobocupObjectLabel::XSpot, features.x_spots.as_slice()),
-        (
-            RobocupObjectLabel::PenaltySpot,
-            features.penalty_spots.as_slice(),
-        ),
-    ]
-    .into_iter()
-    .flat_map(|(class, features)| features.iter().map(move |f| (class, *f)))
+    features
+        .groups()
+        .flat_map(|(class, features)| features.iter().map(move |f| (class, *f)))
 }
 
-pub(crate) type FilteredDetection = (usize, RobocupObjectLabel, DetectedVisualFeature);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FilteredDetection {
+    pub id: usize,
+    pub class: RobocupObjectLabel,
+    pub pixel: Point2<Pixel>,
+    pub confidence: f32,
+}
 
 /// Count distinct detections before discarding uncertain rays so pruning cannot lower the
 /// required number of inliers.
@@ -73,35 +80,35 @@ pub(crate) fn filter_detections(
     }
     detections.clear();
     detections.reserve(count);
-    detections.extend(
-        raw_detections(features)
-            .enumerate()
-            .filter(|(_, (_, feature))| {
-                (config.confidence_threshold..=1.0).contains(&feature.confidence)
-                    && feature.pixel.coords().inner.iter().all(|x| x.is_finite())
-            })
-            .map(|(id, (class, feature))| (id, class, feature)),
-    );
-    detections.sort_by(|(_, a, x), (_, b, y)| {
-        (y.confidence * map.rarity_weight(*b)).total_cmp(&(x.confidence * map.rarity_weight(*a)))
-    });
+    for (id, (class, feature)) in raw_detections(features).enumerate() {
+        if (config.confidence_threshold..=1.0).contains(&feature.confidence)
+            && feature.pixel.coords().inner.iter().all(|x| x.is_finite())
+        {
+            detections.push(FilteredDetection {
+                id,
+                class,
+                pixel: feature.pixel,
+                confidence: feature.confidence,
+            });
+        }
+    }
+
+    let score = |d: &FilteredDetection| d.confidence * map.rarity_weight(d.class);
+    detections.sort_unstable_by(|a, b| score(b).total_cmp(&score(a)).then_with(|| a.id.cmp(&b.id)));
+
     let mut retained = 0;
     for index in 0..detections.len() {
-        let (_, class, detection) = detections[index];
-        if detections[..retained]
-            .iter()
-            .any(|(_, other_class, other)| {
-                *other_class == class
-                    && (other.pixel - detection.pixel).inner.norm()
-                        <= config.duplicate_pixel_distance
-            })
-        {
+        let detection = detections[index];
+        if detections[..retained].iter().any(|other| {
+            other.class == detection.class
+                && (other.pixel - detection.pixel).inner.norm() <= config.duplicate_pixel_distance
+        }) {
             continue;
         }
         if retained == config.max_retained_detections {
             return None;
         }
-        detections[retained] = detections[index];
+        detections[retained] = detection;
         retained += 1;
     }
     detections.truncate(retained);

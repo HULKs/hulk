@@ -92,6 +92,7 @@ pub fn associate_visual_features(
 impl AssociationMap {
     /// Associate at exposure time with settings already checked by
     /// [`FieldMarkAssociationParameters::validate`].
+    /// Tracking misses allow global recovery; exhausting joint search rejects the frame.
     pub fn associate(
         &mut self,
         input: AssociationInput<'_>,
@@ -105,10 +106,12 @@ impl AssociationMap {
             input.field_dimensions,
             parameters.global_localizer,
         )?;
-        if input.status.state == LocalizationState::Tracking
-            && let Some(local) = tracking::associate(input, parameters, prepared)
-        {
-            return Some(local);
+        if input.status.state == LocalizationState::Tracking {
+            match tracking::associate(input, parameters, prepared) {
+                Ok(local) => return Some(local),
+                Err(tracking::TrackingFailure::Exhausted) => return None,
+                Err(tracking::TrackingFailure::Miss) => {}
+            }
         }
         let attitude = input.attitude?;
         let (roll, pitch, yaw) = attitude.euler_angles();
@@ -170,4 +173,81 @@ pub fn associate_global_visual_features(
         *input.parameters,
     )?;
     solver::associate(input, &prepared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DetectedVisualFeature, test_support::parameters};
+    use linear_algebra::point;
+    use nalgebra::{Matrix6, vector};
+    use types::object_detection::RobocupObjectLabel;
+
+    #[test]
+    fn only_a_tracking_miss_allows_global_recovery() {
+        let field = FieldDimensions::SPL_2025;
+        let map = LandmarkMap::new(&field);
+        let intrinsic = Intrinsic::new(vector![500.0, 500.0], point![320.0, 240.0]);
+        let robot_to_camera =
+            Isometry3::<Robot, Camera>::wrap(nalgebra::Isometry3::rotation(vector![
+                std::f32::consts::PI,
+                0.0,
+                0.0
+            ]));
+        let features = DetectedVisualFeatures {
+            l_spots: map.landmarks_for_class(RobocupObjectLabel::LSpot)[..5]
+                .iter()
+                .map(|&id| {
+                    let point = map.landmarks[id].xy;
+                    let camera = robot_to_camera * point![point.x(), point.y(), -1.0];
+                    DetectedVisualFeature {
+                        pixel: intrinsic.project(camera.coords()),
+                        confidence: 0.95,
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let status = LocalizationStatus {
+            time: Time::zero(),
+            epoch: 0,
+            generation: 0,
+            state: LocalizationState::Tracking,
+            heading: None,
+        };
+        let miss = PoseEstimate {
+            pose: Isometry3::wrap(nalgebra::Isometry3::translation(100.0, 0.0, 1.0)),
+            covariance: Matrix6::zeros(),
+        };
+        let input = AssociationInput {
+            status: &status,
+            attitude: Some(Orientation3::from_euler_angles(0.0, 0.0, 0.0)),
+            tracking: Some(&miss),
+            visual_features: &features,
+            robot_to_camera,
+            camera_intrinsic: intrinsic,
+            field_dimensions: &field,
+            time: Time::from_nanos(1),
+        };
+        let mut parameters = parameters();
+        parameters.global_localizer.imu_tilt_sigma = 0.001;
+        parameters.global_localizer.height_sigma = 0.001;
+        parameters.global_localizer.min_camera_height = 0.99;
+        parameters.global_localizer.max_camera_height = 1.01;
+        parameters.global_localizer.max_work = 15_000;
+        let mut dispatcher = AssociationMap::default();
+        let recovered = dispatcher.associate(input, &parameters).unwrap();
+        assert_eq!(recovered.source, VisualAssociationSource::Global);
+
+        // All 12 L landmarks gate for each row, requiring 160,140 extensions.
+        let estimate = PoseEstimate {
+            pose: Isometry3::wrap(nalgebra::Isometry3::translation(0.0, 0.0, 1.0)),
+            covariance: Matrix6::identity() * 100.0,
+        };
+        let dense = AssociationInput {
+            tracking: Some(&estimate),
+            ..input
+        };
+        assert!(dispatcher.associate(dense, &parameters).is_none());
+    }
 }

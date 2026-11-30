@@ -33,10 +33,10 @@ pub struct TrackingAssociationParameters {
     pub covariance_eigen_max_iterations: usize,
     /// Maximum error for a returned match (px). More distant matches can still rule it out.
     pub max_pixel_distance: f32,
-    /// For 1..=5 features, required best/rival joint Gaussian likelihood ratio;
-    /// the log-likelihood gap must exceed ln(score_ratio).
-    /// For >5 features, marginal-assignment heuristic: removing any winning edge must lose
-    /// more than 1 - 1/score_ratio of that edge's normalized Gaussian benefit.
+    /// Count only detections with at least one gated candidate.
+    /// For 1–5 gated features, the best joint Gaussian log likelihood must beat the runner-up by more
+    /// than `ln(score_ratio)`. For larger sets, remove each winning match in turn. The drop in
+    /// score must exceed `1 - 1/score_ratio` times that match's normalized Gaussian benefit.
     pub score_ratio: f32,
 }
 

@@ -13,7 +13,7 @@ use types::{
 use super::GlobalAssociationConfig;
 use crate::{
     AssociationResult, GlobalAssociationInput, HeadingConstraint, api::PreparedAssociation,
-    assignment::unique_assignment, features::FilteredDetection, map::LandmarkMap,
+    assignment::best_assignment, features::FilteredDetection, map::LandmarkMap,
 };
 
 const HYPOTHESES: usize = 128;
@@ -79,7 +79,7 @@ fn project_detections(
     ];
     let pixel_z_sigma = config.detection_pixel_sigma * pixel_rays[0].z.hypot(pixel_rays[1].z);
     let gate_sigma = config.mahalanobis_gate.sqrt();
-    let project_detection = |&(id, class, feature): &FilteredDetection| {
+    let project_detection = |feature: &FilteredDetection| {
         let ray = rotation * input.camera_intrinsic.bearing(feature.pixel).inner;
         let ray_z_sigma = pixel_z_sigma + config.imu_tilt_sigma * ray.xy().norm();
         if !ray.iter().all(|x| x.is_finite())
@@ -89,8 +89,8 @@ fn project_detections(
             return None;
         }
         let detection = Detection {
-            id,
-            class,
+            id: feature.id,
+            class: feature.class,
             pixel: feature.pixel,
             confidence: feature.confidence,
             xy: -ray.xy() / ray.z,
@@ -112,6 +112,7 @@ fn project_detections(
 struct Candidate {
     pose: GroundPose,
     pairs: Vec<(usize, usize)>,
+    had_conflicts: bool,
     score: f64,
     rms: f64,
 }
@@ -142,7 +143,7 @@ struct Search<'a> {
     remaining_work: usize,
     predictions: Vec<Option<Prediction>>,
     edges: Vec<Edge>,
-    used_detections: Vec<bool>,
+    assignment_rows: Vec<usize>,
     used_landmarks: Vec<bool>,
 }
 
@@ -181,8 +182,8 @@ impl<'a> Search<'a> {
             body_offset_z,
             remaining_work: config.max_work,
             predictions: (0..map.landmarks.len()).map(|_| None).collect(),
-            edges: Vec::with_capacity(detections.len() * map.landmarks.len()),
-            used_detections: vec![false; detections.len()],
+            edges: Vec::with_capacity(detections.len()),
+            assignment_rows: vec![0; detections.len()],
             used_landmarks: vec![false; map.landmarks.len()],
         })
     }
@@ -244,46 +245,76 @@ impl<'a> Search<'a> {
             landmark,
             // Favor rare classes as the seed sampler does. Unmatched detections contribute zero.
             benefit: (gate - distance)
-                * f64::from(observation.confidence * self.map.rarity_weight(observation.class)),
+                * f64::from(observation.confidence)
+                * f64::from(self.map.rarity_weight(observation.class)),
             squared_error: error.norm_squared(),
         })
     }
 
     fn score(&mut self, pose: GroundPose) -> Option<Candidate> {
         self.predict(pose)?;
-        // Each assignment row scans the fixed field map; iteration counts are bounded separately.
+        self.score_predictions(pose, None)
+    }
+
+    fn score_predictions(
+        &mut self,
+        pose: GroundPose,
+        score_ratio: Option<f32>,
+    ) -> Option<Candidate> {
         // Charge one full map scan per row. A separate limit bounds the number of iterations.
         self.spend(self.detections.len())?;
         self.edges.clear();
+        self.used_landmarks.fill(false);
+        let mut rows = 0;
+        let mut conflict = false;
         for detection in 0..self.detections.len() {
+            let start = self.edges.len();
             for landmark in 0..self.map.landmarks.len() {
                 if let Some(edge) = self.edge(detection, landmark) {
+                    if edge.benefit <= 0.0 {
+                        continue;
+                    }
+                    conflict |= self.used_landmarks[landmark] || self.edges.len() != start;
+                    self.used_landmarks[landmark] = true;
                     self.edges.push(edge);
                 }
             }
-        }
-        self.edges.sort_unstable_by(|a, b| {
-            b.benefit
-                .total_cmp(&a.benefit)
-                .then_with(|| (a.detection, a.landmark).cmp(&(b.detection, b.landmark)))
-        });
-        self.used_detections.fill(false);
-        self.used_landmarks.fill(false);
-        // Match greedily; only the winner needs an exact assignment.
-        self.edges.retain(|edge| {
-            if self.used_detections[edge.detection] || self.used_landmarks[edge.landmark] {
-                return false;
+            if self.edges.len() != start {
+                self.assignment_rows[detection] = rows;
+                rows += 1;
             }
-            self.used_detections[edge.detection] = true;
-            self.used_landmarks[edge.landmark] = true;
-            true
-        });
-        Some(self.finish_candidate(pose))
+        }
+
+        // Disjoint positive edges already form the unique optimum.
+        if conflict {
+            self.resolve_conflicts(rows, score_ratio)?;
+        }
+        Some(self.finish_candidate(pose, conflict))
     }
 
-    fn finish_candidate(&mut self, pose: GroundPose) -> Candidate {
-        // Accumulate in detection order regardless of the assignment algorithm.
-        self.edges.sort_unstable_by_key(|edge| edge.detection);
+    fn resolve_conflicts(&mut self, rows: usize, score_ratio: Option<f32>) -> Option<()> {
+        let landmarks = self.map.landmarks.len();
+        // Only detections with gated edges need rows. Certification excludes one match per solve.
+        let solves = if score_ratio.is_some() {
+            1 + rows.min(landmarks)
+        } else {
+            1
+        };
+        self.spend(rows.checked_mul(rows)?.checked_mul(solves)?)?;
+        let mut benefits = Array2::zeros((rows, landmarks + rows));
+        for edge in &self.edges {
+            benefits[(self.assignment_rows[edge.detection], edge.landmark)] = edge.benefit;
+        }
+        let pairs = best_assignment(&mut benefits, landmarks, score_ratio)?;
+        self.edges.retain(|edge| {
+            pairs
+                .binary_search(&(self.assignment_rows[edge.detection], edge.landmark))
+                .is_ok()
+        });
+        Some(())
+    }
+
+    fn finish_candidate(&self, pose: GroundPose, had_conflicts: bool) -> Candidate {
         let mut pairs = Vec::with_capacity(self.edges.len());
         let mut score = 0.0;
         let mut squared = 0.0;
@@ -300,6 +331,7 @@ impl<'a> Search<'a> {
         let mut candidate = Candidate {
             pose,
             pairs,
+            had_conflicts,
             score,
             rms,
         };
@@ -395,26 +427,13 @@ impl<'a> Search<'a> {
             && candidate.rms <= f64::from(self.config.max_rms_px)
     }
 
-    fn certify(&mut self, pose: GroundPose) -> Option<Candidate> {
-        self.predict(pose)?;
-        let n = self.detections.len();
-        let m = self.map.landmarks.len();
-        self.spend(n.checked_mul(n)?.checked_mul(n + 1)?)?;
-        let mut benefits = Array2::zeros((n, m + n));
-        for d in 0..n {
-            for l in 0..m {
-                if let Some(edge) = self.edge(d, l) {
-                    benefits[(d, l)] = edge.benefit as f32;
-                }
-            }
+    fn certify(&mut self, winner: Candidate) -> Option<Candidate> {
+        if !winner.had_conflicts {
+            return Some(winner);
         }
-        let pairs = unique_assignment(&mut benefits, m, self.config.score_ratio)?;
-        self.edges.clear();
-        for (d, m) in pairs {
-            self.edges.push(self.edge(d, m)?);
-        }
-        let winner = self.finish_candidate(pose);
-        self.consensus(&winner).then_some(winner)
+        self.predict(winner.pose)?;
+        let certified = self.score_predictions(winner.pose, Some(self.config.score_ratio))?;
+        (certified.pairs == winner.pairs).then_some(winner)
     }
 }
 
@@ -506,6 +525,12 @@ fn same_arrangement(candidate: &Candidate, other: &Candidate) -> bool {
         })
 }
 
+fn strongest_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.pairs.cmp(&b.pairs))
+}
+
 fn keep(candidates: &mut Vec<Candidate>, candidate: Candidate) {
     if candidate.pairs.len() < 3 {
         return;
@@ -520,11 +545,7 @@ fn keep(candidates: &mut Vec<Candidate>, candidate: Candidate) {
         candidates.remove(index);
     }
     candidates.push(candidate);
-    candidates.sort_unstable_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.pairs.cmp(&b.pairs))
-    });
+    candidates.sort_unstable_by(strongest_first);
     candidates.truncate(CANDIDATES);
 }
 
@@ -553,7 +574,9 @@ pub(crate) fn associate(
     }
     let mut search = Search::new(input, rotation, map, &detections, observation_count)?;
     let candidates = generate_candidates(&mut search)?;
-    let winner = select_and_certify(&mut search, candidates)?;
+    let winner = refine_and_select(&mut search, candidates)?;
+    // The uniqueness check covers only the winning pose. RANSAC may have missed other poses.
+    let winner = search.certify(winner)?;
     Some(build_result(&mut search, winner))
 }
 
@@ -645,27 +668,31 @@ fn generate_candidates(search: &mut Search<'_>) -> Option<Vec<Candidate>> {
     Some(candidates)
 }
 
-fn select_and_certify(search: &mut Search<'_>, candidates: Vec<Candidate>) -> Option<Candidate> {
-    let mut refined = Vec::with_capacity(CANDIDATES + 1);
-    let mut partial_rivals = Vec::new();
+fn refine_and_select(search: &mut Search<'_>, candidates: Vec<Candidate>) -> Option<Candidate> {
+    let mut refined = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let candidate = search.refine(candidate)?;
-        if search.consensus(&candidate) {
-            keep(&mut refined, candidate);
-        } else if search.admissible_rival(&candidate) {
-            // Insufficient consensus cannot initialize, but can contradict a different arrangement.
-            keep(&mut partial_rivals, candidate);
+        if search.admissible_rival(&candidate) {
+            refined.push(candidate);
         }
     }
-    let winner = refined.first()?;
-    if refined.iter().skip(1).chain(&partial_rivals).any(|rival| {
-        !same_arrangement(winner, rival)
+    select_winner(search, refined)
+}
+
+fn select_winner(search: &Search<'_>, mut refined: Vec<Candidate>) -> Option<Candidate> {
+    // Even a pose with too few inliers to win can make the winner ambiguous.
+    refined.sort_unstable_by(strongest_first);
+    let index = refined
+        .iter()
+        .position(|candidate| search.consensus(candidate))?;
+    let winner = refined.swap_remove(index);
+    if refined.iter().any(|rival| {
+        !same_arrangement(&winner, rival)
             && winner.score <= rival.score * f64::from(search.config.score_ratio)
     }) {
         return None;
     }
-    // Exact assignment checks the winning pose only. RANSAC does not prove absence of unsampled poses.
-    search.certify(winner.pose)
+    Some(winner)
 }
 
 fn pairwise_debug(search: &mut Search<'_>, winner: &Candidate) -> Option<GlobalLocalizationDebug> {
