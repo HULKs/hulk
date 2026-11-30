@@ -36,6 +36,7 @@ impl From<&PnPResult> for RelativePose {
 
 struct EvaluatedPose {
     pose: RelativePose,
+    metrics: ReprojectionMetrics,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +58,7 @@ pub(crate) struct PoseCorrespondence {
 pub struct OdometryDiagnostics {
     pub correspondences: usize,
     pub left_ransac_inliers: usize,
+    pub used_identity_initialization: bool,
     pub right_observations: usize,
     pub trusted_right_observations: usize,
     pub used_outlier_free_pose: bool,
@@ -289,13 +291,60 @@ pub fn estimate_previous_to_current(
         &mut scratch.pnp_image_points,
     );
 
-    let pose = estimate_outlier_free_pose(triangulator, parameters, scratch)
+    let pose = estimate_identity_initialized_pose(triangulator, parameters, scratch)
+        .or_else(|| estimate_outlier_free_pose(triangulator, parameters, scratch))
         .or_else(|| estimate_ransac_pose(triangulator, parameters, scratch))?;
 
     Some(pose_to_isometry(&pose.pose))
 }
 
-#[cfg(test)]
+fn estimate_identity_initialized_pose(
+    triangulator: &StereoTriangulator,
+    parameters: &StereoVisualOdometryPoseEstimationParameters,
+    scratch: &mut OdometryScratch,
+) -> Option<EvaluatedPose> {
+    let mut diagnostics = scratch.diagnostics;
+    let identity = identity_pose();
+    let identity_metrics = reprojection_metrics(
+        &identity,
+        &scratch.correspondences,
+        triangulator.intrinsics_f32(),
+        triangulator.baseline(),
+    )?;
+    if identity_metrics
+        .left_rmse()
+        .is_some_and(|rmse| rmse <= parameters.lm_cost_tolerance.sqrt())
+        && passes_soft_stereo_validation(identity_metrics, parameters.minimum_pnp_correspondences)
+    {
+        diagnostics.used_identity_initialization = true;
+        fill_diagnostics_before_lm(&mut diagnostics, identity_metrics);
+        fill_diagnostics_after_lm(&mut diagnostics, identity_metrics);
+        scratch.diagnostics = diagnostics;
+        return Some(EvaluatedPose {
+            pose: identity,
+            metrics: identity_metrics,
+        });
+    }
+    let pose = refine_pose(
+        &identity,
+        &scratch.correspondences,
+        triangulator,
+        parameters,
+        false,
+        &mut diagnostics,
+    )?;
+    if !pose
+        .metrics
+        .stereo_rmse()
+        .is_some_and(|rmse| rmse.is_finite() && rmse <= parameters.ransac_reprojection_threshold_px)
+    {
+        return None;
+    }
+    diagnostics.used_identity_initialization = true;
+    scratch.diagnostics = diagnostics;
+    Some(pose)
+}
+
 fn identity_pose() -> RelativePose {
     RelativePose {
         rotation: Mat3AF32::IDENTITY,
@@ -476,6 +525,7 @@ fn refine_pose(
     )?;
     let initial = EvaluatedPose {
         pose: *initial_pose,
+        metrics: initial_metrics,
     };
     diagnostics.lm_attempted = true;
     fill_diagnostics_before_lm(diagnostics, initial_metrics);
@@ -519,7 +569,10 @@ fn refine_pose(
         fill_diagnostics_after_lm(diagnostics, metrics);
         fill_lm_delta(diagnostics, initial_pose, &refined_pose);
         if accepted {
-            return Some(EvaluatedPose { pose: refined_pose });
+            return Some(EvaluatedPose {
+                pose: refined_pose,
+                metrics,
+            });
         }
     }
     tracing::debug!(
@@ -700,6 +753,57 @@ mod tests {
         }
     }
 
+    fn solve_exact_points(points: &[Vec3AF32]) {
+        let expected = na::Isometry3::new(
+            na::Vector3::new(0.05, -0.02, -0.1),
+            na::Vector3::new(0.01, -0.02, 0.015),
+        );
+        let correspondences = points
+            .iter()
+            .map(|world_point| {
+                let point = expected * na::Point3::new(world_point.x, world_point.y, world_point.z);
+                let left = Vec2F32::new(100.0 * point.x / point.z, 100.0 * point.y / point.z);
+                PoseCorrespondence {
+                    world_point: *world_point,
+                    image_point: left,
+                    right_image_point: Some(Vec2F32::new(left.x - 50.0 / point.z, left.y)),
+                    weight: 1.0,
+                    right_weight: 1.0,
+                }
+            })
+            .collect::<Vec<_>>();
+        let parameters = StereoVisualOdometryPoseEstimationParameters {
+            minimum_pnp_correspondences: 4,
+            ransac_reprojection_threshold_px: 6.0,
+            ransac_max_iterations: 100,
+            ransac_confidence: 0.99,
+            lm_max_iterations: 100,
+            lm_initial_lambda: 0.001,
+            lm_min_lambda: 1.0e-7,
+            lm_max_lambda: 1.0e10,
+            lm_step_tolerance: 1.0e-7,
+            lm_cost_tolerance: 1.0e-7,
+            lm_huber_threshold_px: 3.0,
+            full_weight_disparity_px: 8.0,
+            min_disparity_weight: 0.5,
+            max_vertical_disparity_px: 3.0,
+        };
+        let result = refine_pose_lm_direct(
+            &correspondences,
+            &intrinsics(),
+            0.5,
+            &parameters,
+            &identity_pose(),
+        )
+        .unwrap();
+        let estimated = pose_to_isometry(&result.pose);
+        assert!(
+            (estimated.translation.vector - expected.translation.vector).norm() < 1.0e-3,
+            "expected {expected:?}, got {estimated:?}"
+        );
+        assert!(estimated.rotation.angle_to(&expected.rotation) < 1.0e-3);
+    }
+
     #[test]
     fn metrics_mark_good_left_bad_right_correspondence_as_stereo_bad() {
         let pose = identity_pose();
@@ -770,5 +874,28 @@ mod tests {
 
         assert!(is_refinement_better(initial, better));
         assert!(!is_refinement_better(initial, bad_left_regression));
+    }
+
+    #[test]
+    fn exact_non_planar_identity_lm_returns_previous_to_current() {
+        let points = [
+            Vec3AF32::new(-1.0, -0.7, 3.0),
+            Vec3AF32::new(0.8, -0.5, 3.5),
+            Vec3AF32::new(-0.6, 0.9, 4.0),
+            Vec3AF32::new(1.1, 0.8, 4.5),
+            Vec3AF32::new(-1.2, 0.2, 5.0),
+            Vec3AF32::new(0.3, -0.9, 5.5),
+            Vec3AF32::new(0.7, 0.4, 6.0),
+            Vec3AF32::new(-0.2, 0.6, 6.5),
+        ];
+        solve_exact_points(&points);
+    }
+
+    #[test]
+    fn exact_planar_identity_lm_returns_previous_to_current() {
+        let points = (-2..=2)
+            .flat_map(|x| (-2..=2).map(move |y| Vec3AF32::new(x as f32 * 0.4, y as f32 * 0.3, 4.0)))
+            .collect::<Vec<_>>();
+        solve_exact_points(&points);
     }
 }
