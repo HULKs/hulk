@@ -3,7 +3,7 @@ use ndarray::Array2;
 
 /// Give each detection a zero-score option to remain unmatched. Exclude each winning match in
 /// turn to test for ambiguity. Reject an ambiguous assignment as a whole.
-pub fn unique_assignment(
+pub(crate) fn unique_assignment(
     benefits: &mut Array2<f32>,
     landmarks: usize,
     score_ratio: f32,

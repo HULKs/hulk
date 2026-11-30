@@ -8,9 +8,9 @@ use projection::intrinsic::Intrinsic;
 use types::visual_localization::{FieldMarkAssociation, VisualAssociationSource};
 
 use crate::{
-    AssociationResult, FieldMarkAssociationParameters, TrackingAssociationParameters,
-    api::PreparedAssociation, assignment::unique_assignment, features::FilteredDetection,
-    map::LandmarkMap,
+    AssociationInput, AssociationResult, FieldMarkAssociationParameters,
+    TrackingAssociationParameters, api::PreparedAssociation, assignment::unique_assignment,
+    features::FilteredDetection, map::LandmarkMap,
 };
 
 const COVARIANCE_SYMMETRY_TOLERANCE: f32 = 1.0e-5;
@@ -26,6 +26,58 @@ struct Prediction {
 struct PredictionNoise {
     pose: Matrix6<f64>,
     pixel_variance: f64,
+}
+
+pub(crate) fn associate(
+    input: AssociationInput<'_>,
+    parameters: &FieldMarkAssociationParameters,
+    prepared: &PreparedAssociation,
+) -> Option<AssociationResult> {
+    let estimate = input.tracking?;
+    if prepared.detections.is_empty()
+        || !input.camera_intrinsic.is_valid()
+        || !input
+            .robot_to_camera
+            .inner
+            .to_homogeneous()
+            .iter()
+            .all(|x| x.is_finite())
+        || !estimate
+            .pose
+            .inner
+            .to_homogeneous()
+            .iter()
+            .all(|x| x.is_finite())
+        || !valid_covariance(estimate.covariance, parameters.tracking)
+    {
+        return None;
+    }
+    let config = parameters.global_localizer;
+    let noise = PredictionNoise {
+        pose: estimate.covariance + covariance_floor(estimate.pose, parameters),
+        pixel_variance: f64::from(config.detection_pixel_sigma).powi(2),
+    };
+    let field_to_robot = Isometry3::<Robot, Field>::wrap(estimate.pose.inner.cast()).inverse();
+    let predictions = prepared
+        .map
+        .landmarks
+        .iter()
+        .map(|point| {
+            project_landmark(
+                field_to_robot * point.xy.extend(0.0),
+                input.robot_to_camera,
+                input.camera_intrinsic,
+                &noise,
+            )
+        })
+        .collect::<Vec<_>>();
+    match_predictions(
+        &prepared.detections,
+        &prepared.map,
+        &predictions,
+        &noise,
+        parameters,
+    )
 }
 
 fn valid_covariance(covariance: Matrix6<f64>, parameters: TrackingAssociationParameters) -> bool {
@@ -69,6 +121,55 @@ fn covariance_floor(
         &(field_to_robot.matrix() * translation_noise * field_to_robot.matrix().transpose()),
     );
     current_covariance
+}
+
+fn match_predictions(
+    detections: &[FilteredDetection],
+    map: &LandmarkMap,
+    predictions: &[Option<Prediction>],
+    noise: &PredictionNoise,
+    parameters: &FieldMarkAssociationParameters,
+) -> Option<AssociationResult> {
+    let log_likelihoods = prediction_log_likelihoods(
+        detections,
+        map,
+        predictions,
+        parameters.global_localizer.mahalanobis_gate,
+    )?;
+    let pairs = match detections.len() {
+        1 => joint_assignment::<2>(detections, predictions, &log_likelihoods, noise, parameters),
+        2 => joint_assignment::<4>(detections, predictions, &log_likelihoods, noise, parameters),
+        3 => joint_assignment::<6>(detections, predictions, &log_likelihoods, noise, parameters),
+        4 => joint_assignment::<8>(detections, predictions, &log_likelihoods, noise, parameters),
+        5 => joint_assignment::<10>(detections, predictions, &log_likelihoods, noise, parameters),
+        _ => {
+            // Marginal scores limit search time; row normalization bounds the weights.
+            let mut benefits = log_likelihoods;
+            let m = map.landmarks.len();
+            for (row, (_, _, detection)) in detections.iter().enumerate() {
+                let maximum = benefits
+                    .row(row)
+                    .iter()
+                    .take(m)
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                for column in 0..benefits.ncols() {
+                    let likelihood = benefits[(row, column)];
+                    benefits[(row, column)] = if column < m && likelihood.is_finite() {
+                        detection.confidence * (likelihood - maximum).exp()
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            unique_assignment(
+                &mut benefits,
+                map.landmarks.len(),
+                parameters.tracking.score_ratio,
+            )
+        }
+    }?;
+    certify(detections, map, predictions, &pairs, parameters)
 }
 
 fn prediction_log_likelihoods(
@@ -268,6 +369,41 @@ fn joint_mahalanobis_gate(marginal_gate: f32, features: usize) -> f64 {
     }
     // Round down so floating-point error cannot widen the gate.
     lower
+}
+
+fn certify(
+    detections: &[FilteredDetection],
+    map: &LandmarkMap,
+    predictions: &[Option<Prediction>],
+    pairs: &[(usize, usize)],
+    parameters: &FieldMarkAssociationParameters,
+) -> Option<AssociationResult> {
+    let config = parameters.global_localizer;
+    let tracking = parameters.tracking;
+    if pairs.len() < config.min_inliers.min(detections.len())
+        || pairs.iter().any(|&(row, column)| {
+            predictions[column].is_none_or(|prediction| {
+                (prediction.pixel - detections[row].2.pixel)
+                    .inner
+                    .norm_squared()
+                    > tracking.max_pixel_distance.powi(2)
+            })
+        })
+    {
+        return None;
+    }
+    Some(AssociationResult {
+        associations: pairs
+            .iter()
+            .map(|&(row, column)| FieldMarkAssociation {
+                detection: detections[row].2.pixel,
+                field_point: map.landmarks[column].xy.extend(0.0),
+            })
+            .collect(),
+        source: VisualAssociationSource::Tracking,
+        // GlobalLocalizationDebug expects metres, but tracking residuals are in pixels.
+        debug: None,
+    })
 }
 
 fn project_landmark(

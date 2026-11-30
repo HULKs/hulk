@@ -8,17 +8,17 @@ use coordinate_systems::Field;
 
 const LABEL_COUNT: usize = RobocupObjectLabel::XSpot as usize + 1;
 const SYMMETRY_EPSILON: f32 = 1.0e-4;
-pub const LANDMARK_COUNT: usize = 31;
+pub(crate) const LANDMARK_COUNT: usize = 31;
 
 #[derive(Clone, Debug)]
-pub struct LandmarkMap {
+pub(crate) struct LandmarkMap {
     pub landmarks: Vec<Landmark>,
     landmarks_by_class: [Vec<usize>; LABEL_COUNT],
     class_rarity_weight: [f32; LABEL_COUNT],
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Landmark {
+pub(crate) struct Landmark {
     pub symmetric_id: usize,
     pub class: RobocupObjectLabel,
     pub xy: Point2<Field>,

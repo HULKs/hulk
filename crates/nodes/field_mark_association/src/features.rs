@@ -61,7 +61,7 @@ pub(crate) type FilteredDetection = (usize, RobocupObjectLabel, DetectedVisualFe
 
 /// Count distinct detections before discarding uncertain rays so pruning cannot lower the
 /// required number of inliers.
-pub fn filter_detections(
+pub(crate) fn filter_detections(
     features: &DetectedVisualFeatures,
     map: &LandmarkMap,
     config: GlobalLocalizerParameters,
