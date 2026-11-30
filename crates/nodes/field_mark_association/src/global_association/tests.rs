@@ -381,6 +381,166 @@ fn three_stationary_features_certify_without_history_or_pose() {
     );
 }
 
+#[test]
+fn lifecycle_dispatch_uses_exposure_attitude_for_global_fallback() {
+    use types::localization::{FieldHeadingReference, LocalizationState, LocalizationStatus};
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = parameters();
+    let mut wrong = tracking_estimate(0.01);
+    wrong.pose.inner.rotation = UnitQuaternion::from_euler_angles(0.8, 0.7, 1.2);
+    let mut status = LocalizationStatus {
+        time: Time::from_nanos(0),
+        epoch: 0,
+        generation: 0,
+        state: LocalizationState::Startup,
+        heading: None,
+    };
+    let call = |status: &LocalizationStatus, tracking| {
+        associate_visual_features(
+            AssociationInput {
+                status,
+                attitude: Some(Orientation3::from_euler_angles(0.0, 0.0, 1.3)),
+                tracking,
+                visual_features: &features,
+                robot_to_camera: robot_to_camera(),
+                camera_intrinsic: intrinsic(),
+                field_dimensions: &FieldDimensions::SPL_2025,
+                time: Time::from_nanos(1_000_000_000),
+            },
+            &parameters,
+        )
+    };
+    // At startup the IMU tilt takes precedence over a conflicting pose estimate.
+    assert_eq!(call(&status, Some(&wrong)).unwrap().associations.len(), 3);
+    status.state = LocalizationState::LostTrack;
+    assert!(call(&status, None).is_some());
+    status.heading = Some(FieldHeadingReference {
+        time: status.time,
+        imu_to_field: Rotation2::new(-1.3),
+        max_error: 0.3,
+    });
+    let recovery = call(&status, None).unwrap();
+    assert_eq!(recovery.source, VisualAssociationSource::Global);
+    assert_eq!(recovery.associations.len(), 3);
+    assert!(
+        recovery
+            .associations
+            .iter()
+            .all(|a| a.field_point.x() > 0.0)
+    );
+    status.state = LocalizationState::Tracking;
+    let fallback = call(&status, None).unwrap();
+    assert_eq!(fallback.source, VisualAssociationSource::Global);
+    assert_eq!(fallback.associations.len(), 3);
+    // A wrong tracking tilt must fall back identically to a missing pose.
+    let fallback = call(&status, Some(&wrong)).unwrap();
+    assert_eq!(fallback.source, recovery.source);
+    assert_eq!(key(&fallback), key(&recovery));
+    assert_eq!(
+        fallback.debug.as_ref().unwrap().pairwise_distance_rms,
+        recovery.debug.as_ref().unwrap().pairwise_distance_rms
+    );
+    status.heading = None;
+    assert!(call(&status, Some(&wrong)).is_some());
+}
+
+#[test]
+fn heading_preserves_orientation_and_budget_exhaustion_still_rejects() {
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let config = global_config();
+    let mut input = global_input(input(&features, &geometry), &config);
+    let heading = HeadingConstraint {
+        expected: Orientation2::identity(),
+        max_error: 0.3,
+    };
+    input.heading = Some(heading);
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), 3);
+    assert!(result.associations.iter().all(|a| a.field_point.x() > 0.0));
+    let exhausted = GlobalAssociationConfig {
+        max_work: 1,
+        ..config
+    };
+    assert!(
+        associate_global_visual_features(GlobalAssociationInput {
+            parameters: &exhausted,
+            ..input
+        })
+        .is_none()
+    );
+    for limit in [f64::NAN, 0.0, std::f64::consts::FRAC_PI_2] {
+        input.heading = Some(HeadingConstraint {
+            max_error: limit,
+            ..heading
+        });
+        assert!(associate_global_visual_features(input).is_none());
+    }
+}
+
+#[test]
+fn canonical_landmarks_do_not_select_the_robot_half() {
+    for robot_x in [-2.0, 2.0] {
+        let mut geometry = geometry();
+        geometry.pose.inner.translation.vector.x = robot_x;
+        let features = project(stationary_three(), &geometry);
+        let config = calibrated_parameters().global_localizer;
+        let result =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(result.associations.len(), 3, "robot x {robot_x}");
+        assert!(result.associations.iter().all(|a| a.field_point.x() < 0.0));
+        // These matches rotate the field by 180°, so the canonical pose has x = -robot_x. A robot
+        // at x = -2 maps to +2 even though that puts it in the other half.
+        for (association, (_, expected)) in result.associations.iter().zip(stationary_three()) {
+            assert!(
+                (association.field_point.xy().coords().inner + expected.coords().inner).norm()
+                    < 1.0e-5
+            );
+        }
+    }
+}
+
+#[test]
+fn halfturn_equivalence_survives_center_landmarks_and_detection_reordering() {
+    let geometry = geometry();
+    let field = FieldDimensions::SPL_2025;
+    let config = calibrated_parameters().global_localizer;
+    // A half-turn swaps the penalty spots and maps the circle crossing to its opposite.
+    for center in [None, Some((RobocupObjectLabel::XSpot, field.center()))] {
+        let mut features = project(
+            center.into_iter().chain([
+                (
+                    RobocupObjectLabel::PenaltySpot,
+                    field.penalty_spot(Half::Own),
+                ),
+                (
+                    RobocupObjectLabel::PenaltySpot,
+                    field.penalty_spot(Half::Opponent),
+                ),
+                (RobocupObjectLabel::XSpot, field.x_crossing(Side::Left)),
+            ]),
+            &geometry,
+        );
+        let first =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(first.associations.len(), 3 + usize::from(center.is_some()));
+        if center.is_none() {
+            continue;
+        }
+        features.x_spots.reverse();
+        let second =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        let expected = key(&first);
+        let actual = key(&second);
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().all(|pair| expected.contains(pair)));
+    }
+}
+
 fn sparse_retained_covariance() -> Matrix6<f64> {
     // Diagonal covariance from the sparse simulator just before it lost tracking at 7.9 s.
     SMatrix::from_diagonal(&Vector6::new(
