@@ -233,3 +233,37 @@ fn relative_motion_observations_recover_injected_bias() {
         s.accelerometer_bias
     );
 }
+
+#[test]
+fn projected_alignment_matches_robot_field_motion() {
+    let mut s = filter(Isometry3::new(
+        Vector3::new(2., -1., 0.5),
+        Vector3::new(0.2, -0.3, 0.7),
+    ));
+    s.local_to_field = Some(linear_algebra::Isometry2::wrap(
+        nalgebra::Isometry2::identity(),
+    ));
+    s.inject_alignment(Vector3::new(0.4, -1., 3.));
+    let (pose, field_map) = s.field_pose_map().unwrap();
+    let map = State::planar_correction_map(&pose, &field_map).unwrap();
+    for axis in 0..DIM {
+        let mut step = SVector::zeros();
+        step[axis] = 1e-6;
+        let mut full = s.clone();
+        full.inject(&step);
+        let mut planar = s.clone();
+        planar.inject_alignment(map * step);
+        let planar_pose = |state: &State| {
+            let field = state.field_pose().unwrap().inner;
+            Vector3::new(
+                field.rotation.euler_angles().2,
+                field.translation.x,
+                field.translation.y,
+            )
+        };
+        assert!(
+            (planar_pose(&full) - planar_pose(&planar)).amax() < 1e-11,
+            "axis {axis}"
+        );
+    }
+}

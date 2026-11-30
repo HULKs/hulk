@@ -1,7 +1,9 @@
+use std::ops::AddAssign;
+
 use booster::ImuState;
 use color_eyre::{Result, eyre::ensure};
 use coordinate_systems::Robot;
-use nalgebra::{Isometry3, Matrix3, SMatrix, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Matrix3, Point2, SMatrix, UnitQuaternion, Vector3};
 use ros_z::time::Time;
 
 use super::{lie, state::*};
@@ -56,6 +58,7 @@ impl State {
         self.robot_to_local.inner = Isometry3::from_parts(position.into(), attitude);
         self.velocity.inner = velocity;
         self.propagate_covariance(dt, rotation, angle, lever_arm_jacobian, gravity);
+        self.propagate_alignment_covariance(dt);
         self.time = time;
         Ok(())
     }
@@ -158,5 +161,23 @@ impl State {
         self.covariance
             .fixed_view_mut::<UNCHANGED, MOTION>(MOTION, 0)
             .copy_from(&unchanged.transpose());
+    }
+
+    fn propagate_alignment_covariance(&mut self, dt: f64) {
+        if let Some(alignment) = self.local_to_field {
+            // Landmarks correct drift in Local → Field so the Local trajectory stays continuous.
+            // Apply yaw noise about the robot to avoid moving it around the field origin.
+            let xy =
+                alignment.inner * Point2::from(self.robot_to_local.inner.translation.vector.xy());
+            let pivot = Vector3::new(1.0, xy.y, -xy.x);
+            let model = &self.model;
+            let mut diffusion = pivot * pivot.transpose() * model.alignment_yaw_random_walk.powi(2);
+            for axis in [1, 2] {
+                diffusion[(axis, axis)] += model.alignment_translation_random_walk.powi(2);
+            }
+            self.covariance
+                .fixed_view_mut::<3, 3>(ALIGNMENT, ALIGNMENT)
+                .add_assign(dt * diffusion);
+        }
     }
 }

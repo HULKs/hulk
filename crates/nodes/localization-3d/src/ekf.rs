@@ -1,5 +1,6 @@
 use nalgebra::{Cholesky, Const, SMatrix, SVector};
 
+mod alignment;
 pub mod lie;
 mod odometry;
 mod prediction;
@@ -58,5 +59,35 @@ impl State {
         }
         self.covariance = (self.covariance - gain * cross.transpose()).symmetric_part();
         self.inject(&step);
+    }
+
+    pub fn finite(&self) -> bool {
+        let finite_pose = |pose: &nalgebra::Isometry3<f64>| {
+            pose.rotation
+                .coords
+                .iter()
+                .chain(pose.translation.vector.iter())
+                .all(|x| x.is_finite())
+        };
+        finite_pose(&self.robot_to_local.inner)
+            && self
+                .leg
+                .as_ref()
+                .is_none_or(|(.., pose)| finite_pose(&pose.inner))
+            && self
+                .camera
+                .as_ref()
+                .is_none_or(|(.., pose)| finite_pose(&pose.inner))
+            && self
+                .local_to_field
+                .is_none_or(|a| a.inner.to_homogeneous().iter().all(|x| x.is_finite()))
+            && self
+                .velocity
+                .inner
+                .iter()
+                .chain(self.gyroscope_bias.inner.iter())
+                .chain(self.accelerometer_bias.inner.iter())
+                .chain(self.covariance.iter())
+                .all(|x| x.is_finite())
     }
 }
