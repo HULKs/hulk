@@ -219,7 +219,7 @@ fn log_drop(kind: &'static str, count: u64) {
 
 async fn publish_matched_low_state(
     low_state_pub: &Publisher<LowState>,
-    imu_state_pub: &Publisher<ImuState>,
+    imu_state_pub: &ros_z_streams::AnnouncingPublisher<ImuState>,
     serial_motor_states_pub: &Publisher<Joints<MotorState>>,
     parallel_motor_states_pub: &Publisher<Option<Joints<MotorState>>>,
     matched_low_state: MatchedLowState,
@@ -232,7 +232,11 @@ async fn publish_matched_low_state(
     let parallel_motor_states = low_state.parallel_motor_states().ok();
 
     low_state_pub.publish(source_time, &low_state).await?;
-    imu_state_pub.publish(source_time, &imu_state).await?;
+    imu_state_pub
+        .announce(source_time)
+        .await?
+        .publish(&imu_state)
+        .await?;
     serial_motor_states_pub
         .publish(source_time, &serial_motor_states)
         .await?;
@@ -261,9 +265,9 @@ async fn run(ctx: Arc<Context>, booster_session: zenoh::Session) -> Result<()> {
         .publisher::<LowState>("inputs/low_state")
         .build()
         .await?;
+    use ros_z_streams::CreateAnnouncingPublisher;
     let imu_state_pub = node
-        .publisher::<ImuState>("inputs/imu_state")
-        .build()
+        .announcing_publisher::<ImuState>("inputs/imu_state")
         .await?;
     let serial_motor_states_pub = node
         .publisher::<Joints<MotorState>>("inputs/serial_motor_states")

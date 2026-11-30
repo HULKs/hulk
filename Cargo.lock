@@ -6265,6 +6265,7 @@ dependencies = [
  "color-eyre",
  "kinematics",
  "ros-z",
+ "ros-z-streams",
  "ros2",
  "tokio",
  "tracing",
