@@ -8,6 +8,8 @@ mod parameters;
 #[cfg(test)]
 #[path = "../tests/support/parameters.rs"]
 mod test_support;
+#[allow(dead_code, unused_imports)]
+mod tracking;
 
 pub use global_association::GlobalAssociationConfig as GlobalLocalizerParameters;
 pub use parameters::{FieldMarkAssociationParameters, TrackingAssociationParameters};
