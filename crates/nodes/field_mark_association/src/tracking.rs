@@ -665,4 +665,193 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn covariance_volume_does_not_reward_a_distant_plausible_rival() {
+        let mut case = MatchingCase::new(1.0);
+        let mut detections = Vec::with_capacity(3);
+        for (index, class) in [
+            RobocupObjectLabel::LSpot,
+            RobocupObjectLabel::TSpot,
+            RobocupObjectLabel::PenaltySpot,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pixel = point![100.0 + index as f32 * 100.0, 100.0];
+            case.predict(
+                class,
+                0,
+                point![pixel.x() + 1.0, pixel.y() + 1.0],
+                Matrix2x6::zeros(),
+            );
+            detections.push(detection(class, pixel));
+        }
+        // Its Mahalanobis error (0.02) is smaller than the correct match's (0.5), solely
+        // because of its enormous covariance. Gaussian uncertainty volume must penalize it.
+        case.predict(
+            RobocupObjectLabel::LSpot,
+            1,
+            point![10100.0, 10100.0],
+            Matrix2x6::identity() * 1.0e5,
+        );
+        let result = case.associate(&detections).unwrap();
+        assert_eq!(result.associations.len(), 3);
+        for (association, (_, class, feature)) in result.associations.iter().zip(detections) {
+            assert_eq!(association.detection, feature.pixel);
+            assert_eq!(
+                association.field_point.xy(),
+                case.map.landmarks[case.map.landmarks_for_class(class)[0]].xy
+            );
+        }
+    }
+
+    #[test]
+    fn joint_triples_distinguish_inconsistent_neighbors_but_reject_shared_ambiguity() {
+        let mut case = MatchingCase::new(10000.0);
+        let classes = [
+            RobocupObjectLabel::LSpot,
+            RobocupObjectLabel::TSpot,
+            RobocupObjectLabel::PenaltySpot,
+        ];
+        let detections = [
+            detection(classes[0], point![100.0, 100.0]),
+            detection(classes[1], point![200.0, 100.0]),
+            detection(classes[2], point![400.0, 100.0]),
+        ];
+        for (row, &(_, class, feature)) in detections.iter().enumerate() {
+            case.predict(class, 0, feature.pixel, Matrix2x6::identity());
+            case.predict(
+                class,
+                1,
+                point![
+                    feature.pixel.x() + [8.0, -8.0, 16.0][row],
+                    feature.pixel.y()
+                ],
+                Matrix2x6::identity(),
+            );
+        }
+        let result = case.associate(&detections).unwrap();
+        for (association, class) in result.associations.iter().zip(classes) {
+            assert_eq!(
+                association.field_point.xy(),
+                case.map.landmarks[case.map.landmarks_for_class(class)[0]].xy
+            );
+        }
+
+        // Now an entire rival triple has the same shared shift: geometry cannot disambiguate it.
+        for &(_, class, feature) in &detections {
+            case.predict(
+                class,
+                1,
+                point![feature.pixel.x() + 8.0, feature.pixel.y()],
+                Matrix2x6::identity(),
+            );
+        }
+        assert!(case.associate(&detections).is_none());
+
+        // For a common 8-pixel x shift, delta log L = (3 * 8^2) / (2 * (4 + 3 * 10000)).
+        let score_ratio = case.parameters.tracking.score_ratio;
+        case.parameters.tracking.score_ratio = 1.002;
+        assert!(case.associate(&detections).is_some());
+        case.parameters.tracking.score_ratio = 1.004;
+        assert!(case.associate(&detections).is_none());
+        case.parameters.tracking.score_ratio = score_ratio;
+
+        // Rivals beyond the output ceiling still veto; removing them would falsely certify.
+        for &(_, class, feature) in &detections {
+            for (index, shift) in [-79.0, 81.0].into_iter().enumerate() {
+                case.predict(
+                    class,
+                    index,
+                    point![feature.pixel.x() + shift, feature.pixel.y()],
+                    Matrix2x6::identity(),
+                );
+            }
+        }
+        assert!(case.associate(&detections).is_none());
+        for class in classes {
+            case.predictions[case.map.landmarks_for_class(class)[1]] = None;
+        }
+        assert_eq!(case.associate(&detections).unwrap().associations.len(), 3);
+        let mut zero_confidence = detections;
+        zero_confidence[0].2.confidence = 0.0;
+        assert!(case.associate(&zero_confidence).is_none());
+
+        // A unique triple with mutually inconsistent errors must not pass on likelihood gap alone.
+        let class = classes[0];
+        case.predictions[case.map.landmarks_for_class(class)[0]]
+            .as_mut()
+            .unwrap()
+            .pixel = detections[0].2.pixel;
+        assert!(case.associate(&detections).is_none());
+    }
+
+    #[test]
+    fn joint_assignments_require_distinct_landmarks() {
+        let class = RobocupObjectLabel::LSpot;
+        for n in 3..=5 {
+            let mut case = MatchingCase::new(0.0);
+            let mut detections = (0..n - 1)
+                .map(|row| detection(class, point![20.0 * row as f32, 0.0]))
+                .collect::<Vec<_>>();
+            for (row, &(_, _, feature)) in detections.iter().enumerate() {
+                case.predict(class, row, feature.pixel, Matrix2x6::zeros());
+            }
+            // Every row has exactly one gated ID, but the last two rows need the same one.
+            let mut duplicate = detections[n - 2];
+            duplicate.2.pixel = point![duplicate.2.pixel.x() + 2.0, 0.0];
+            detections.push(duplicate);
+            assert!(case.associate(&detections).is_none(), "n={n}");
+        }
+    }
+
+    #[test]
+    fn four_and_five_shared_features_resolve_repeated_class_neighbors_not_coherent_rivals() {
+        let class = RobocupObjectLabel::LSpot;
+        for n in [4, 5] {
+            let mut case = MatchingCase::new(10000.0);
+            let detections = (0..n)
+                .map(|row| detection(class, point![40.0 * row as f32, 100.0]))
+                .collect::<Vec<_>>();
+            for (row, &(_, _, feature)) in detections.iter().enumerate() {
+                case.predict(class, row, feature.pixel, Matrix2x6::identity());
+                case.predict(
+                    class,
+                    n + row,
+                    point![
+                        feature.pixel.x() + [8.0, -8.0, 16.0, -16.0, 24.0][row],
+                        feature.pixel.y()
+                    ],
+                    Matrix2x6::identity(),
+                );
+            }
+            let gates = case.gates(&detections);
+            assert!(
+                gates.rows().into_iter().all(|row| row
+                    .iter()
+                    .filter(|score| score.is_finite())
+                    .count()
+                    == 2 * n)
+            );
+            let result = case.associate(&detections).unwrap();
+            assert_eq!(result.associations.len(), n);
+            for (row, association) in result.associations.iter().enumerate() {
+                assert_eq!(association.detection, detections[row].2.pixel);
+                assert_eq!(
+                    association.field_point.xy(),
+                    case.map.landmarks[case.map.landmarks_for_class(class)[row]].xy
+                );
+            }
+            for (row, &(_, _, feature)) in detections.iter().enumerate() {
+                case.predict(
+                    class,
+                    n + row,
+                    point![feature.pixel.x() + 8.0, feature.pixel.y()],
+                    Matrix2x6::identity(),
+                );
+            }
+            assert!(case.associate(&detections).is_none(), "n={n}");
+        }
+    }
 }
