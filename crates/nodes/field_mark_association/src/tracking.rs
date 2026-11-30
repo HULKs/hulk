@@ -449,3 +449,220 @@ fn project_landmark(
             jacobian,
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{global_config, parameters};
+    use crate::{DetectedVisualFeature, DetectedVisualFeatures, features::filter_detections};
+    use linear_algebra::point;
+    use types::field_dimensions::FieldDimensions;
+    use types::object_detection::RobocupObjectLabel;
+
+    fn map() -> LandmarkMap {
+        LandmarkMap::new(&FieldDimensions::SPL_2025)
+    }
+
+    #[test]
+    fn covariance_numerical_tolerances_are_applied() {
+        let parameters = parameters().tracking;
+        let mut covariance = Matrix6::identity();
+        covariance[(0, 1)] = 5.0e-5;
+        assert!(!valid_covariance(covariance, parameters));
+        covariance[(0, 1)] = f64::from(COVARIANCE_SYMMETRY_TOLERANCE);
+        assert!(valid_covariance(covariance, parameters));
+        covariance[(0, 1)] *= 1.000001;
+        assert!(!valid_covariance(covariance, parameters));
+        covariance = Matrix6::identity();
+        covariance[(0, 0)] = -5.0e-6;
+        assert!(!valid_covariance(covariance, parameters));
+        covariance[(0, 0)] = -f64::from(COVARIANCE_PSD_TOLERANCE);
+        assert!(valid_covariance(covariance, parameters));
+        covariance[(0, 0)] *= 1.000001;
+        assert!(!valid_covariance(covariance, parameters));
+    }
+
+    #[test]
+    fn retained_detection_limit_can_exceed_the_old_ceiling() {
+        let map = map();
+        let features = DetectedVisualFeatures {
+            penalty_spots: (0..33)
+                .map(|index| DetectedVisualFeature {
+                    pixel: point![index as f32 * 10.0, 100.0],
+                    confidence: 1.0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut config = global_config();
+        let mut detections = Vec::new();
+        assert!(filter_detections(&features, &map, config, &mut detections).is_none());
+        config.max_retained_detections = 33;
+        config.validate().unwrap();
+        filter_detections(&features, &map, config, &mut detections).unwrap();
+        assert_eq!(detections.len(), 33);
+    }
+
+    fn detection(class: RobocupObjectLabel, pixel: Point2<Pixel>) -> FilteredDetection {
+        (
+            0,
+            class,
+            DetectedVisualFeature {
+                pixel,
+                confidence: 0.95,
+            },
+        )
+    }
+
+    fn prediction(
+        pixel: Point2<Pixel>,
+        jacobian: Matrix2x6<f64>,
+        noise: &PredictionNoise,
+    ) -> Prediction {
+        Prediction {
+            pixel,
+            covariance: jacobian * noise.pose * jacobian.transpose()
+                + Matrix2::identity() * noise.pixel_variance,
+            jacobian,
+        }
+    }
+
+    struct MatchingCase {
+        map: LandmarkMap,
+        noise: PredictionNoise,
+        predictions: Vec<Option<Prediction>>,
+        parameters: FieldMarkAssociationParameters,
+    }
+
+    impl MatchingCase {
+        fn new(pose_variance: f64) -> Self {
+            let map = map();
+            Self {
+                predictions: vec![None; map.landmarks.len()],
+                map,
+                noise: PredictionNoise {
+                    pose: Matrix6::identity() * pose_variance,
+                    pixel_variance: 4.0,
+                },
+                parameters: parameters(),
+            }
+        }
+
+        fn predict(
+            &mut self,
+            class: RobocupObjectLabel,
+            index: usize,
+            pixel: Point2<Pixel>,
+            jacobian: Matrix2x6<f64>,
+        ) {
+            let id = self.map.landmarks_for_class(class)[index];
+            self.predictions[id] = Some(prediction(pixel, jacobian, &self.noise));
+        }
+
+        fn associate(&self, detections: &[FilteredDetection]) -> Option<AssociationResult> {
+            match_predictions(
+                detections,
+                &self.map,
+                &self.predictions,
+                &self.noise,
+                &self.parameters,
+            )
+        }
+
+        fn gates(&self, detections: &[FilteredDetection]) -> Array2<f32> {
+            prediction_log_likelihoods(
+                detections,
+                &self.map,
+                &self.predictions,
+                self.parameters.global_localizer.mahalanobis_gate,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn joint_gate_preserves_the_configured_two_dimensional_tail_probability() {
+        for (features, expected) in [
+            (1, 9.210000038146973),
+            (2, 13.276312533583777),
+            (3, 16.8114628871141),
+            (4, 20.089770800934367),
+            (5, 23.20875750966771),
+        ] {
+            assert!((joint_mahalanobis_gate(9.21, features) - expected).abs() < 1.0e-11);
+        }
+        for gate in [0.01, 1.0, 9.21, 100.0, 1000.0] {
+            let target_tail = (-f64::from(gate) / 2.0).exp();
+            for features in 1..=5 {
+                let half = joint_mahalanobis_gate(gate, features) / 2.0;
+                let tail = (-half).exp()
+                    * (0..features)
+                        .map(|k| half.powi(k as i32) / (1..=k).map(|i| i as f64).product::<f64>())
+                        .sum::<f64>();
+                assert!(
+                    (tail / target_tail - 1.0).abs() < 1.0e-11,
+                    "gate={gate} features={features} tail={tail} expected={target_tail}"
+                );
+            }
+        }
+        // exp(-g/2) rounds to one here. The small-CDF branch must still find a positive quantile.
+        for gate in [f32::from_bits(1), f32::MIN_POSITIVE] {
+            let confidence = -(-f64::from(gate) / 2.0).exp_m1();
+            for features in 2..=5 {
+                let quantile = joint_mahalanobis_gate(gate, features);
+                let leading_cdf = (quantile / 2.0).powi(features as i32)
+                    / (1..=features).map(|i| i as f64).product::<f64>();
+                assert!(quantile > f64::from(gate));
+                assert!((leading_cdf / confidence - 1.0).abs() < 1.0e-6);
+            }
+        }
+        for features in 1..=5 {
+            let quantile = joint_mahalanobis_gate(f32::MAX, features);
+            assert!(quantile.is_finite() && quantile >= f64::from(f32::MAX));
+        }
+    }
+
+    #[test]
+    fn joint_residual_uses_dimension_calibration_without_losing_its_absolute_gate() {
+        let class = RobocupObjectLabel::LSpot;
+        for n in 3..=5 {
+            let detections = (0..n)
+                .map(|row| detection(class, point![30.0 * row as f32, 0.0]))
+                .collect::<Vec<_>>();
+            let mut case = MatchingCase::new(0.0);
+            let marginal_gate = case.parameters.global_localizer.mahalanobis_gate;
+            let joint_gate = joint_mahalanobis_gate(marginal_gate, n);
+            for (total_error, accepted) in [
+                ((f64::from(marginal_gate) + joint_gate) / 2.0, true),
+                (joint_gate + 1.0, false),
+            ] {
+                let shift = (case.noise.pixel_variance * total_error / n as f64).sqrt() as f32;
+                for (row, (_, _, detection)) in detections.iter().enumerate() {
+                    case.predict(
+                        class,
+                        row,
+                        point![detection.pixel.x() + shift, 0.0],
+                        Matrix2x6::zeros(),
+                    );
+                }
+                let gates = case.gates(&detections);
+                assert!(
+                    gates.rows().into_iter().all(|row| row
+                        .iter()
+                        .filter(|score| score.is_finite())
+                        .count()
+                        == 1)
+                );
+                let result = case.associate(&detections);
+                assert_eq!(
+                    result.is_some(),
+                    accepted,
+                    "n={n} error={total_error} gate={joint_gate}"
+                );
+                if let Some(result) = result {
+                    assert_eq!(result.associations.len(), n);
+                }
+            }
+        }
+    }
+}
