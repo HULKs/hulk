@@ -17,7 +17,7 @@ use types::{
 };
 
 use super::{GlobalAssociationConfig, solver};
-use crate::test_support::parameters;
+use crate::test_support::{global_config, parameters};
 use crate::{
     AssociationInput, AssociationResult, DetectedVisualFeature, DetectedVisualFeatures,
     FieldMarkAssociationParameters, GlobalAssociationInput, HeadingConstraint,
@@ -136,6 +136,51 @@ fn stationary_three() -> [(RobocupObjectLabel, Point2<Field>); 3] {
     ]
 }
 
+#[test]
+fn only_tracking_can_use_the_motion_posterior_without_imu() {
+    use types::localization::{LocalizationState, LocalizationStatus};
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = calibrated_parameters();
+    let mut status = LocalizationStatus {
+        time: Time::from_nanos(900_000_000),
+        epoch: 0,
+        generation: 0,
+        state: LocalizationState::LostTrack,
+        heading: None,
+    };
+    let associate = |status: &LocalizationStatus| {
+        associate_visual_features(
+            AssociationInput {
+                status,
+                attitude: None,
+                tracking: Some(&geometry),
+                visual_features: &features,
+                robot_to_camera: robot_to_camera(),
+                camera_intrinsic: intrinsic(),
+                field_dimensions: &FieldDimensions::SPL_2025,
+                time: Time::from_nanos(1_000_000_000),
+            },
+            &parameters,
+        )
+    };
+    assert!(associate(&status).is_none());
+    status.state = LocalizationState::Tracking;
+    let result = associate(&status).unwrap();
+    assert_eq!(result.source, VisualAssociationSource::Tracking);
+    assert_eq!(result.associations.len(), 3);
+    for count in 1..=2 {
+        let sparse = project(stationary_three().into_iter().take(count), &geometry);
+        let result = associate_visual_features(input(&sparse, &geometry), &parameters).unwrap();
+        assert_eq!(result.associations.len(), count);
+    }
+    status.state = LocalizationState::LostTrack;
+    status.time = Time::from_nanos(1_000_000_000);
+    assert!(associate(&status).is_none());
+    status.state = LocalizationState::Startup;
+    assert!(associate(&status).is_none());
+}
+
 fn key(result: &AssociationResult) -> Vec<([f32; 2], [f32; 2])> {
     result
         .associations
@@ -220,6 +265,25 @@ impl RecordedStartup {
             heading: None,
         }
     }
+}
+
+#[test]
+fn recorded_epoch4_later_crossing_consensus_remains_available() {
+    let frame: RecordedStartup =
+        serde_json::from_str(include_str!("robot45_epoch4_good.json")).unwrap();
+    let features = frame.features();
+    let result =
+        associate_global_visual_features(frame.input(&features, &global_config())).unwrap();
+    assert_eq!(
+        key(&result),
+        vec![
+            ([496.75, 140.84375], [-6.045, -3.95]),
+            ([305.5, 90.53125], [-9.035, -2.45]),
+            ([48.140625, 130.53125], [-10.955, -6.965]),
+            ([200.4375, 96.3125], [-10.955, -3.95]),
+            ([245.75, 85.90625], [-10.955, -2.45]),
+        ]
+    );
 }
 
 fn sparse_retained_covariance() -> Matrix6<f64> {
