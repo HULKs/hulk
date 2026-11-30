@@ -1,0 +1,192 @@
+use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration};
+
+use booster::ImuState;
+use color_eyre::{Result, eyre::eyre};
+use kinematics::robot_kinematics::RobotKinematics;
+use processor::Processor;
+use ros_z::{
+    context::Context,
+    node::Node,
+    parameter::NodeParametersExt,
+    qos::{QosDurability, QosHistory, QosProfile},
+};
+use ros_z_streams::{CreateFutureMapBuilder, FutureMap, FutureQueueSubscriber, FutureResult};
+use tokio::{sync::mpsc, task::JoinSet};
+use types::{
+    camera_geometry::{CameraGeometry, camera_geometry_at},
+    localization::{LocalizationEstimate, LocalizationStatus},
+    object_detection::{Object, RobocupObjectLabel},
+    odometry::KinematicOdometryDelta,
+    primary_state::PrimaryState,
+    time_wrapper::TimeWrapper,
+    visual_odometry::VisualOdometer,
+};
+
+use crate::Localization3dParameters;
+
+mod processor;
+
+type Detections = Vec<Object<RobocupObjectLabel>>;
+type Inputs = FutureMap<(
+    FutureQueueSubscriber<ImuState>,
+    FutureQueueSubscriber<Detections>,
+    FutureQueueSubscriber<KinematicOdometryDelta>,
+    FutureQueueSubscriber<VisualOdometer>,
+    FutureQueueSubscriber<TimeWrapper<RobotKinematics>>,
+)>;
+type Batch = FutureResult<Measurements>;
+type Measurements = (
+    Option<ImuState>,
+    Option<Detections>,
+    Option<KinematicOdometryDelta>,
+    Option<VisualOdometer>,
+    Option<TimeWrapper<RobotKinematics>>,
+);
+
+async fn inputs(node: &Node, lag: Duration) -> Result<Inputs> {
+    Ok(node
+        .create_future_map_builder()
+        .create_future_subscriber("inputs/imu_state", lag)
+        .await?
+        .create_future_subscriber("detected_objects", lag)
+        .await?
+        .create_future_subscriber("odometry/kinematic_delta", lag)
+        .await?
+        .create_future_subscriber(
+            "visual_odometry/current_left_camera_to_visual_odometer",
+            lag,
+        )
+        .await?
+        .create_future_subscriber("robot_kinematics", lag)
+        .await?
+        .build())
+}
+
+pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+    Box::pin(run(ctx))
+}
+
+// Keep reading announcements while the worker runs global matching.
+async fn collect(
+    node: Arc<Node>,
+    mut source: Inputs,
+    lag: Duration,
+    timeout: Duration,
+    sender: mpsc::Sender<Batch>,
+) -> Result<()> {
+    let mut deadline = node.clock().now().saturating_add(timeout);
+    loop {
+        tokio::select! {
+            biased;
+            _ = node.clock().sleep_until(deadline) => {
+                // A publisher may disappear after announcing a sample. Drop the whole ordering
+                // window and let the consumer handle the IMU gap.
+                tracing::warn!("localization input watermark stalled; reconnecting");
+                source = inputs(&node,lag).await?;
+                deadline = node.clock().now().saturating_add(timeout);
+            }
+            item = source.recv() => {
+                let batch = item?.persistent;
+                if !batch.is_empty() {
+                    sender.send(batch).await?;
+                    deadline = node.clock().now().saturating_add(timeout);
+                }
+            }
+        }
+    }
+}
+
+pub async fn run(ctx: Arc<Context>) -> Result<()> {
+    let node = Arc::new(ctx.create_node("localization3d").build().await?);
+    let settings = node.bind_parameter_as::<Localization3dParameters>("localization3d")?;
+    let mut changes = settings.subscribe();
+    let baseline = settings.snapshot();
+    settings.add_validation_hook(move |candidate| baseline.typed().validate_update(candidate))?;
+    let startup = settings.snapshot();
+    let startup = startup.typed();
+    let cameras = node
+        .subscriber::<TimeWrapper<CameraGeometry>>("camera_geometry")
+        .cache(startup.inputs.camera_cache)
+        .with_stamp(|v| v.time)
+        .build()
+        .await?;
+    let latched = QosProfile {
+        durability: QosDurability::TransientLocal,
+        history: QosHistory::KeepLast(NonZeroUsize::MIN),
+        ..Default::default()
+    };
+    let primary = node
+        .subscriber::<PrimaryState>("primary_state")
+        .qos(latched)
+        .build()
+        .await?;
+    let estimates = node
+        .publisher::<LocalizationEstimate>("localization/estimate")
+        .build()
+        .await?;
+    let statuses = node
+        .publisher::<LocalizationStatus>("localization/status")
+        .qos(latched)
+        .build()
+        .await?;
+    let source = inputs(&node, startup.timing.announcement_lag).await?;
+    let (sender, mut batches) = mpsc::channel(startup.inputs.imu_queue);
+    let mut collector = JoinSet::new();
+    collector.spawn(collect(
+        node.clone(),
+        source,
+        startup.timing.announcement_lag,
+        startup.tracking_timeout,
+        sender,
+    ));
+    let mut processor = Processor::new(node.clock().now());
+    let mut published = processor.tracker.status;
+    statuses.publish(node.clock().now(), &published).await?;
+    let mut damping = true;
+    tracing::info!("localization3d running ordered invariant EKF");
+    loop {
+        let deadline = processor.tracker.deadline(settings.snapshot().typed());
+        let batch = tokio::select! {
+            biased;
+            state = primary.recv() => {
+                let next = state? == PrimaryState::Damping;
+                if damping && !next {
+                    processor.start_epoch(node.clock().now());
+                }
+                damping = next;
+                None
+            }
+            changed = changes.changed() => {
+                changed?;
+                None
+            }
+            _ = async {
+                match deadline {
+                    Some(time) => node.clock().sleep_until(time).await,
+                    None => std::future::pending().await,
+                }
+            } => None,
+            result = collector.join_next() => return result.ok_or_else(||eyre!("missing input collector"))??,
+            item = batches.recv() => Some(item.ok_or_else(||eyre!("input collector stopped"))?),
+        };
+        let config = settings.snapshot();
+        let p = config.typed();
+        for (time, measurements) in batch.into_iter().flatten() {
+            let now = node.clock().now();
+            processor.process(time, now, measurements, p, || {
+                camera_geometry_at(&cameras, time, p.timing.max_camera_gap)
+            });
+        }
+        let estimate = processor.finish_batch(node.clock().now(), p);
+        let tracker = &processor.tracker;
+        if published != tracker.status {
+            statuses
+                .publish(node.clock().now(), &tracker.status)
+                .await?;
+            published = tracker.status;
+        }
+        if let Some(estimate) = estimate {
+            estimates.publish(estimate.time, &estimate).await?;
+        }
+    }
+}

@@ -1,5 +1,6 @@
 pub mod alignment;
 pub mod ekf;
+mod ekf_node;
 pub mod ekf_tracking;
 pub mod heading;
 mod parameters;
@@ -8,6 +9,7 @@ mod pose;
 #[cfg(test)]
 mod test_support;
 
+pub use ekf_node::{run, run_boxed};
 pub use parameters::{
     AccelerometerParameters, ImuBiasParameters, ImuParameters, InputParameters,
     KinematicOdometryNoise, Localization3dParameters, ModelParameters, TimingParameters,
