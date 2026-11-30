@@ -1,4 +1,4 @@
-use nalgebra::{AbstractRotation, SimdRealField};
+use nalgebra::{AbstractRotation, SimdRealField, Translation3, UnitQuaternion};
 
 use crate::{
     Orientation2, Orientation3, Point, Point2, Point3, Pose2, Pose3, Rotation2, Rotation3,
@@ -11,7 +11,7 @@ use crate::{
 pub type Isometry<From, To, const DIMENSION: usize, T, Rotation> =
     Transform<From, To, nalgebra::Isometry<T, Rotation, DIMENSION>>;
 pub type Isometry2<From, To, T = f32> = Isometry<From, To, 2, T, nalgebra::UnitComplex<T>>;
-pub type Isometry3<From, To, T = f32> = Isometry<From, To, 3, T, nalgebra::UnitQuaternion<T>>;
+pub type Isometry3<From, To, T = f32> = Isometry<From, To, 3, T, UnitQuaternion<T>>;
 
 // Any Dimension
 
@@ -74,6 +74,21 @@ where
     /// Returns the source frame's orientation expressed in the destination frame.
     pub fn orientation(&self) -> Orientation2<To, T> {
         Orientation2::wrap(self.inner.rotation)
+    }
+
+    /// Lift translation and yaw into 3D without changing the source or target frame.
+    pub fn to_3d(&self) -> Isometry3<From, To, T> {
+        Isometry3::wrap(nalgebra::Isometry3::from_parts(
+            Translation3::new(
+                self.inner.translation.x,
+                self.inner.translation.y,
+                T::zero(),
+            ),
+            UnitQuaternion::from_axis_angle(
+                &nalgebra::Vector3::z_axis(),
+                self.inner.rotation.angle(),
+            ),
+        ))
     }
 }
 
@@ -155,12 +170,12 @@ where
     }
 }
 
-impl<From, To, T> core::convert::From<nalgebra::UnitQuaternion<T>> for Isometry3<From, To, T>
+impl<From, To, T> core::convert::From<UnitQuaternion<T>> for Isometry3<From, To, T>
 where
     T::Element: SimdRealField,
     T: SimdRealField + Copy,
 {
-    fn from(value: nalgebra::UnitQuaternion<T>) -> Self {
+    fn from(value: UnitQuaternion<T>) -> Self {
         Self::wrap(nalgebra::Isometry::from_parts(
             nalgebra::Translation::identity(),
             value,
@@ -178,5 +193,22 @@ where
             nalgebra::Translation::identity(),
             value.inner,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::vector;
+
+    #[test]
+    fn planar_lift_preserves_xy_action_and_height() {
+        let planar: Isometry2<(), (), f64> =
+            Isometry2::wrap(nalgebra::Isometry2::new(vector![1.0, -2.0], 0.7));
+        let point = nalgebra::Point3::new(0.3, -0.4, 0.6);
+        let lifted = planar.to_3d().inner * point;
+        let projected = planar.inner * nalgebra::Point2::new(point.x, point.y);
+        assert!((lifted.xy() - projected).norm() < 1.0e-12);
+        assert_eq!(lifted.z, point.z);
     }
 }
