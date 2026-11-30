@@ -1,6 +1,9 @@
 //! Align camera bearings with known marks on the ground plane.
 
-use nalgebra::{Matrix2, Matrix2x3, Matrix3, Rotation2, SMatrix, UnitComplex, Vector2, Vector3};
+use nalgebra::{
+    Matrix2, Matrix2x3, Matrix3, Matrix4, Rotation2, SMatrix, UnitComplex, Vector2, Vector3,
+    Vector4,
+};
 
 /// Fit `field = translation + height * rotation * unit_ground_point`. Intersect each levelled ray
 /// with a plane one metre below the camera to get a unit ground point. The fitted translation
@@ -182,6 +185,65 @@ impl GravityCamera {
                 Some(sum + error.norm_squared())
             })
             .filter(|error| error.is_finite())
+    }
+
+    const REFINEMENT_STEPS: usize = 8;
+    const DAMPING_TRIALS: [f64; 4] = [1.0e-5, 1.0e-3, 0.1, 10.0];
+
+    /// Refine the seed with up to eight damped Gauss–Newton steps, each a 4×4 solve. Keep the
+    /// current pose when a trial fails.
+    pub fn refine(
+        &self,
+        mut pose: GroundPose,
+        observations: &[(Vector2<f64>, Vector2<f64>)],
+        valid: impl Fn(GroundPose) -> bool,
+    ) -> Option<GroundPose> {
+        if observations.len() < 3 || !pose.is_valid() || !valid(pose) {
+            return None;
+        }
+        let mut cost = self.squared_error(pose, observations)?;
+        for _ in 0..Self::REFINEMENT_STEPS {
+            let mut information = Matrix4::zeros();
+            let mut rhs = Vector4::zeros();
+            for (field, pixel) in observations {
+                let projection = self.project(pose, *field)?;
+                information += projection.jacobian.transpose() * projection.jacobian;
+                rhs -= projection.jacobian.transpose() * (projection.pixel - pixel);
+            }
+            let mut accepted = None;
+            for damping in Self::DAMPING_TRIALS {
+                let mut damped = information;
+                for i in 0..4 {
+                    damped[(i, i)] += damping * information[(i, i)].max(1.0e-6);
+                }
+                let Some(delta) = damped.cholesky().map(|factor| factor.solve(&rhs)) else {
+                    continue;
+                };
+                let trial = GroundPose {
+                    position: pose.position + delta.xy(),
+                    yaw: pose.yaw + delta.z,
+                    height: pose.height + delta.w,
+                };
+                if !trial.is_valid() || !valid(trial) {
+                    continue;
+                }
+                if let Some(error) = self.squared_error(trial, observations)
+                    && error < cost
+                {
+                    accepted = Some((trial, error, delta.norm_squared()));
+                    break;
+                }
+            }
+            let Some((trial, error, step)) = accepted else {
+                break;
+            };
+            pose = trial;
+            cost = error;
+            if step < 1.0e-10 {
+                break;
+            }
+        }
+        Some(pose)
     }
 }
 
