@@ -20,6 +20,7 @@ use bevy::{
         settings::RenderCreation,
         texture::ManualTextureView,
     },
+    window::RequestRedraw,
 };
 use eframe::{
     egui::{
@@ -51,17 +52,33 @@ impl BevyWidget {
 
 impl Widget for &mut BevyWidget {
     fn ui(self, ui: &mut eframe::egui::Ui) -> eframe::egui::Response {
-        let response = ui.allocate_response(ui.available_size(), Sense::all());
+        let response = ui.allocate_response(
+            ui.available_size(),
+            Sense::all().difference(Sense::focusable_noninteractive()),
+        );
+        let size = response.rect.size() * ui.pixels_per_point();
+        if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+            return response;
+        }
         process_egui_input(self.bevy_app.world_mut(), ui, &response);
 
         let mut render_target = self.bevy_app.world_mut().resource_mut::<BevyRenderTarget>();
-        render_target.set_output_size(response.rect.size() * ui.pixels_per_point());
+        render_target.set_output_size(size.ceil());
         let image = egui::Image::new(render_target.image_source())
             .maintain_aspect_ratio(false)
             .fit_to_exact_size(response.rect.size())
             .uv(render_target.uv());
 
         self.bevy_app.update();
+        // The controller requests redraws until the user lets go and the camera stops moving.
+        if !self
+            .bevy_app
+            .world()
+            .resource::<Messages<RequestRedraw>>()
+            .is_empty()
+        {
+            ui.ctx().request_repaint();
+        }
 
         ui.put(response.rect, image)
     }
@@ -79,18 +96,17 @@ impl BevyRenderTarget {
     const TEXTURE_HANDLE: ManualTextureViewHandle = ManualTextureViewHandle(0);
 
     fn set_output_size(&mut self, size: egui::Vec2) {
-        if self.texture.size().width < size.x as u32 || self.texture.size().height < size.y as u32 {
-            let mut new_size = Vec2::new(
-                self.texture.size().width as f32,
-                self.texture.size().height as f32,
-            );
-            while new_size.x < size.x || new_size.y < size.y {
-                new_size *= 2.0;
-            }
-            debug!("New render texture size: {new_size}");
+        self.output_size = size;
+        let allocated = self.allocated_size();
+        let mut new_size = allocated;
+        while new_size.x < size.x || new_size.y < size.y {
+            new_size *= 2.0;
+        }
+        if new_size != allocated {
+            debug!("New render texture size: {new_size:?}");
+            self.free_texture();
             (self.texture, self.texture_id) = Self::create_texture(new_size, &self.wgpu_state);
         }
-        self.output_size = size;
     }
 
     fn uv(&self) -> egui::Rect {
@@ -114,8 +130,13 @@ impl BevyRenderTarget {
         )
     }
 
+    fn free_texture(&self) {
+        let mut renderer = self.wgpu_state.renderer.write();
+        renderer.free_texture(&self.texture_id);
+    }
+
     fn create_texture(
-        size: Vec2,
+        size: egui::Vec2,
         wgpu_state: &eframe::egui_wgpu::RenderState,
     ) -> (wgpu::Texture, egui::TextureId) {
         let size = wgpu::Extent3d {
@@ -149,6 +170,12 @@ impl BevyRenderTarget {
     }
 }
 
+impl Drop for BevyRenderTarget {
+    fn drop(&mut self) {
+        self.free_texture();
+    }
+}
+
 struct EguiRenderPlugin {
     wgpu_state: eframe::egui_wgpu::RenderState,
 }
@@ -160,8 +187,9 @@ impl Plugin for EguiRenderPlugin {
         let device = self.wgpu_state.device.clone();
         let adapter = self.wgpu_state.adapter.clone();
 
+        let output_size = egui::Vec2::splat(512.0);
         let (bevy_render_target, texture_id) =
-            BevyRenderTarget::create_texture(Vec2::new(512.0, 512.0), &self.wgpu_state);
+            BevyRenderTarget::create_texture(output_size, &self.wgpu_state);
         let plugin = RenderPlugin {
             render_creation: RenderCreation::manual(
                 RenderDevice::new(device),
@@ -178,7 +206,7 @@ impl Plugin for EguiRenderPlugin {
             .insert_resource(BevyRenderTarget {
                 texture: bevy_render_target,
                 texture_id,
-                output_size: egui::Vec2::new(512.0, 512.0),
+                output_size,
                 wgpu_state: self.wgpu_state.clone(),
             })
             .add_plugins(MinimalPanOrbitCameraPlugin)
@@ -237,12 +265,12 @@ fn setup_camera(
         },
         RenderTarget::TextureView(BevyRenderTarget::TEXTURE_HANDLE),
         Transform::from_xyz(1.0, 1.0, 1.0).looking_at(Vec3::ZERO, Vec3::Y),
-        PanOrbitCamera::default(),
+        PanOrbitCamera::default().with_initial_anchor_depth(Vec3::ONE.length() as f64),
     ));
 }
 
 fn update_camera_render_target(
-    mut camera: Single<&mut Camera>,
+    mut camera: Single<&mut Camera, With<PanOrbitCamera>>,
     target: Res<BevyRenderTarget>,
     mut manual_texture_view: ResMut<ManualTextureViews>,
 ) {
@@ -251,7 +279,7 @@ fn update_camera_render_target(
         BevyRenderTarget::TEXTURE_HANDLE,
         ManualTextureView::with_default_format(
             texture.create_view(&wgpu::TextureViewDescriptor::default()),
-            UVec2::new(target.texture.size().width, target.texture.size().width),
+            UVec2::new(target.texture.size().width, target.texture.size().height),
         ),
     );
     camera.viewport = Some(Viewport {
@@ -301,19 +329,6 @@ fn process_egui_input(world: &mut World, ui: &mut Ui, response: &Response) {
     ui.input(|input| {
         for event in &input.events {
             match event {
-                // TODO: Forward these events
-                // Event::Copy => todo!(),
-                // Event::Cut => todo!(),
-                // Event::Paste(_) => todo!(),
-                // Event::Text(_) => todo!(),
-                // Event::Key {
-                //     key,
-                //     physical_key,
-                //     pressed,
-                //     repeat,
-                //     modifiers,
-                // } => {}
-                // Event::PointerMoved(pos2) => {}
                 Event::MouseMoved(egui::Vec2 { x, y }) => {
                     let mut mouse = world.resource_mut::<Messages<MouseMotion>>();
                     mouse.write(MouseMotion {
@@ -321,10 +336,7 @@ fn process_egui_input(world: &mut World, ui: &mut Ui, response: &Response) {
                     });
                 }
                 Event::PointerButton {
-                    pos: _,
-                    button,
-                    pressed,
-                    modifiers: _,
+                    button, pressed, ..
                 } => {
                     let button = match button {
                         PointerButton::Primary => MouseButton::Left,
@@ -344,24 +356,14 @@ fn process_egui_input(world: &mut World, ui: &mut Ui, response: &Response) {
                         window: Entity::PLACEHOLDER,
                     });
                 }
-                // Event::PointerGone => {}
-                // Event::Zoom(_) => todo!(),
-                // Event::Ime(ime_event) => todo!(),
-                // Event::Touch {
-                //     device_id,
-                //     id,
-                //     phase,
-                //     pos,
-                //     force,
-                // } => todo!(),
                 Event::MouseWheel {
                     unit, delta, phase, ..
                 } => {
-                    let unit = match unit {
-                        MouseWheelUnit::Point => MouseScrollUnit::Pixel,
-                        MouseWheelUnit::Line => MouseScrollUnit::Line,
+                    let (unit, delta) = match unit {
+                        MouseWheelUnit::Point => (MouseScrollUnit::Pixel, *delta),
+                        MouseWheelUnit::Line => (MouseScrollUnit::Line, *delta),
                         MouseWheelUnit::Page => {
-                            unimplemented!("this seems to be unused anyways")
+                            (MouseScrollUnit::Pixel, *delta * response.rect.size())
                         }
                     };
                     let mut buttons = world.resource_mut::<Messages<MouseWheel>>();
@@ -382,4 +384,25 @@ fn process_egui_input(world: &mut World, ui: &mut Ui, response: &Response) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_viewport_does_not_access_render_resources() {
+        let context = egui::Context::default();
+        let mut widget = BevyWidget {
+            bevy_app: App::new(),
+        };
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let mut ui = Ui::new(
+                ui.ctx().clone(),
+                egui::Id::unique("empty_viewport"),
+                egui::UiBuilder::new().max_rect(egui::Rect::ZERO),
+            );
+            ui.add(&mut widget);
+        });
+    }
 }
