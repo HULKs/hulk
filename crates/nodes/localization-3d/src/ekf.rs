@@ -12,6 +12,7 @@ use state::*;
 
 // Chi-squared gates for squared normalized innovations: residual dimension and quantile.
 const CHI_SQUARED_1D_999: f64 = 10.83;
+const CHI_SQUARED_2D_99: f64 = 9.21;
 const CHI_SQUARED_3D_999: f64 = 16.3;
 
 struct Innovation<const M: usize> {

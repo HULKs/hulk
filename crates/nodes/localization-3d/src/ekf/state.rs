@@ -9,7 +9,7 @@ use types::localization::PoseEstimate;
 use super::lie;
 use crate::{
     Localization3dParameters,
-    parameters::{AccelerometerParameters, ImuParameters, ModelParameters},
+    parameters::{AccelerometerParameters, ImuParameters, KinematicOdometryNoise, ModelParameters},
 };
 
 pub(super) const ROTATION: usize = 0;
@@ -17,6 +17,7 @@ pub(super) const VELOCITY: usize = 3;
 pub(super) const POSITION: usize = 6;
 pub(super) const GYRO_BIAS: usize = 9;
 pub(super) const ACCEL_BIAS: usize = 12;
+pub(super) const LEG: usize = INERTIAL;
 pub(super) const MOTION: usize = GYRO_BIAS;
 pub(super) const INERTIAL: usize = ACCEL_BIAS + 3;
 pub(super) const DIM: usize = 30;
@@ -39,6 +40,8 @@ pub struct State {
     pub(super) covariance: Covariance,
     /// Source time through which the filter has processed motion.
     pub(super) time: Time,
+    /// Time and Robot → Local pose at the end of the last leg odometry interval.
+    pub(super) leg: Option<(Time, Isometry3<Robot, Local, f64>)>,
     pub(super) max_imu_gap: Duration,
     pub(super) model: ModelParameters,
     pub(super) imu: ImuParameters,
@@ -46,6 +49,23 @@ pub struct State {
     pub(super) accelerometer_random_walk: f64,
     pub(super) accelerometer: Option<AccelerometerParameters>,
     pub(super) accelerometer_process_noise_variance: f64,
+    pub(super) kinematic_odometry_noise: Option<KinematicOdometryNoise>,
+}
+
+/// Derivative of atan2(y, x) under a left rotation. A vertical forward axis has no heading.
+pub(super) fn heading_jacobian(
+    forward: nalgebra::Vector3<f64>,
+    min_horizontal_squared: f64,
+) -> Option<nalgebra::RowVector3<f64>> {
+    let horizontal = forward.xy().norm_squared();
+    if horizontal < min_horizontal_squared {
+        return None;
+    }
+    Some(nalgebra::RowVector3::new(
+        -forward.x * forward.z / horizontal,
+        -forward.y * forward.z / horizontal,
+        1.0,
+    ))
 }
 
 impl State {
@@ -61,6 +81,7 @@ impl State {
             accelerometer_bias: Vector3::zeros(),
             covariance: Covariance::zeros(),
             time,
+            leg: None,
             max_imu_gap: p.timing.max_imu_gap,
             model: p.model.clone(),
             imu: p.imu.clone(),
@@ -68,6 +89,7 @@ impl State {
             accelerometer_random_walk: p.imu_bias.accelerometer_random_walk,
             accelerometer: p.accelerometer.clone(),
             accelerometer_process_noise_variance: p.accelerometer_process_noise_variance,
+            kinematic_odometry_noise: p.kinematic_odometry_noise.clone(),
         };
         for (offset, sigma) in [
             (ROTATION, 0.1),
@@ -157,5 +179,26 @@ impl State {
         }
         self.gyroscope_bias.inner += delta.fixed_rows::<3>(GYRO_BIAS);
         self.accelerometer_bias.inner += delta.fixed_rows::<3>(ACCEL_BIAS);
+        if let Some((.., pose)) = &mut self.leg {
+            let step = delta.fixed_rows::<6>(LEG).into_owned();
+            if step.norm_squared() != 0.0 {
+                pose.inner = lie::exp(&step) * pose.inner;
+                self.reset(LEG, lie::right_jacobian(&-step));
+            }
+        }
+    }
+
+    pub(super) fn clone_pose_covariance(&mut self, offset: usize) {
+        // Copy rows before columns so the column copy also fills the clone's own covariance.
+        for (source, target) in [(ROTATION, offset), (POSITION, offset + 3)] {
+            let rows = self.covariance.fixed_rows::<3>(source).into_owned();
+            self.covariance.fixed_rows_mut::<3>(target).copy_from(&rows);
+        }
+        for (source, target) in [(ROTATION, offset), (POSITION, offset + 3)] {
+            let columns = self.covariance.fixed_columns::<3>(source).into_owned();
+            self.covariance
+                .fixed_columns_mut::<3>(target)
+                .copy_from(&columns);
+        }
     }
 }

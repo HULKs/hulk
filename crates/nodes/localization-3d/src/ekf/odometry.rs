@@ -1,6 +1,8 @@
-use nalgebra::{Matrix1, Matrix3, SMatrix, Vector3, vector};
+use nalgebra::{Matrix1, Matrix2, Matrix3, Rotation2, SMatrix, Vector2, Vector3, vector};
+use types::odometry::KinematicOdometryDelta;
 
-use super::{CHI_SQUARED_1D_999, CHI_SQUARED_3D_999, state::*};
+use super::{CHI_SQUARED_1D_999, CHI_SQUARED_2D_99, CHI_SQUARED_3D_999, state::*};
+use crate::parameters::KinematicOdometryNoise;
 
 impl State {
     pub fn observe_up(&mut self, up: Vector3<f64>, dt: f64) {
@@ -53,5 +55,69 @@ impl State {
             Matrix1::new(self.model.foot_sigma.powi(2)),
             gate,
         );
+    }
+
+    pub(super) fn leg_model(
+        &self,
+        measured: Vector2<f64>,
+    ) -> Option<(SMatrix<f64, 2, DIM>, Vector2<f64>)> {
+        let (_, previous) = self.leg?;
+        let current = self.robot_to_local.inner.translation.vector;
+        let previous = previous.inner;
+        let forward = previous.rotation * Vector3::x();
+        let yaw_j = heading_jacobian(forward, 1e-6)?;
+        let yaw = Rotation2::new(-forward.y.atan2(forward.x));
+        let d = current - previous.translation.vector;
+        let predicted = yaw * d.xy();
+        let mut h = SMatrix::<f64, 2, DIM>::zeros();
+        let xy = yaw.matrix();
+        h.fixed_view_mut::<2, 3>(0, ROTATION)
+            .copy_from(&(-xy * current.cross_matrix().fixed_rows::<2>(0)));
+        h.fixed_view_mut::<2, 2>(0, POSITION).copy_from(xy);
+        h.fixed_view_mut::<2, 3>(0, LEG).copy_from(
+            &(xy * previous
+                .translation
+                .vector
+                .cross_matrix()
+                .fixed_rows::<2>(0)
+                - Vector2::new(-predicted.y, predicted.x) * yaw_j),
+        );
+        h.fixed_view_mut::<2, 2>(0, LEG + 3).copy_from(&-xy);
+        Some((h, measured - predicted))
+    }
+
+    pub(crate) fn kinematic_noise_for(
+        &self,
+        sample: &KinematicOdometryDelta,
+    ) -> Option<&KinematicOdometryNoise> {
+        if sample.time != self.time || sample.previous_time >= self.time {
+            return None;
+        }
+        self.kinematic_odometry_noise.as_ref()
+    }
+
+    pub fn observe_kinematic_odometry(&mut self, sample: KinematicOdometryDelta) {
+        let Some(p) = self.kinematic_noise_for(&sample) else {
+            return;
+        };
+        if self
+            .leg
+            .is_some_and(|(time, _)| time == sample.previous_time)
+        {
+            let variance = p.position_sigma.map(|s| s * s)
+                + p.translation_variance_per_second
+                    * self.time.abs_diff(sample.previous_time).as_secs_f64();
+            let measured = sample.current_to_previous.inner.translation.vector.cast();
+            if let Some((h, residual)) = self.leg_model(measured) {
+                self.correct(
+                    h,
+                    residual,
+                    Matrix2::from_diagonal(&variance),
+                    CHI_SQUARED_2D_99,
+                );
+            }
+        }
+        self.clone_pose_covariance(LEG);
+        self.leg = Some((self.time, self.robot_to_local));
     }
 }
