@@ -1,3 +1,9 @@
+mod parameters;
 mod pose;
 
+pub use parameters::{
+    AccelerometerParameters, ImuBiasParameters, ImuParameters, InputParameters,
+    KinematicOdometryNoise, Localization3dParameters, ModelParameters, TimingParameters,
+    VisualParameters,
+};
 pub use pose::initial_robot_to_local_from_imu;
