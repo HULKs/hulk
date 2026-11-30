@@ -12,10 +12,10 @@ use color_eyre::{
     eyre::{Context, ContextCompat, bail},
 };
 use nalgebra as na;
+use ros_z::time::Time;
 use ros2::sensor_msgs::camera_info::CameraInfo;
 use stereo_visual_odometry::{
-    OdometryDiagnostics, parameters::StereoVisualOdometryPoseEstimationParameters,
-    pipeline::VisualOdometryPipeline,
+    OdometryDiagnostics, StereoVisualOdometryPoseEstimationParameters, VisualOdometryPipeline,
 };
 use types::{nv12_image::Nv12Image, stereo_camera_info::StereoCameraInfo};
 use zip::ZipArchive;
@@ -167,8 +167,9 @@ fn run_sequence(
         metrics.prepare_durations.push(prepare_start.elapsed());
 
         let process_start = Instant::now();
-        let estimated_previous_to_current =
-            pipeline.process(&left, &right, pose_estimation_parameters)?;
+        let time = Time::from_nanos(frame_index as i64 * 100_000_000);
+        let output = pipeline.process(&left, &right, time, pose_estimation_parameters);
+        let estimated_previous_to_current = output.previous_to_current();
         let process_duration = process_start.elapsed();
         metrics.process_durations.push(process_duration);
         black_box(&estimated_previous_to_current);

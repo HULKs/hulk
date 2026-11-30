@@ -9585,6 +9585,7 @@ dependencies = [
  "png",
  "projection",
  "ros-z",
+ "ros-z-streams",
  "ros2",
  "serde",
  "tokio",
