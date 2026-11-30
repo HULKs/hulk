@@ -3,14 +3,15 @@ use crate::test_support::{accelerometer, image, parameters};
 
 use super::alignment::Projection;
 use booster::ImuState;
-use linear_algebra::{IntoTransform, Isometry2, vector};
-use nalgebra::{Isometry3, Matrix2, SMatrix, SVector, Vector2, Vector3};
+use linear_algebra::{IntoTransform, Isometry2, point, vector};
+use nalgebra::Matrix4;
+use nalgebra::{Isometry3, Matrix2, Matrix6, SMatrix, SVector, Vector2, Vector3};
 use ros_z::time::Time;
-use types::visual_odometry::VisualOdometryDelta;
 use types::{
     camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
     visual_odometry::VisualOdometer,
 };
+use types::{visual_localization::VisualAssociationSource, visual_odometry::VisualOdometryDelta};
 
 fn ms(value: i64) -> Time {
     Time::from_nanos(value * 1_000_000)
@@ -264,6 +265,68 @@ fn clone_covariance_and_interleaved_stream_gaps() {
     s.observe_visual_odometry(camera_sample(20, 15, 3, Isometry3::identity()), None);
     s.observe_visual_odometry(camera_sample(20, 15, 2, Isometry3::identity()), camera);
     assert!(s.camera.is_none());
+}
+
+#[test]
+fn field_updates_are_gauge_independent_and_never_move_local() {
+    let p = parameters();
+    let field = Isometry3::translation(0.02, 0., 1.);
+    let frame = image();
+    let mut reference: Option<(Matrix4<f64>, Matrix6<f64>)> = None;
+    for local in [
+        Isometry3::translation(0., 0., 1.),
+        Isometry3::new(Vector3::new(2., 3., 1.), Vector3::z() * 3.13),
+    ] {
+        let mut s = filter(local);
+        let local_before = s.local_estimate();
+        let mut startup = frame.clone();
+        for mark in &mut startup.associations {
+            mark.detection.inner.x -= 8.0;
+        }
+        s = s
+            .with_alignment(field.framed_transform(), &startup, &p.visual)
+            .unwrap();
+        let mut updated = s.corrected_by_marks(&frame, &p.visual).unwrap();
+        assert_eq!(local_before, updated.local_estimate());
+        let estimate = updated.field_estimate().unwrap();
+        assert!(estimate.pose.inner.translation.x.abs() < 0.02);
+        if let Some((pose, covariance)) = reference {
+            assert!((estimate.pose.inner.to_homogeneous() - pose).amax() < 1e-9);
+            assert!((estimate.covariance - covariance).amax() < 1e-9);
+        }
+        reference = Some((estimate.pose.inner.to_homogeneous(), estimate.covariance));
+        let mut bad = frame.clone();
+        bad.associations.last_mut().unwrap().detection = point![1e6, 0.];
+        assert!(updated.corrected_by_marks(&bad, &p.visual).is_none());
+        updated = updated
+            .with_alignment(field.framed_transform(), &frame, &p.visual)
+            .unwrap();
+        assert_eq!(local_before, updated.local_estimate());
+    }
+}
+
+#[test]
+fn field_correction_rejects_duplicate_marks() {
+    let p = parameters();
+    let field = Isometry3::translation(0., 0., 1.);
+    let mut s = filter(field);
+    let mut frame = image();
+    s = s
+        .with_alignment(field.framed_transform(), &frame, &p.visual)
+        .unwrap();
+
+    frame.associations.push(frame.associations[0]);
+    assert!(
+        s.with_alignment(field.framed_transform(), &frame, &p.visual)
+            .is_none()
+    );
+
+    frame.source = VisualAssociationSource::Tracking;
+    frame.associations.truncate(1);
+    assert!(s.corrected_by_marks(&frame, &p.visual).is_some());
+
+    frame.associations.push(frame.associations[0]);
+    assert!(s.corrected_by_marks(&frame, &p.visual).is_none());
 }
 
 #[test]
