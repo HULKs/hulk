@@ -182,3 +182,155 @@ pub(super) fn seed_alignment(
     }
     reprojects(frame, pose, parameters).then_some(pose)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::parameters;
+    use coordinate_systems::{Camera, Pixel};
+    use linear_algebra::{Point2, point};
+    use projection::intrinsic::Intrinsic;
+    use serde::Deserialize;
+
+    #[test]
+    fn sparse_tracking_updates_do_not_lower_the_global_initialization_requirement() {
+        let mut frame = VisualLocalizationFrame {
+            epoch: 0,
+            generation: 0,
+            source: VisualAssociationSource::Tracking,
+            robot_to_camera: Isometry3::identity(),
+            camera_intrinsic: Intrinsic::default(),
+            associations: vec![FieldMarkAssociation {
+                detection: point![10.0, 20.0],
+                field_point: point![1.0, 0.0, 0.0],
+            }],
+        };
+        let parameters = parameters().visual;
+        let informative = |frame: &VisualLocalizationFrame| {
+            informative_landmarks(&frame.associations, &parameters)
+        };
+        assert!(valid_visual_frame(&frame, &parameters));
+        assert!(!informative(&frame));
+        frame.associations.extend([
+            FieldMarkAssociation {
+                detection: point![30.0, 20.0],
+                field_point: point![2.0, 0.0, 0.0],
+            },
+            FieldMarkAssociation {
+                detection: point![50.0, 20.0],
+                field_point: point![3.0, 0.0, 0.0],
+            },
+        ]);
+        assert!(!informative(&frame));
+        frame.associations[2].field_point = point![3.0, 1.0, 0.0];
+        assert!(informative(&frame));
+        frame.associations.truncate(1);
+        frame.source = VisualAssociationSource::Global;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        frame.source = VisualAssociationSource::Tracking;
+        frame.associations.clear();
+        assert!(!valid_visual_frame(&frame, &parameters));
+    }
+
+    #[test]
+    fn recorded_ground_fit_is_refined_before_recovery_pixel_validation() {
+        #[derive(Deserialize)]
+        struct Detection {
+            pixel: Point2<Pixel>,
+            field: [f32; 2],
+        }
+
+        #[derive(Deserialize)]
+        struct RecordedFrame {
+            robot_to_camera: Isometry3<Robot, Camera>,
+            intrinsics: Intrinsic,
+            roll: f64,
+            pitch: f64,
+            detections: Vec<Detection>,
+        }
+
+        let recorded: RecordedFrame = serde_json::from_str(include_str!(
+            "../../field_mark_association/src/global_association/recorded_frame.json"
+        ))
+        .unwrap();
+        let parameters = parameters().visual;
+        let tilt = UnitQuaternion::from_euler_angles(recorded.roll, recorded.pitch, 0.0);
+        let mut frame = VisualLocalizationFrame {
+            epoch: 0,
+            generation: 0,
+            source: VisualAssociationSource::Global,
+            robot_to_camera: recorded.robot_to_camera,
+            camera_intrinsic: recorded.intrinsics,
+            associations: recorded
+                .detections
+                .into_iter()
+                .map(|d| FieldMarkAssociation {
+                    detection: d.pixel,
+                    field_point: point![d.field[0], d.field[1], 0.0],
+                })
+                .collect(),
+        };
+        let pose = seed_alignment(&mut frame, tilt, None, None, &parameters).unwrap();
+        let rms = reprojection_rms(&frame, pose, &parameters).unwrap();
+        assert!((rms - 4.146).abs() < 0.01, "pixel RMS {rms}");
+        assert!((pose.translation().z() - 0.448).abs() < 0.01);
+
+        let yaw = pose.inner.rotation.euler_angles().2;
+        let incompatible = HeadingConstraint {
+            expected: Orientation2::new(yaw + std::f64::consts::FRAC_PI_2),
+            max_error: 0.2,
+        };
+        assert!(
+            seed_alignment(
+                &mut frame,
+                tilt,
+                Some(incompatible),
+                Some(Orientation2::new(yaw)),
+                &parameters,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn visual_gates_change_admission_and_pixel_validation() {
+        let mut parameters = parameters().visual;
+        let mut frame = VisualLocalizationFrame {
+            epoch: 0,
+            generation: 0,
+            source: VisualAssociationSource::Global,
+            robot_to_camera: Isometry3::identity(),
+            camera_intrinsic: Intrinsic::default(),
+            associations: vec![
+                FieldMarkAssociation {
+                    field_point: point![0.0, 0.0, 2.0],
+                    detection: point![0.0, 0.0],
+                },
+                FieldMarkAssociation {
+                    field_point: point![4.0, 0.0, 2.0],
+                    detection: point![2.0, 0.0],
+                },
+                FieldMarkAssociation {
+                    field_point: point![0.0, 4.0, 2.0],
+                    detection: point![0.0, 2.0],
+                },
+            ],
+        };
+        assert!(valid_visual_frame(&frame, &parameters));
+        parameters.min_associations = 4;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        parameters.min_associations = 3;
+        parameters.min_detection_separation_px = 2.1;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        parameters.min_detection_separation_px = 1.0;
+        parameters.min_landmark_separation_m = 4.1;
+        assert!(!valid_visual_frame(&frame, &parameters));
+        frame.camera_intrinsic.optical_center = point![1.0, 0.0];
+        let pose = Isometry3::identity();
+        assert!(reprojects(&frame, pose, &parameters));
+        parameters.max_rms_px = 0.5;
+        assert!(!reprojects(&frame, pose, &parameters));
+        parameters.min_reprojection_depth = 2.1;
+        assert!(reprojection_rms(&frame, pose, &parameters).is_none());
+    }
+}
