@@ -1,3 +1,6 @@
+mod api;
+pub mod assignment;
+pub mod features;
 pub mod global_association;
 pub mod ground_alignment;
 pub mod map;
@@ -8,3 +11,6 @@ mod test_support;
 
 pub use global_association::GlobalAssociationConfig as GlobalLocalizerParameters;
 pub use parameters::{FieldMarkAssociationParameters, TrackingAssociationParameters};
+
+pub use api::{AssociationResult, GlobalAssociationInput, HeadingConstraint, PreparedAssociation};
+pub use features::{DetectedVisualFeature, DetectedVisualFeatures, find_detected_visual_features};
