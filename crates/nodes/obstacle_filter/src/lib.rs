@@ -12,8 +12,8 @@ use na::Matrix2;
 use nalgebra as na;
 use serde::{Deserialize, Serialize};
 
-use coordinate_systems::{Field, Ground};
-use linear_algebra::{IntoFramed, Isometry2, Point2, point};
+use coordinate_systems::{Field, Ground, Robot};
+use linear_algebra::{IntoFramed, Isometry2, Isometry3, Point2, point};
 use projection::{Projection, camera_matrix::CameraMatrix};
 use ros_z::{prelude::*, qos::QosDurability, time::Time};
 use ros_z_streams::CreateFutureMapBuilder;
@@ -21,6 +21,10 @@ use tokio::task::block_in_place;
 use types::fall_detection::{FallDetection, Posture};
 use types::{
     field_dimensions::FieldDimensions,
+    localization::{
+        LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field,
+        robot_to_ground_at,
+    },
     object_detection::{Object, RobocupObjectLabel},
     obstacle_filter::Hypothesis,
     obstacles::{Obstacle, ObstacleKind},
@@ -111,11 +115,28 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .cache(1)
         .build()
         .await?;
-    let ground_to_field_cache = node
-        .subscriber::<Isometry2<Ground, Field>>("ground_to_field")
-        .cache(10)
+    let localization = node
+        .subscriber::<LocalizationEstimate>("localization/estimate")
+        .cache(128)
+        .with_stamp(|estimate| estimate.time)
         .build()
         .await?;
+    let ground = node
+        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .cache(128)
+        .with_stamp(|sample| sample.time)
+        .build()
+        .await?;
+    let ground_to_field_at = |time: Time| {
+        let estimate = localization.get_nearest(time)?;
+        if estimate.time.abs_diff(time) > MAX_GROUND_POSE_TIME_DISTANCE {
+            return None;
+        }
+        Some(project_ground_to_field(
+            estimate.robot_to_field?.pose,
+            robot_to_ground_at(&ground, estimate.time)?,
+        ))
+    };
     let fall_detection_cache = node
         .subscriber::<FallDetection>("fall_detection/status")
         .cache(10)
@@ -156,7 +177,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                         let camera_matrix = camera_matrix_cache.get_nearest(detection_time);
                         let current_odometry_to_last_odometry =
                             current_odometry_to_last_odometry_cache.get_nearest(detection_time);
-                        let ground_to_field = ground_to_field_cache.get_nearest(detection_time);
+                        let ground_to_field = ground_to_field_at(detection_time);
 
                         obstacle_filter.process_detection(
                             detection_time,
@@ -176,7 +197,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             node.clock().now(),
                             parameters,
                             field_dimensions.as_ref(),
-                            ground_to_field.as_ref().map(Arc::as_ref),
+                            ground_to_field.as_ref(),
                             primary_state,
                             fall_detection.as_ref().map(Arc::as_ref),
                         );
@@ -213,7 +234,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
                     for (player_state_time, player_state) in network_player_states {
                         let Some(ground_to_field) =
-                            ground_to_field_cache.get_nearest(player_state_time)
+                            ground_to_field_at(player_state_time)
                         else {
                             continue;
                         };
@@ -222,7 +243,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             player_state_time,
                             parameters,
                             &player_state,
-                            ground_to_field.as_ref(),
+                            &ground_to_field,
                         );
                         last_ground_to_field = Some(ground_to_field);
                         processed_player_state = true;
@@ -243,7 +264,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                         node.clock().now(),
                         parameters,
                         field_dimensions.as_ref(),
-                        last_ground_to_field.as_ref().map(Arc::as_ref),
+                        last_ground_to_field.as_ref(),
                         primary_state,
                         fall_detection.as_ref().map(Arc::as_ref),
                     );
