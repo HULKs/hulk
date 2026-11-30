@@ -905,6 +905,171 @@ fn global_detection_order_preserves_correspondences_up_to_a_common_halfturn() {
     }
 }
 
+#[test]
+fn pixel_uncertainty_reaching_horizon_is_rejected() {
+    let geometry = geometry();
+    let features = DetectedVisualFeatures {
+        penalty_spots: vec![DetectedVisualFeature {
+            pixel: point![320.0, 235.0],
+            confidence: 1.0,
+        }],
+        ..Default::default()
+    };
+    let mut input = input(&features, &geometry);
+    input.robot_to_camera = Isometry3::wrap(nalgebra::Isometry3::rotation(vector![
+        std::f32::consts::FRAC_PI_2,
+        0.0,
+        0.0
+    ]))
+    .inverse();
+    let config = GlobalAssociationConfig {
+        detection_pixel_sigma: 0.1,
+        imu_tilt_sigma: 0.0001,
+        ..global_config()
+    };
+    assert_eq!(
+        solver::preprocess(global_input(input, &config))
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    assert!(
+        solver::preprocess(global_input(
+            input,
+            &GlobalAssociationConfig {
+                detection_pixel_sigma: 2.0,
+                ..config
+            }
+        ))
+        .unwrap()
+        .1
+        .is_empty()
+    );
+}
+
+#[test]
+fn tracking_rejects_invalid_covariance_and_ambiguous_assignment() {
+    let mut geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = parameters();
+    let mut invalid_covariances = vec![SMatrix::identity() * f64::NAN, -SMatrix::identity()];
+    let mut nonsymmetric = SMatrix::identity();
+    nonsymmetric[(0, 1)] = 0.1;
+    invalid_covariances.push(nonsymmetric);
+    let mut indefinite = SMatrix::identity();
+    indefinite[(0, 1)] = 2.0;
+    indefinite[(1, 0)] = 2.0;
+    invalid_covariances.push(indefinite);
+    for covariance in invalid_covariances {
+        geometry.covariance = covariance;
+        assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+    }
+    geometry = tracking_estimate(1.0);
+    let field = FieldDimensions::SPL_2025;
+    let features = project(
+        [
+            stationary_three()[0],
+            stationary_three()[1],
+            (
+                RobocupObjectLabel::XSpot,
+                point![0.0, field.center_circle_diameter / 4.0],
+            ),
+        ],
+        &geometry,
+    );
+    assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+}
+
+#[test]
+fn global_never_certifies_a_seed_subset_with_a_competing_penalty() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let mut features = project(
+        stationary_three()
+            .into_iter()
+            .chain([(RobocupObjectLabel::PenaltySpot, point![5.8, 0.0])]),
+        &geometry,
+    );
+    for confidences in [[0.4, 0.95], [0.95, 0.4]] {
+        for (feature, confidence) in features.penalty_spots.iter_mut().zip(confidences) {
+            feature.confidence = confidence;
+        }
+        assert_eq!(
+            solver::preprocess(global_input(input(&features, &geometry), &config))
+                .unwrap()
+                .1
+                .len(),
+            4
+        );
+        assert!(
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .is_none()
+        );
+    }
+    // Each triple gives a unique match on its own. Together they must trigger ambiguity.
+    for penalty in features.penalty_spots.clone() {
+        let triple = DetectedVisualFeatures {
+            goalposts: features.goalposts.clone(),
+            penalty_spots: vec![penalty],
+            ..Default::default()
+        };
+        assert_eq!(
+            associate_global_visual_features(global_input(input(&triple, &geometry), &config))
+                .unwrap()
+                .associations
+                .len(),
+            3
+        );
+    }
+}
+
+#[test]
+fn tracking_joint_assignment_keeps_plausible_rivals_outside_the_distance_limit() {
+    let mut geometry = geometry();
+    geometry.pose.inner.translation.vector.y = 0.375;
+    let features = project(
+        [
+            stationary_three()[0],
+            stationary_three()[1],
+            stationary_three()[2],
+            (RobocupObjectLabel::XSpot, point![0.0, 0.365]),
+        ],
+        &geometry,
+    );
+    let mut parameters = parameters();
+    parameters.tracking.max_pixel_distance = 340.0;
+    // At robot y = 0.375 the centre and +y crossing have mirror-image pixel covariances.
+    // The centre is 332 px away and the alternative is 350 px away. Applying the output limit
+    // before scoring would hide the alternative and make the centre look unique.
+    geometry = tracking_estimate(1.0);
+    geometry.pose.inner.translation.vector.y = 0.375;
+    assert!(associate_visual_features(input(&features, &geometry), &parameters).is_none());
+}
+
+#[test]
+fn tracking_high_covariance_keeps_distinct_opponent_landmarks() {
+    let mut geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let expected = [
+        features.goalposts[0],
+        features.goalposts[1],
+        features.penalty_spots[0],
+    ]
+    .into_iter()
+    .zip(stationary_three())
+    .map(|(feature, (_, point))| (feature.pixel, point))
+    .collect::<Vec<_>>();
+    let parameters = parameters();
+    geometry.covariance = sparse_retained_covariance();
+    let result = associate_visual_features(input(&features, &geometry), &parameters).unwrap();
+    assert_eq!(result.associations.len(), 3);
+    for association in &result.associations {
+        assert!(expected.contains(&(association.detection, association.field_point.xy())));
+        assert!(association.field_point.x() > 0.0);
+    }
+}
+
 fn sparse_retained_covariance() -> Matrix6<f64> {
     // Diagonal covariance from the sparse simulator just before it lost tracking at 7.9 s.
     SMatrix::from_diagonal(&Vector6::new(
