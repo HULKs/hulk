@@ -286,6 +286,101 @@ fn recorded_epoch4_later_crossing_consensus_remains_available() {
     );
 }
 
+#[test]
+fn recorded_robot45_startup_prefers_goalpost_supported_arrangement() {
+    // robot45 MCAP, epoch 9, elapsed 466.496024 s. IMU interpolated at exposure.
+    let frame = RecordedStartup::load();
+    let features = frame.features();
+    let config = global_config();
+    let input = frame.input(&features, &config);
+    let (_, retained, observations) = solver::preprocess(input).unwrap();
+    assert_eq!((retained.len(), observations), (5, 5));
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(
+        key(&result),
+        vec![
+            ([443.0, 222.0], [-10.955, 1.55]),
+            ([187.8125, 225.3125], [-6.045, 3.95]),
+            ([350.5, 222.0], [-9.035, 2.45]),
+            ([326.375, 201.4375], [-9.035, -2.45]),
+        ]
+    );
+    assert_eq!(
+        key(&associate_global_visual_features(input).unwrap()),
+        key(&result)
+    );
+}
+
+#[test]
+fn recorded_robot45_startup_rejects_near_tied_arrangements() {
+    let frame = RecordedStartup::load();
+    let mut features = frame.features();
+    features.goalposts[0].confidence = 0.35;
+    features.t_spots[0].confidence = 0.95;
+    assert!(associate_global_visual_features(frame.input(&features, &global_config())).is_none());
+    let relaxed = GlobalAssociationConfig {
+        score_ratio: 1.001,
+        ..global_config()
+    };
+    assert!(associate_global_visual_features(frame.input(&features, &relaxed)).is_some());
+}
+
+#[test]
+fn rare_false_positive_does_not_require_a_goalpost_match() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let landmarks = map
+        .landmarks
+        .iter()
+        .filter(|l| l.class != RobocupObjectLabel::GoalPost);
+    let mut features = project(landmarks.map(|l| (l.class, l.xy)), &geometry);
+    let mut false_positive = project(
+        [(RobocupObjectLabel::GoalPost, point![15.0, 7.0])],
+        &geometry,
+    )
+    .goalposts[0];
+    false_positive.confidence = 1.0;
+    features.goalposts.push(false_positive);
+    let result =
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len() - 4);
+    assert!(
+        result
+            .associations
+            .iter()
+            .all(|a| a.detection != false_positive.pixel)
+    );
+}
+
+#[test]
+fn three_stationary_features_certify_without_history_or_pose() {
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let mut parameters = parameters();
+    assert_eq!(parameters.global_localizer.min_inliers, 3);
+    let first = associate_global_visual_features(global_input(
+        input(&features, &geometry),
+        &parameters.global_localizer,
+    ))
+    .unwrap();
+    assert_eq!(first.associations.len(), 3);
+    assert!(first.associations.iter().all(|a| a.field_point.x() < 0.0));
+    assert_eq!(first.debug.as_ref().unwrap().association_count, 3);
+    assert!(first.debug.as_ref().unwrap().pairwise_distance_rms < 1.0e-4);
+    // Global matching fits height, so the tracking noise floor should have no effect.
+    parameters.global_localizer.height_sigma = 0.2;
+    assert_eq!(
+        key(&first),
+        key(&associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &parameters.global_localizer
+        ))
+        .unwrap())
+    );
+}
+
 fn sparse_retained_covariance() -> Matrix6<f64> {
     // Diagonal covariance from the sparse simulator just before it lost tracking at 7.9 s.
     SMatrix::from_diagonal(&Vector6::new(
