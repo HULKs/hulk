@@ -683,6 +683,228 @@ fn tracking_covariance_widens_the_gate_but_not_the_distance_limit() {
     }
 }
 
+#[test]
+fn guided_matching_handles_crossing_class_errors_and_outliers() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let mut features = project(map.landmarks.iter().map(|l| (l.class, l.xy)), &geometry);
+    let mislabeled = features.l_spots.remove(0);
+    features.t_spots.push(mislabeled);
+    let outlier = project([(RobocupObjectLabel::LSpot, point![15.0, 7.0])], &geometry).l_spots[0];
+    features.l_spots.push(outlier);
+    let mut input = global_input(input(&features, &geometry), &config);
+    let Some(startup) = associate_global_visual_features(input) else {
+        panic!("exact-class startup should retain the correctly classified landmarks");
+    };
+    assert_eq!(startup.associations.len(), map.landmarks.len() - 1);
+    assert!(
+        !startup
+            .associations
+            .iter()
+            .any(|a| a.detection == mislabeled.pixel)
+    );
+    input.heading = Some(HeadingConstraint {
+        expected: Orientation2::new(std::f64::consts::PI),
+        max_error: 0.3,
+    });
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len());
+    assert!(
+        !result
+            .associations
+            .iter()
+            .any(|a| a.detection == outlier.pixel)
+    );
+    let actual = result
+        .associations
+        .iter()
+        .find(|a| a.detection == mislabeled.pixel)
+        .unwrap();
+    assert_eq!(actual.field_point.xy(), -map.landmarks[4].xy);
+    assert_eq!(
+        key(&result),
+        key(&associate_global_visual_features(input).unwrap())
+    );
+}
+
+#[test]
+fn recorded_near_and_distant_marks_are_matched_in_pixel_space() {
+    let frame: serde_json::Value =
+        serde_json::from_str(include_str!("recorded_frame.json")).unwrap();
+    let mut features = DetectedVisualFeatures::default();
+    for detection in frame["detections"].as_array().unwrap() {
+        let feature = DetectedVisualFeature {
+            pixel: serde_json::from_value(detection["pixel"].clone()).unwrap(),
+            confidence: detection["confidence"].as_f64().unwrap() as f32,
+        };
+        match detection["class"].as_str().unwrap() {
+            "LSpot" => features.l_spots.push(feature),
+            "TSpot" => features.t_spots.push(feature),
+            "XSpot" => features.x_spots.push(feature),
+            _ => unreachable!(),
+        }
+    }
+    let field = serde_json::from_value(frame["field"].clone()).unwrap();
+    let config = global_config();
+    let input = GlobalAssociationInput {
+        visual_features: &features,
+        robot_to_ground: Rotation3::from_euler_angles(
+            frame["roll"].as_f64().unwrap() as f32,
+            frame["pitch"].as_f64().unwrap() as f32,
+            0.0,
+        ),
+        robot_to_camera: serde_json::from_value(frame["robot_to_camera"].clone()).unwrap(),
+        camera_intrinsic: serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        field_dimensions: &field,
+        parameters: &config,
+        heading: Some(HeadingConstraint {
+            expected: Orientation2::new(frame["heading"].as_f64().unwrap()),
+            max_error: 20.0_f64.to_radians(),
+        }),
+    };
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), 7);
+    for detection in frame["detections"].as_array().unwrap() {
+        let pixel: Point2<_> = serde_json::from_value(detection["pixel"].clone()).unwrap();
+        let field: Point2<_> = serde_json::from_value(detection["field"].clone()).unwrap();
+        let actual = result
+            .associations
+            .iter()
+            .find(|a| a.detection == pixel)
+            .unwrap();
+        assert!((actual.field_point.xy() - field).inner.norm() < 1.0e-5);
+    }
+}
+
+#[test]
+fn uncertain_ray_pruning_does_not_turn_four_random_matches_into_consensus() {
+    let frame: serde_json::Value =
+        serde_json::from_str(include_str!("recorded_frame.json")).unwrap();
+    let field = serde_json::from_value(frame["field"].clone()).unwrap();
+    let mut features = DetectedVisualFeatures::default();
+    for (class, pixel) in [
+        (RobocupObjectLabel::TSpot, point![63.39251, 253.52103]),
+        (RobocupObjectLabel::TSpot, point![68.95977, 306.8301]),
+        (RobocupObjectLabel::LSpot, point![254.74667, 217.54425]),
+        (RobocupObjectLabel::XSpot, point![142.33624, 229.30377]),
+        (RobocupObjectLabel::LSpot, point![358.85547, 166.777]),
+        (RobocupObjectLabel::LSpot, point![253.22707, 358.46127]),
+    ] {
+        let feature = DetectedVisualFeature {
+            pixel,
+            confidence: 0.7,
+        };
+        match class {
+            RobocupObjectLabel::LSpot => features.l_spots.push(feature),
+            RobocupObjectLabel::TSpot => features.t_spots.push(feature),
+            RobocupObjectLabel::XSpot => features.x_spots.push(feature),
+            _ => unreachable!(),
+        }
+    }
+    let config = global_config();
+    let input = GlobalAssociationInput {
+        visual_features: &features,
+        robot_to_ground: Rotation3::from_euler_angles(0.018662889, -0.007815877, 0.0),
+        robot_to_camera: Isometry3::wrap(nalgebra::Isometry3::from_parts(
+            Translation3::new(-0.0015389584, 0.33240578, 0.024560608),
+            UnitQuaternion::new_normalize(Quaternion::new(
+                0.4541692, 0.6579697, -0.494341, 0.34122306,
+            )),
+        )),
+        camera_intrinsic: serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        field_dimensions: &field,
+        parameters: &config,
+        heading: Some(HeadingConstraint {
+            expected: Orientation2::new(-2.442100588),
+            max_error: 20.0_f64.to_radians(),
+        }),
+    };
+    let (_, rays, observation_count) = solver::preprocess(input).unwrap();
+    assert_eq!(rays.len(), 5);
+    assert_eq!(observation_count, 6);
+    // Four matching features are too few: 70% of six rounds up to five.
+    assert!(associate_global_visual_features(input).is_none());
+}
+
+#[test]
+fn invalid_geometry_and_input_caps_fail_closed() {
+    let mut geometry = geometry();
+    let mut features = project(stationary_three(), &geometry);
+    let config = global_config();
+    let mut invalid = input(&features, &geometry);
+    invalid.camera_intrinsic.focals.x = f32::NAN;
+    assert!(associate_global_visual_features(global_input(invalid, &config)).is_none());
+    let mut over_cap = project(
+        (0..33).map(|i| {
+            (
+                RobocupObjectLabel::LSpot,
+                point![2.0 + i as f32 * 0.01, 0.0],
+            )
+        }),
+        &geometry,
+    );
+    assert!(solver::preprocess(global_input(input(&over_cap, &geometry), &config)).is_none());
+    over_cap.l_spots[32] = over_cap.l_spots[0];
+    assert_eq!(
+        solver::preprocess(global_input(input(&over_cap, &geometry), &config))
+            .unwrap()
+            .1
+            .len(),
+        32
+    );
+    geometry.pose.inner.rotation = UnitQuaternion::from_euler_angles(f64::NAN, 0.0, 0.0);
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+    geometry.pose.inner.rotation = UnitQuaternion::identity();
+    features.goalposts = vec![features.goalposts[0]; 129];
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+}
+
+#[test]
+fn global_detection_order_preserves_correspondences_up_to_a_common_halfturn() {
+    let config = calibrated_parameters().global_localizer;
+    let geometry = geometry();
+    let mut features = project(stationary_three(), &geometry);
+    for _ in 0..2 {
+        let result =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(result.associations.len(), 3);
+        // Changing detection order may flip the pose by 180°, but must never mirror it.
+        let (_, detections, _) =
+            solver::preprocess(global_input(input(&features, &geometry), &config)).unwrap();
+        let expected = result
+            .associations
+            .iter()
+            .map(|association| {
+                let detection = detections
+                    .iter()
+                    .find(|d| d.pixel == association.detection)
+                    .unwrap();
+                let robot_to_field = Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast());
+                let camera_to_field = robot_to_field * robot_to_camera().inverse();
+                let origin = camera_to_field.translation().coords().inner;
+                let ground_to_field =
+                    UnitComplex::new(robot_to_field.inner.rotation.euler_angles().2);
+                let field = origin.xy() + origin.z * (ground_to_field * detection.xy);
+                (field, association.field_point.xy().coords().inner)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            [1.0, -1.0]
+                .into_iter()
+                .any(|sign| expected.iter().all(|(a, b)| (sign * a - b).norm() < 1.0e-4))
+        );
+        features.goalposts.reverse();
+    }
+}
+
 fn sparse_retained_covariance() -> Matrix6<f64> {
     // Diagonal covariance from the sparse simulator just before it lost tracking at 7.9 s.
     SMatrix::from_diagonal(&Vector6::new(
