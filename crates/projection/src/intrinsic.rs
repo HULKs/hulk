@@ -19,7 +19,7 @@ impl Default for Intrinsic {
 }
 
 impl Intrinsic {
-    /// Whether finite pinhole projection parameters have positive focal lengths.
+    /// Check that all pinhole parameters are finite and both focal lengths are positive.
     pub fn is_valid(&self) -> bool {
         self.focals.iter().all(|f| f.is_finite() && *f > 0.0)
             && self.optical_center.inner.iter().all(|v| v.is_finite())

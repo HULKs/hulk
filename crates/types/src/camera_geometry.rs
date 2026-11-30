@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::time_wrapper::TimeWrapper;
 
 /// Calibrated camera geometry relative to the body, independent of ground contact.
-/// Published with the kinematics timestamp, not the publication time.
+/// The timestamp comes from the kinematics sample, not the time of publication.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ros_z::Message)]
 pub struct CameraGeometry {
     pub robot_to_camera: Isometry3<Robot, Camera>,
@@ -35,7 +35,7 @@ pub fn camera_geometry_at(
     interpolate_camera_geometry(&before, &after, time, max_gap)
 }
 
-/// Interpolate a validated source-time bracket without extrapolating head motion.
+/// Require valid samples bracketing the requested time to avoid extrapolating head motion.
 pub fn interpolate_camera_geometry(
     before: &TimeWrapper<CameraGeometry>,
     after: &TimeWrapper<CameraGeometry>,
@@ -65,7 +65,7 @@ pub fn interpolate_camera_geometry(
         return Some(before.inner);
     }
     let fraction = time.duration_since(before.time).as_secs_f32() / gap.as_secs_f32();
-    // Interpolate camera-to-body poses so rotation follows the physical camera origin.
+    // Use camera-to-body poses to rotate about the physical camera origin.
     let a = before.inner.robot_to_camera.inner.inverse();
     let b = after.inner.robot_to_camera.inner.inverse();
     let mut rotation = a.rotation.slerp(&b.rotation, fraction);
