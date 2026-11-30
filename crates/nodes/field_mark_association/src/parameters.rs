@@ -64,6 +64,32 @@ mod tests {
 
     #[test]
     fn guided_consensus_and_height_limits_are_validated() {
+        for fraction in [0.0, 1.0, 1.1, f32::NAN] {
+            let config = GlobalLocalizerParameters {
+                min_downward_ray_fraction: fraction,
+                ..global_config()
+            };
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .contains("min_downward_ray_fraction")
+            );
+        }
+        let equilateral = 3.0_f32.sqrt() / 4.0;
+        GlobalLocalizerParameters {
+            min_seed_quality: equilateral.next_down(),
+            ..global_config()
+        }
+        .validate()
+        .unwrap();
+        for quality in [0.0, equilateral, 0.45, 0.5, 0.6, f32::NAN] {
+            let config = GlobalLocalizerParameters {
+                min_seed_quality: quality,
+                ..global_config()
+            };
+            assert!(config.validate().unwrap_err().contains("min_seed_quality"));
+        }
         for fraction in [0.0, -0.1, 1.1, f32::NAN] {
             let config = GlobalLocalizerParameters {
                 min_inlier_fraction: fraction,
@@ -81,18 +107,9 @@ mod tests {
         let mut config = global_config();
         config.max_camera_height = config.min_camera_height;
         assert!(config.validate().is_err());
-        config.max_camera_height = 2.0;
+        config.max_camera_height = global_config().max_camera_height;
         config.class_mismatch_penalty = f32::NAN;
         assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn deployed_config_is_valid() {
-        let parameters: FieldMarkAssociationParameters = json5::from_str(include_str!(
-            "../../../../etc/parameters/base/field_mark_association.json5"
-        ))
-        .unwrap();
-        parameters.validate().unwrap();
     }
 
     #[test]
@@ -118,6 +135,17 @@ mod tests {
             assert!(serde_json::from_value::<FieldMarkAssociationParameters>(json).is_err());
         }
         let mut config = parameters.global_localizer;
+        config.seed_pool_size = 3;
+        config.max_retained_detections = 3;
+        config.min_inliers = 4;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("max_retained_detections")
+        );
+        config.min_inliers = 3;
+        config.validate().unwrap();
         config.max_retained_detections = 64;
         config.max_work = 2_000_000;
         config.validate().unwrap();

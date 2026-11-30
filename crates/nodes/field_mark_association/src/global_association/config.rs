@@ -62,11 +62,22 @@ impl GlobalAssociationConfig {
         if !(3..=LANDMARK_COUNT).contains(&self.min_inliers) {
             return Err("global_localizer.min_inliers must be between 3 and the map size".into());
         }
+        if self.min_inliers > self.max_retained_detections {
+            return Err(
+                "global_localizer.min_inliers must not exceed max_retained_detections".into(),
+            );
+        }
+        if !(self.min_downward_ray_fraction > 0.0 && self.min_downward_ray_fraction < 1.0) {
+            return Err("global_localizer.min_downward_ray_fraction must be in (0, 1)".into());
+        }
+        // Symmetric quality peaks at an equilateral triangle and must exceed the threshold.
+        if !(self.min_seed_quality > 0.0 && self.min_seed_quality < 3.0_f32.sqrt() / 4.0) {
+            return Err("global_localizer.min_seed_quality must be in (0, sqrt(3)/4)".into());
+        }
         if !(0.0..=1.0).contains(&self.confidence_threshold) {
             return Err("global_localizer.confidence_threshold must be in [0, 1]".into());
         }
-        if self.max_retained_detections < 3
-            || self.seed_pool_size < 3
+        if self.seed_pool_size < 3
             || self.seed_pool_size > self.max_retained_detections
             || self.max_input_detections < self.max_retained_detections
         {
@@ -75,8 +86,6 @@ impl GlobalAssociationConfig {
         for (name, value) in [
             ("min_detection_baseline", self.min_detection_baseline),
             ("duplicate_pixel_distance", self.duplicate_pixel_distance),
-            ("min_downward_ray_fraction", self.min_downward_ray_fraction),
-            ("min_seed_quality", self.min_seed_quality),
             ("detection_pixel_sigma", self.detection_pixel_sigma),
             ("imu_tilt_sigma", self.imu_tilt_sigma),
             ("height_sigma", self.height_sigma),
