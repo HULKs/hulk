@@ -706,3 +706,6 @@ fn build_result(search: &mut Search<'_>, mut winner: Candidate) -> AssociationRe
         debug: pairwise_debug(search, &winner),
     }
 }
+
+#[cfg(test)]
+mod tests;
