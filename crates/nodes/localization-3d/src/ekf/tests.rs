@@ -2,9 +2,15 @@ use super::state::*;
 use crate::test_support::{accelerometer, parameters};
 
 use booster::ImuState;
-use linear_algebra::{IntoTransform, vector};
+use linear_algebra::{IntoTransform, Isometry2, vector};
 use nalgebra::{Isometry3, SVector, Vector3};
 use ros_z::time::Time;
+use types::{
+    camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
+    visual_odometry::VisualOdometer,
+};
+
+use types::visual_odometry::VisualOdometryDelta;
 
 fn ms(value: i64) -> Time {
     Time::from_nanos(value * 1_000_000)
@@ -20,6 +26,26 @@ fn rest() -> ImuState {
     ImuState {
         linear_acceleration: vector![0., 0., 9.81],
         ..Default::default()
+    }
+}
+
+fn camera_sample(t: i64, previous: i64, epoch: u64, delta: Isometry3<f64>) -> VisualOdometer {
+    VisualOdometer {
+        time: ms(t),
+        epoch,
+        delta: Some(VisualOdometryDelta {
+            previous_time: ms(previous),
+            current_left_camera_to_previous_left_camera: delta.cast(),
+        }),
+        current_left_camera_to_visual_odometer: Isometry3::identity(),
+    }
+}
+
+fn kinematic(t: i64, prev: i64) -> KinematicOdometryDelta {
+    KinematicOdometryDelta {
+        time: ms(t),
+        previous_time: ms(prev),
+        current_to_previous: Isometry2::identity(),
     }
 }
 
@@ -108,4 +134,102 @@ fn height_uses_ground_contact_only_on_supported_intervals() {
     assert_eq!(before, state.robot_to_local);
     state.observe_feet(feet, true);
     assert!((state.robot_to_local.inner.translation.z - 0.5).abs() < 0.001);
+}
+
+#[track_caller]
+fn assert_valid_covariance(covariance: &Covariance) {
+    let asymmetry = (covariance - covariance.transpose()).amax();
+    assert!(asymmetry < 1e-9, "covariance asymmetry: {asymmetry}");
+    let minimum = covariance.symmetric_eigen().eigenvalues.min();
+    assert!(minimum >= -1e-9, "minimum covariance eigenvalue: {minimum}");
+}
+
+#[test]
+fn clone_covariance_and_interleaved_stream_gaps() {
+    let mut s = filter(Isometry3::translation(1., 2., 0.5));
+    let camera = Some(CameraGeometry::default());
+    s.predict(ms(5), &rest(), linear_algebra::Vector3::zeros())
+        .unwrap();
+    s.observe_visual_odometry(camera_sample(5, 0, 1, Isometry3::identity()), camera);
+    s.predict(ms(10), &rest(), linear_algebra::Vector3::zeros())
+        .unwrap();
+    s.observe_kinematic_odometry(kinematic(10, 5));
+    let map = State::local_pose_map();
+    assert_eq!(s.covariance.fixed_rows::<6>(LEG), map * s.covariance);
+    s.predict(ms(15), &rest(), linear_algebra::Vector3::zeros())
+        .unwrap();
+    let before = s.local_estimate();
+    // Even consecutive timestamps cannot bridge an epoch change.
+    s.observe_visual_odometry(
+        camera_sample(15, 5, 2, Isometry3::translation(0.1, 0., 0.)),
+        camera,
+    );
+    assert_eq!(before, s.local_estimate());
+    assert_eq!(s.leg.map(|(time, _)| time), Some(ms(10)));
+    s.predict(ms(20), &rest(), linear_algebra::Vector3::zeros())
+        .unwrap();
+    s.observe_kinematic_odometry(kinematic(20, 10));
+    let before = s.local_estimate();
+    s.observe_visual_odometry(
+        camera_sample(20, 15, 2, Isometry3::translation(0.04, 0., 0.)),
+        camera,
+    );
+    assert_ne!(before.pose, s.robot_to_local);
+    assert_valid_covariance(&s.covariance);
+    s.observe_visual_odometry(camera_sample(20, 15, 3, Isometry3::identity()), None);
+    s.observe_visual_odometry(camera_sample(20, 15, 2, Isometry3::identity()), camera);
+    assert!(s.camera.is_none());
+}
+
+#[test]
+fn relative_motion_observations_recover_injected_bias() {
+    let mut s = filter(Isometry3::identity());
+    s.model.visual_odometry_sigma = 0.002;
+    let gyro = Vector3::new(0.015, -0.012, 0.018);
+    let accel = Vector3::new(0.12, -0.08, 0.16);
+    let mut truth = filter(Isometry3::identity());
+    let camera = Some(CameraGeometry::default());
+    let mut previous = Isometry3::identity();
+    s.observe_visual_odometry(camera_sample(0, 0, 0, previous), camera);
+    for i in 1..=1800 {
+        let t = i as f64 * 0.01;
+        let w = Vector3::new(0.4 * t.cos(), 0.6 * (0.7 * t).sin(), 0.3);
+        let force = truth.robot_to_local.inner.rotation.inverse()
+            * Vector3::new(t.cos(), (0.7 * t).sin(), 9.81);
+        let sample = |w: Vector3<f64>, a: Vector3<f64>| ImuState {
+            angular_velocity: linear_algebra::Vector3::wrap(w.cast()),
+            linear_acceleration: linear_algebra::Vector3::wrap(a.cast()),
+            ..Default::default()
+        };
+        truth
+            .predict(
+                ms(i * 10),
+                &sample(w, force),
+                linear_algebra::Vector3::zeros(),
+            )
+            .unwrap();
+        s.predict(
+            ms(i * 10),
+            &sample(w + gyro, force + accel),
+            linear_algebra::Vector3::zeros(),
+        )
+        .unwrap();
+        if i % 5 == 0 {
+            let pose = truth.robot_to_local.inner;
+            s.observe_visual_odometry(
+                camera_sample(i * 10, (i - 5) * 10, 0, previous.inverse() * pose),
+                camera,
+            );
+            previous = pose;
+        }
+        if i % 300 == 0 {
+            assert_valid_covariance(&s.covariance);
+        }
+    }
+    assert!((s.gyroscope_bias.inner - gyro).norm() < 0.004);
+    assert!(
+        (s.accelerometer_bias.inner - accel).norm() < 0.025,
+        "{:?}",
+        s.accelerometer_bias
+    );
 }

@@ -14,6 +14,7 @@ use state::*;
 const CHI_SQUARED_1D_999: f64 = 10.83;
 const CHI_SQUARED_2D_99: f64 = 9.21;
 const CHI_SQUARED_3D_999: f64 = 16.3;
+const CHI_SQUARED_6D_99: f64 = 16.81;
 
 struct Innovation<const M: usize> {
     cross: SMatrix<f64, DIM, M>,

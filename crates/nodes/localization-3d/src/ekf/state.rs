@@ -4,7 +4,7 @@ use coordinate_systems::{Local, Robot};
 use linear_algebra::{Isometry3, Vector3};
 use nalgebra::{SMatrix, SVector, Vector6};
 use ros_z::time::Time;
-use types::localization::PoseEstimate;
+use types::{camera_geometry::CameraGeometry, localization::PoseEstimate};
 
 use super::lie;
 use crate::{
@@ -18,6 +18,7 @@ pub(super) const POSITION: usize = 6;
 pub(super) const GYRO_BIAS: usize = 9;
 pub(super) const ACCEL_BIAS: usize = 12;
 pub(super) const LEG: usize = INERTIAL;
+pub(super) const CAMERA: usize = LEG + 6;
 pub(super) const MOTION: usize = GYRO_BIAS;
 pub(super) const INERTIAL: usize = ACCEL_BIAS + 3;
 pub(super) const DIM: usize = 30;
@@ -42,6 +43,11 @@ pub struct State {
     pub(super) time: Time,
     /// Time and Robot → Local pose at the end of the last leg odometry interval.
     pub(super) leg: Option<(Time, Isometry3<Robot, Local, f64>)>,
+    /// Exposure time, geometry and Robot → Local pose at the last valid visual odometry endpoint.
+    pub(super) camera: Option<(Time, CameraGeometry, Isometry3<Robot, Local, f64>)>,
+    /// Keep the latest visual odometry epoch even if the frame yielded no pose.
+    pub(super) camera_epoch: u64,
+
     pub(super) max_imu_gap: Duration,
     pub(super) model: ModelParameters,
     pub(super) imu: ImuParameters,
@@ -82,6 +88,8 @@ impl State {
             covariance: Covariance::zeros(),
             time,
             leg: None,
+            camera: None,
+            camera_epoch: 0,
             max_imu_gap: p.timing.max_imu_gap,
             model: p.model.clone(),
             imu: p.imu.clone(),
@@ -127,7 +135,7 @@ impl State {
         self.time
     }
 
-    fn local_pose_map() -> SMatrix<f64, 6, DIM> {
+    pub(super) fn local_pose_map() -> SMatrix<f64, 6, DIM> {
         let mut map = SMatrix::<f64, 6, DIM>::zeros();
         map.fixed_view_mut::<3, 3>(0, ROTATION).fill_with_identity();
         map.fixed_view_mut::<3, 3>(3, POSITION).fill_with_identity();
@@ -144,13 +152,15 @@ impl State {
     }
 
     /// Express the covariance in the tangent space of the updated estimate.
-    fn reset<const N: usize>(&mut self, offset: usize, jacobian: SMatrix<f64, N, N>) {
-        let rows = jacobian * self.covariance.fixed_rows::<N>(offset);
-        self.covariance.fixed_rows_mut::<N>(offset).copy_from(&rows);
-        let cols = self.covariance.fixed_columns::<N>(offset) * jacobian.transpose();
-        self.covariance
-            .fixed_columns_mut::<N>(offset)
-            .copy_from(&cols);
+    fn reset<const N: usize>(
+        covariance: &mut Covariance,
+        offset: usize,
+        jacobian: SMatrix<f64, N, N>,
+    ) {
+        let rows = jacobian * covariance.fixed_rows::<N>(offset);
+        covariance.fixed_rows_mut::<N>(offset).copy_from(&rows);
+        let cols = covariance.fixed_columns::<N>(offset) * jacobian.transpose();
+        covariance.fixed_columns_mut::<N>(offset).copy_from(&cols);
     }
 
     pub(super) fn inject(&mut self, delta: &SVector<f64, DIM>) {
@@ -175,15 +185,19 @@ impl State {
             reset
                 .fixed_view_mut::<3, 3>(6, 6)
                 .copy_from(&jp.fixed_view::<3, 3>(3, 3));
-            self.reset(0, reset);
+            Self::reset(&mut self.covariance, 0, reset);
         }
         self.gyroscope_bias.inner += delta.fixed_rows::<3>(GYRO_BIAS);
         self.accelerometer_bias.inner += delta.fixed_rows::<3>(ACCEL_BIAS);
-        if let Some((.., pose)) = &mut self.leg {
-            let step = delta.fixed_rows::<6>(LEG).into_owned();
+        for (offset, pose) in [
+            (LEG, self.leg.as_mut().map(|(.., pose)| pose)),
+            (CAMERA, self.camera.as_mut().map(|(.., pose)| pose)),
+        ] {
+            let Some(pose) = pose else { continue };
+            let step = delta.fixed_rows::<6>(offset).into_owned();
             if step.norm_squared() != 0.0 {
                 pose.inner = lie::exp(&step) * pose.inner;
-                self.reset(LEG, lie::right_jacobian(&-step));
+                Self::reset(&mut self.covariance, offset, lie::right_jacobian(&-step));
             }
         }
     }
