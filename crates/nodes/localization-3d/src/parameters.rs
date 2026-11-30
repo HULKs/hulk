@@ -144,3 +144,281 @@ pub struct Localization3dParameters {
     /// Tracking timeout since the last newly acknowledged valid reprojection.
     pub visual_tracking_timeout: Duration,
 }
+
+impl Localization3dParameters {
+    /// Allow live changes to the diagnostic rate, measurement checks and tracking thresholds.
+    pub(crate) fn validate_update(&self, candidate: &Self) -> Result<(), String> {
+        candidate.validate()?;
+
+        // Match exhaustively so every new field needs an explicit live/restart decision.
+        let Self {
+            diagnostic_interval: _,
+            visual: _,
+            recovery_height_gate: _,
+            max_tilt_error: _,
+            max_heading_error: _,
+            max_heading_reference_drift_per_second: _,
+            visual_tracking_timeout: _,
+            timing,
+            tracking_timeout,
+            model,
+            inputs,
+            kinematic_odometry_noise,
+            accelerometer,
+            imu_bias,
+            imu,
+            initial_height_sigma,
+            initial_velocity_sigma,
+            accelerometer_process_noise_variance,
+            visual_feature_noise_variance,
+        } = candidate;
+
+        if *timing != self.timing
+            || *tracking_timeout != self.tracking_timeout
+            || *model != self.model
+            || *inputs != self.inputs
+            || *kinematic_odometry_noise != self.kinematic_odometry_noise
+            || *accelerometer != self.accelerometer
+            || *imu_bias != self.imu_bias
+            || *imu != self.imu
+            || *initial_height_sigma != self.initial_height_sigma
+            || *initial_velocity_sigma != self.initial_velocity_sigma
+            || *accelerometer_process_noise_variance != self.accelerometer_process_noise_variance
+            || *visual_feature_noise_variance != self.visual_feature_noise_variance
+        {
+            return Err(
+                "localization timing, model, calibration, noise and input changes require restart"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_durations(&self) -> Result<(), String> {
+        let t = &self.timing;
+        let check = |name: &str, duration: Duration| {
+            if duration.is_zero() || duration.as_nanos() > i64::MAX as u128 {
+                return Err(format!("{name} must fit in positive signed nanoseconds"));
+            }
+            Ok(())
+        };
+        check("timing.announcement_lag", t.announcement_lag)?;
+        check("timing.max_imu_gap", t.max_imu_gap)?;
+        check("timing.max_camera_gap", t.max_camera_gap)?;
+        check(
+            "timing.startup_kinematics_freshness",
+            t.startup_kinematics_freshness,
+        )?;
+        check("diagnostic_interval", self.diagnostic_interval)?;
+        check("imu.reference_duration", self.imu.reference_duration)?;
+        // ROS-Z cannot finalize a sample until the announcement window closes.
+        for (name, timeout) in [
+            ("tracking_timeout", self.tracking_timeout),
+            ("visual_tracking_timeout", self.visual_tracking_timeout),
+        ] {
+            check(name, timeout)?;
+            if timeout <= t.announcement_lag {
+                return Err(format!("{name} must exceed timing.announcement_lag"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        self.validate_durations()?;
+        let v = &self.visual;
+        if v.min_associations < 3 || v.max_associations < v.min_associations {
+            return Err("visual requires 3 <= min_associations <= max_associations".into());
+        }
+        if !positive_finite(&[
+            v.min_reprojection_depth,
+            f64::from(v.min_detection_separation_px),
+            f64::from(v.min_landmark_separation_m),
+            v.min_downward_ray,
+            self.recovery_height_gate,
+        ]) {
+            return Err("visual minima and recovery_height_gate must be finite and > 0".into());
+        }
+        let i = &self.inputs;
+        if [i.imu_queue, i.camera_cache, i.field_cache].contains(&0) {
+            return Err("imu_queue, camera_cache and field_cache must be positive".into());
+        }
+        for angle in [self.max_heading_error, self.max_tilt_error] {
+            if !(angle > 0.0 && angle < std::f64::consts::FRAC_PI_2) {
+                return Err("max_heading_error and max_tilt_error must be in (0, pi/2)".into());
+            }
+        }
+        let drift = self.max_heading_reference_drift_per_second;
+        if !drift.is_finite() || drift < 0.0 {
+            return Err("max_heading_reference_drift_per_second must be finite and >= 0".into());
+        }
+        self.validate_model()
+    }
+
+    fn validate_model(&self) -> Result<(), String> {
+        let m = &self.model;
+        if !m.gravity.is_finite() || m.gravity <= 0.0 {
+            return Err("model.gravity must be finite and positive".into());
+        }
+        if !positive_finite(&[self.accelerometer_process_noise_variance]) {
+            return Err("accelerometer_process_noise_variance must be finite and > 0".into());
+        }
+        if !positive_finite(&[self.visual_feature_noise_variance]) {
+            return Err("visual_feature_noise_variance must be finite and > 0".into());
+        }
+        if !positive_with_normal_squares(&[
+            m.foot_sigma,
+            m.visual_odometry_sigma,
+            m.alignment_translation_random_walk,
+            m.alignment_yaw_random_walk,
+            self.visual.max_rms_px,
+            self.initial_height_sigma,
+            self.initial_velocity_sigma,
+        ]) {
+            return Err("sigmas, drift and max_rms_px must be positive with normal squares".into());
+        }
+        let imu = &self.imu;
+        let bias = &self.imu_bias;
+        if !positive_with_normal_squares(&[
+            imu.gyroscope_noise_density,
+            imu.integration_noise_density,
+            imu.tilt_sigma,
+            bias.accelerometer_initial_sigma,
+            bias.gyroscope_initial_sigma,
+            bias.accelerometer_random_walk,
+            bias.gyroscope_random_walk,
+        ]) {
+            return Err("imu and imu_bias noise must be positive with normal squares".into());
+        }
+        if let Some(noise) = &self.kinematic_odometry_noise {
+            if !positive_with_normal_squares(noise.position_sigma.as_slice()) {
+                return Err("position_sigma must be positive with normal squares".into());
+            }
+            if !positive_finite(noise.translation_variance_per_second.as_slice()) {
+                return Err("translation_variance_per_second must be finite and positive".into());
+            }
+        }
+        if let Some(a) = &self.accelerometer {
+            if !a.bias.inner.iter().all(|v| v.is_finite())
+                || !a.position.inner.iter().all(|v| v.is_finite())
+            {
+                return Err("accelerometer bias and position must be finite".into());
+            }
+            if !positive_finite(a.scale.as_slice()) {
+                return Err("accelerometer.scale must be finite and positive".into());
+            }
+            if !positive_with_normal_squares(&[a.noise_density]) {
+                return Err("accelerometer.noise_density must be > 0 with a normal square".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn positive_finite(values: &[f64]) -> bool {
+    values.iter().all(|&v| v > 0.0 && v.is_finite())
+}
+
+fn positive_with_normal_squares(values: &[f64]) -> bool {
+    values.iter().all(|&v| v > 0.0 && v.powi(2).is_normal())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{
+        AccelerometerParameters, Localization3dParameters,
+        test_support::{accelerometer, parameters},
+    };
+
+    #[test]
+    fn deployed_config_is_valid() {
+        let configured: Localization3dParameters = json5::from_str(include_str!(
+            "../../../../etc/parameters/base/localization3d.json5"
+        ))
+        .unwrap();
+        configured.validate().unwrap();
+    }
+
+    #[test]
+    fn restart_required_settings() {
+        let configured = parameters();
+        let mut update = configured.clone();
+        update.diagnostic_interval = Duration::from_millis(50);
+        update.visual_tracking_timeout = Duration::from_secs(3);
+        assert!(configured.validate_update(&update).is_ok());
+        update.timing.announcement_lag = Duration::from_millis(50);
+        assert!(configured.validate_update(&update).is_err());
+        let mut invalid = configured.clone();
+        invalid.visual.min_associations = 2;
+        assert!(invalid.validate().is_err());
+        invalid = configured.clone();
+        invalid.inputs.imu_queue = 0;
+        assert!(invalid.validate().is_err());
+        let mut long_timeout = configured.clone();
+        long_timeout.tracking_timeout = Duration::from_secs(48 * 3600);
+        assert!(long_timeout.validate().is_ok());
+        assert!(configured.validate_update(&long_timeout).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_invalid_noise_and_timer_ranges() {
+        let mut parameters = parameters();
+        parameters.visual_feature_noise_variance = 10000.0;
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut invalid = parameters.clone();
+            invalid.imu_bias.accelerometer_initial_sigma = value;
+            assert!(invalid.validate().is_err());
+            invalid = parameters.clone();
+            invalid.imu_bias.gyroscope_random_walk = value;
+            assert!(invalid.validate().is_err());
+        }
+        let mut calibrated = parameters.clone();
+        calibrated.accelerometer = Some(accelerometer());
+        assert!(calibrated.validate().is_ok());
+        calibrated.accelerometer.as_mut().unwrap().scale.x = 0.0;
+        assert!(calibrated.validate().is_err());
+        calibrated.accelerometer = Some(AccelerometerParameters {
+            noise_density: f64::NAN,
+            ..accelerometer()
+        });
+        assert!(calibrated.validate().is_err());
+        for error in [0.0, f64::NAN, std::f64::consts::FRAC_PI_2] {
+            let mut invalid = parameters.clone();
+            invalid.max_heading_error = error;
+            assert!(invalid.validate().is_err());
+        }
+        for drift in [-1.0, f64::INFINITY, f64::NAN] {
+            let mut invalid = parameters.clone();
+            invalid.max_heading_reference_drift_per_second = drift;
+            assert!(invalid.validate().is_err());
+        }
+        parameters.accelerometer_process_noise_variance = 1.0e-250;
+        let mut invalid = parameters.clone();
+        invalid.imu.integration_noise_density = 1.0e-250;
+        assert!(invalid.validate().is_err());
+        invalid = parameters.clone();
+        invalid.visual_feature_noise_variance = f64::INFINITY;
+        assert!(invalid.validate().is_err());
+        let tick = Duration::from_nanos(1);
+        let lag = parameters.timing.announcement_lag;
+        let max = Duration::from_nanos(i64::MAX as u64);
+        parameters.diagnostic_interval = max;
+        parameters.tracking_timeout = lag + tick;
+        parameters.visual_tracking_timeout = lag + tick;
+        assert!(parameters.validate().is_ok());
+        for timeout in [Duration::ZERO, lag - tick, lag, max + tick] {
+            let mut invalid = parameters.clone();
+            invalid.tracking_timeout = timeout;
+            assert!(invalid.validate().is_err());
+            invalid = parameters.clone();
+            invalid.visual_tracking_timeout = timeout;
+            assert!(parameters.validate_update(&invalid).is_err());
+        }
+        for interval in [Duration::ZERO, max + tick] {
+            parameters.diagnostic_interval = interval;
+            assert!(parameters.validate().is_err());
+        }
+    }
+}
