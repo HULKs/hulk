@@ -1,14 +1,16 @@
-pub mod alignment;
+mod alignment;
+mod diagnostics;
 pub mod ekf;
 mod ekf_node;
-pub mod ekf_tracking;
-pub mod heading;
+mod ekf_tracking;
+mod heading;
 mod parameters;
 mod pose;
 
 #[cfg(test)]
 mod test_support;
 
+pub use diagnostics::{EkfDiagnostics, ImuBiasEstimate};
 pub use ekf_node::{run, run_boxed};
 pub use parameters::{
     AccelerometerParameters, ImuBiasParameters, ImuParameters, InputParameters,

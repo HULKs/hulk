@@ -13,7 +13,7 @@ use super::{
 use crate::parameters::KinematicOdometryNoise;
 
 impl State {
-    pub fn observe_up(&mut self, up: Vector3<f64>, dt: f64) {
+    pub(crate) fn observe_up(&mut self, up: Vector3<f64>, dt: f64) {
         let inverse = self
             .robot_to_local
             .inner
@@ -35,7 +35,7 @@ impl State {
     /// A kinematic delta confirms continuous support. Use the lower sole to correct height in
     /// either direction at the end of that interval. Otherwise the robot may be airborne, so only
     /// correct ground penetration.
-    pub fn observe_feet(&mut self, feet: [Vector3<f64>; 2], supported: bool) {
+    pub(crate) fn observe_feet(&mut self, feet: [Vector3<f64>; 2], supported: bool) {
         if supported {
             let pose = self.robot_to_local.inner;
             let [left, right] = feet.map(|foot| pose.rotation * foot + pose.translation.vector);
@@ -104,7 +104,7 @@ impl State {
         self.kinematic_odometry_noise.as_ref()
     }
 
-    pub fn observe_kinematic_odometry(&mut self, sample: KinematicOdometryDelta) {
+    pub(crate) fn observe_kinematic_odometry(&mut self, sample: KinematicOdometryDelta) {
         let Some(p) = self.kinematic_noise_for(&sample) else {
             return;
         };
@@ -174,7 +174,7 @@ impl State {
         self.camera_model(measured)
     }
 
-    pub fn observe_visual_odometry(
+    pub(crate) fn observe_visual_odometry(
         &mut self,
         sample: VisualOdometer,
         camera: Option<CameraGeometry>,

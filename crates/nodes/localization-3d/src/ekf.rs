@@ -1,13 +1,14 @@
 use nalgebra::{Cholesky, Const, SMatrix, SVector};
 
 mod alignment;
-pub mod lie;
+mod lie;
 mod odometry;
 mod prediction;
 mod state;
 #[cfg(test)]
 mod tests;
 
+use crate::ImuBiasEstimate;
 pub use state::State;
 use state::*;
 
@@ -66,9 +67,9 @@ impl State {
         self.inject(&step);
     }
 
-    pub const DIMENSION: usize = DIM;
+    pub(crate) const DIMENSION: usize = DIM;
 
-    pub fn finite(&self) -> bool {
+    pub(crate) fn finite(&self) -> bool {
         let finite_pose = |pose: &nalgebra::Isometry3<f64>| {
             pose.rotation
                 .coords
@@ -96,5 +97,15 @@ impl State {
                 .chain(self.accelerometer_bias.inner.iter())
                 .chain(self.covariance.iter())
                 .all(|x| x.is_finite())
+    }
+
+    pub(crate) fn bias(&self) -> ImuBiasEstimate {
+        ImuBiasEstimate {
+            gyroscope: self.gyroscope_bias,
+            accelerometer: self.accelerometer_bias,
+            covariance: std::array::from_fn(|r| {
+                std::array::from_fn(|c| self.covariance[(GYRO_BIAS + r, GYRO_BIAS + c)])
+            }),
+        }
     }
 }

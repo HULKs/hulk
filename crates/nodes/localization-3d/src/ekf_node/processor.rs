@@ -33,6 +33,7 @@ pub(super) struct Processor {
     last_foot: Option<Time>,
     latest_feet: Option<TimeWrapper<RobotKinematics>>,
     updated: bool,
+    measurements: usize,
 }
 
 #[derive(Default)]
@@ -51,6 +52,7 @@ impl Processor {
             last_foot: None,
             latest_feet: None,
             updated: false,
+            measurements: 0,
         }
     }
 
@@ -164,6 +166,16 @@ impl Processor {
                 .all(|v| v.is_finite())
         });
         let feet = feet.filter(|feet| feet.time == time);
+        self.measurements += [
+            imu.is_some(),
+            objects.is_some(),
+            legs.is_some(),
+            vo.is_some(),
+            feet.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
         if let Some(feet) = feet {
             self.latest_feet = Some(feet);
         }
@@ -198,8 +210,9 @@ impl Processor {
         &mut self,
         now: Time,
         p: &Localization3dParameters,
-    ) -> Option<LocalizationEstimate> {
+    ) -> Option<(LocalizationEstimate, usize)> {
         let updated = std::mem::take(&mut self.updated);
+        let measurements = std::mem::take(&mut self.measurements);
         self.tracker.refresh_heading(p);
         let timed_out = self.check_timeout(now, p);
         let motion = self.tracker.motion.as_ref()?;
@@ -210,7 +223,7 @@ impl Processor {
         if motion.imu_time.saturating_add(p.tracking_timeout) <= now {
             return None;
         }
-        Some(motion.estimate(&self.tracker.status))
+        Some((motion.estimate(&self.tracker.status), measurements))
     }
 }
 

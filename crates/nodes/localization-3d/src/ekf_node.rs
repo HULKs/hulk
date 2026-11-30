@@ -1,4 +1,10 @@
-use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use booster::ImuState;
 use color_eyre::{Result, eyre::eyre};
@@ -10,6 +16,7 @@ use ros_z::{
     node::Node,
     parameter::NodeParametersExt,
     qos::{QosDurability, QosHistory, QosProfile},
+    time::Time,
 };
 use ros_z_streams::{CreateFutureMapBuilder, FutureMap, FutureQueueSubscriber, FutureResult};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -25,7 +32,7 @@ use types::{
     visual_odometry::VisualOdometer,
 };
 
-use crate::Localization3dParameters;
+use crate::{EkfDiagnostics, Localization3dParameters, ekf::State};
 
 mod processor;
 
@@ -149,6 +156,10 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .publisher::<LocalizationEstimate>("localization/estimate")
         .build()
         .await?;
+    let diagnostics = node
+        .publisher::<EkfDiagnostics>("debug/ekf_diagnostics")
+        .build()
+        .await?;
     let statuses = node
         .publisher::<LocalizationStatus>("localization/status")
         .qos(latched)
@@ -168,6 +179,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut published = processor.tracker.status;
     statuses.publish(node.clock().now(), &published).await?;
     let mut damping = true;
+    let mut last_diagnostic = None;
     tracing::info!("localization3d running ordered invariant EKF");
     loop {
         let deadline = processor.tracker.deadline(settings.snapshot().typed());
@@ -194,6 +206,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             result = collector.join_next() => return result.ok_or_else(||eyre!("missing input collector"))??,
             item = batches.recv() => Some(item.ok_or_else(||eyre!("input collector stopped"))?),
         };
+        let started = Instant::now();
         let config = settings.snapshot();
         let p = config.typed();
         for (time, measurements) in batch.into_iter().flatten() {
@@ -233,8 +246,27 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 .await?;
             published = tracker.status;
         }
-        if let Some(estimate) = estimate {
+        if let Some((estimate, measurement_count)) = estimate {
             estimates.publish(estimate.time, &estimate).await?;
+            if last_diagnostic
+                .is_none_or(|last: Time| estimate.time.abs_diff(last) >= p.diagnostic_interval)
+                && let Some(motion) = &tracker.motion
+            {
+                last_diagnostic = Some(estimate.time);
+                let duration = started.elapsed();
+                diagnostics
+                    .publish_if_subscribed(node.clock().now(), || {
+                        std::future::ready(EkfDiagnostics {
+                            time: estimate.time,
+                            epoch: estimate.epoch,
+                            duration,
+                            state_count: State::DIMENSION,
+                            measurement_count,
+                            imu_bias: motion.filter.bias(),
+                        })
+                    })
+                    .await?;
+            }
         }
     }
 }
