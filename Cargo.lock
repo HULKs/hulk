@@ -3865,6 +3865,7 @@ version = "0.1.0"
 dependencies = [
  "coordinate_systems",
  "geometry",
+ "json5",
  "linear_algebra",
  "linear_sum_assignment",
  "nalgebra 0.34.2",
