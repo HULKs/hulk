@@ -30,6 +30,8 @@ pub struct Parameters {
     pub max_linear_speed: f32,
     /// Maximum accepted angular speed for one odometry update in radians per second.
     pub max_angular_speed: f32,
+    /// Maximum difference between the feet’s displacement estimates in double support (m).
+    pub double_support_translation_tolerance: f32,
     /// Candidate left-sole vertices used to estimate the current contact point.
     pub left_sole_contact_vertices: Vec<Point3<LeftSole>>,
     /// Candidate right-sole vertices used to estimate the current contact point.
@@ -53,7 +55,8 @@ pub struct OdometryEstimator {
     last_time: Option<Time>,
     last_kinematics_time: Option<Time>,
     support_side: Option<SoleSide>,
-    previous_support_contact: Option<Vector2<Robot>>,
+    previous_contacts: Option<[Vector2<Robot>; 2]>,
+    previous_double_support: bool,
 }
 
 impl OdometryEstimator {
@@ -127,6 +130,8 @@ impl OdometryEstimator {
             self.clear_contact_tracking();
             return None;
         };
+        let double_support =
+            (left_contact.min_z - right_contact.min_z).abs() < parameters.double_support_deadband;
         let support_side = kinematics::sole_contact::select_support_side(
             left_contact,
             right_contact,
@@ -137,38 +142,43 @@ impl OdometryEstimator {
             },
         );
 
-        let Some(support_side) = support_side else {
-            self.clear_contact_tracking();
-            self.pose = pose_with_yaw(self.pose, yaw);
-            self.last_time = Some(time);
-            return Some(self.pose);
-        };
-
-        let current_contact = match support_side {
-            SoleSide::Left => left_contact.contact_xy_in_leveled_robot,
-            SoleSide::Right => right_contact.contact_xy_in_leveled_robot,
-        };
-
-        let Some(previous_contact) = self.previous_support_contact else {
-            self.anchor(support_side, current_contact, yaw, time);
+        let support_side = support_side.unwrap_or(self.support_side.unwrap_or(SoleSide::Left));
+        let contacts = [
+            left_contact.contact_xy_in_leveled_robot,
+            right_contact.contact_xy_in_leveled_robot,
+        ];
+        let side = usize::from(support_side == SoleSide::Right);
+        let Some(previous_contacts) = self.previous_contacts else {
+            self.anchor(support_side, contacts, yaw, time, double_support);
             return Some(self.pose);
         };
 
         if self.support_side != Some(support_side) {
-            self.anchor(support_side, current_contact, yaw, time);
+            self.anchor(support_side, contacts, yaw, time, double_support);
             return Some(self.pose);
         }
 
         let yaw_delta = normalize_angle(yaw - self.last_yaw.unwrap_or(yaw));
         let rotation = nalgebra::Rotation2::new(yaw_delta);
-        let mut translation = previous_contact - Vector2::wrap(rotation * current_contact.inner);
+        let translations = std::array::from_fn::<_, 2, _>(|i| {
+            previous_contacts[i] - Vector2::wrap(rotation * contacts[i].inner)
+        });
+        if double_support
+            && self.previous_double_support
+            && (translations[0] - translations[1]).norm()
+                > parameters.double_support_translation_tolerance
+        {
+            self.anchor(support_side, contacts, yaw, time, double_support);
+            return Some(self.pose);
+        }
+        let mut translation = translations[side];
         translation.inner.x *= parameters.translation_scale.x();
         translation.inner.y *= parameters.translation_scale.y();
 
         if !translation.inner.iter().all(|v| v.is_finite())
             || self.delta_exceeds_limits(time, translation, yaw_delta, parameters)
         {
-            self.anchor(support_side, current_contact, yaw, time);
+            self.anchor(support_side, contacts, yaw, time, double_support);
             return Some(self.pose);
         }
 
@@ -178,7 +188,8 @@ impl OdometryEstimator {
         let current_to_odometry = previous_to_odometry * current_to_previous;
         self.pose = pose_with_yaw(current_to_odometry.as_pose(), yaw);
 
-        self.previous_support_contact = Some(current_contact);
+        self.previous_contacts = Some(contacts);
+        self.previous_double_support = double_support;
         self.last_yaw = Some(yaw);
         self.last_time = Some(time);
 
@@ -187,13 +198,22 @@ impl OdometryEstimator {
 
     fn clear_contact_tracking(&mut self) {
         self.support_side = None;
-        self.previous_support_contact = None;
+        self.previous_contacts = None;
         self.last_yaw = None;
     }
 
-    fn anchor(&mut self, support_side: SoleSide, contact: Vector2<Robot>, yaw: f32, time: Time) {
+    fn anchor(
+        &mut self,
+        support_side: SoleSide,
+        contacts: [Vector2<Robot>; 2],
+        yaw: f32,
+        time: Time,
+        double_support: bool,
+    ) {
+        self.clear_contact_tracking();
         self.support_side = Some(support_side);
-        self.previous_support_contact = Some(contact);
+        self.previous_contacts = Some(contacts);
+        self.previous_double_support = double_support;
         self.last_yaw = Some(yaw);
         self.last_time = Some(time);
         self.pose = pose_with_yaw(self.pose, yaw);
@@ -253,6 +273,7 @@ mod tests {
             translation_scale: vector![<Robot>, 1.0, 1.0],
             max_linear_speed: 10.0,
             max_angular_speed: 10.0,
+            double_support_translation_tolerance: 0.01,
             left_sole_contact_vertices: vec![
                 point![<LeftSole>, 0.1, 0.05, 0.0],
                 point![<LeftSole>, 0.1, -0.05, 0.0],
@@ -502,5 +523,25 @@ mod tests {
         let pose = update(1060, 1153, -0.04).unwrap();
         assert!((pose.position().x() - 0.02).abs() < 1e-6);
         assert!(update(1060, 1154, -0.04).is_none());
+    }
+
+    #[test]
+    fn double_support_rejects_disagreement_and_resumes_from_the_new_anchor() {
+        let mut estimator = OdometryEstimator::default();
+        let parameters = parameters();
+        let imu = imu(0.0);
+        let ready = upright();
+        let mut update = |time, left, right| {
+            let feet = sample(time, kinematics_with_heights(left, 0.0, right, 0.0));
+            estimator
+                .update(input(&imu, &feet, Some(&ready)), &parameters)
+                .unwrap()
+                .position()
+                .x()
+        };
+        assert!(update(1000, 0.0, 0.0).abs() < 1e-6);
+        assert!((update(1050, -0.02, -0.02) - 0.02).abs() < 1e-6);
+        assert!((update(1100, -0.10, -0.02) - 0.02).abs() < 1e-6);
+        assert!((update(1150, -0.12, -0.04) - 0.04).abs() < 1e-6);
     }
 }
