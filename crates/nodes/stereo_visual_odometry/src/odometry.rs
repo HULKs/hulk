@@ -49,14 +49,8 @@ pub struct OdometryDiagnostics {
     pub lm_delta_rotation_deg: Option<f32>,
     pub left_rmse_before_lm: Option<f32>,
     pub right_rmse_before_lm: Option<f32>,
-    pub stereo_rmse_before_lm: Option<f32>,
-    pub weighted_cost_before_lm: Option<f32>,
     pub left_rmse_after_lm: Option<f32>,
     pub right_rmse_after_lm: Option<f32>,
-    pub stereo_rmse_after_lm: Option<f32>,
-    pub weighted_cost_after_lm: Option<f32>,
-    pub right_bad_fraction_before_lm: Option<f32>,
-    pub right_bad_fraction_after_lm: Option<f32>,
 }
 
 pub struct PreviousFrame {
@@ -611,17 +605,11 @@ fn with_stereo_rmse(mut pose: PnPResult, metrics: ReprojectionMetrics) -> PnPRes
 fn fill_diagnostics_before_lm(diagnostics: &mut OdometryDiagnostics, metrics: ReprojectionMetrics) {
     diagnostics.left_rmse_before_lm = metrics.left_rmse();
     diagnostics.right_rmse_before_lm = metrics.right_rmse();
-    diagnostics.stereo_rmse_before_lm = metrics.stereo_rmse();
-    diagnostics.weighted_cost_before_lm = metrics.weighted_cost();
-    diagnostics.right_bad_fraction_before_lm = metrics.right_bad_fraction();
 }
 
 fn fill_diagnostics_after_lm(diagnostics: &mut OdometryDiagnostics, metrics: ReprojectionMetrics) {
     diagnostics.left_rmse_after_lm = metrics.left_rmse();
     diagnostics.right_rmse_after_lm = metrics.right_rmse();
-    diagnostics.stereo_rmse_after_lm = metrics.stereo_rmse();
-    diagnostics.weighted_cost_after_lm = metrics.weighted_cost();
-    diagnostics.right_bad_fraction_after_lm = metrics.right_bad_fraction();
 }
 
 fn fill_lm_delta(
