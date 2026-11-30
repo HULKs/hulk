@@ -32,6 +32,20 @@ pub(crate) struct Detection {
     pub xy: Vector2<f32>,
 }
 
+#[cfg(test)]
+pub(crate) fn preprocess(
+    input: GlobalAssociationInput<'_>,
+) -> Option<(LandmarkMap, Vec<Detection>, usize)> {
+    input.parameters.validate().ok()?;
+    let prepared = PreparedAssociation::new(
+        input.visual_features,
+        input.field_dimensions,
+        *input.parameters,
+    )?;
+    let detections = project_detections(input, camera_to_level(input)?, &prepared);
+    Some((prepared.map, detections, prepared.detections.len()))
+}
+
 /// Use the tilt at exposure. The fit needs no prior position or standing height.
 fn camera_to_level(input: GlobalAssociationInput<'_>) -> Option<UnitQuaternion<f32>> {
     if !input.camera_intrinsic.is_valid()
