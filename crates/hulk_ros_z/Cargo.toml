@@ -32,7 +32,6 @@ hardware_interface = { workspace = true }
 image_receiver = { workspace = true }
 kinematics_provider = { workspace = true }
 led_handler = { workspace = true }
-localization-2d = { workspace = true }
 localization-3d = { workspace = true }
 low_state_bridge = { workspace = true }
 mcap_recorder = { workspace = true }
