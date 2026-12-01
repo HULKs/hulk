@@ -273,42 +273,33 @@ impl Panel for MapPanel {
 
         // draw largest layers first so they don't obscure smaller ones
         if field_visible {
-            self.field
-                .paint_or_disable(&field_painter, &field_dimensions);
+            self.field.paint(&field_painter, &field_dimensions);
             self.ball_search_heatmap
-                .paint_or_disable(&field_painter, &field_dimensions);
+                .paint(&field_painter, &field_dimensions);
         }
         if ground_visible {
             self.path_obstacles
-                .paint_or_disable(&ground_painter, &field_dimensions);
-            self.obstacles
-                .paint_or_disable(&ground_painter, &field_dimensions);
-            self.path
-                .paint_or_disable(&ground_painter, &field_dimensions);
-            self.robot_pose
-                .paint_or_disable(&ground_painter, &field_dimensions);
+                .paint(&ground_painter, &field_dimensions);
+            self.obstacles.paint(&ground_painter, &field_dimensions);
+            self.path.paint(&ground_painter, &field_dimensions);
+            self.robot_pose.paint(&ground_painter, &field_dimensions);
         }
         if field_visible {
-            self.odometry
-                .paint_or_disable(&field_painter, &field_dimensions);
+            self.odometry.paint(&field_painter, &field_dimensions);
         }
         if ground_visible {
-            self.ball_percepts
-                .paint_or_disable(&ground_painter, &field_dimensions);
+            self.ball_percepts.paint(&ground_painter, &field_dimensions);
         }
         if field_visible {
-            self.ball_position
-                .paint_or_disable(&field_painter, &field_dimensions);
+            self.ball_position.paint(&field_painter, &field_dimensions);
         }
         if ground_visible {
-            self.ball_filter
-                .paint_or_disable(&ground_painter, &field_dimensions);
+            self.ball_filter.paint(&ground_painter, &field_dimensions);
             self.obstacle_filter
-                .paint_or_disable(&ground_painter, &field_dimensions);
+                .paint(&ground_painter, &field_dimensions);
         }
         if field_visible {
-            self.voronoi_cells
-                .paint_or_disable(&field_painter, &field_dimensions);
+            self.voronoi_cells.paint(&field_painter, &field_dimensions);
         }
     }
 }
