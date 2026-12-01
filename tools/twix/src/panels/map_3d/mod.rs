@@ -24,6 +24,8 @@ use crate::{
 };
 
 mod field;
+use transforms::convert_point;
+mod transforms;
 
 #[derive(Clone, PartialEq, Eq, Resource, Serialize, Deserialize)]
 #[serde(default)]
@@ -116,14 +118,7 @@ impl Panel for Map3DPanel {
                     ..default()
                 })
                 .add_systems(Startup, (field::setup,))
-                .add_systems(
-                    Update,
-                    (
-                        position_camera_once,
-                        field::visibility,
-                        field::update_field_plane,
-                    ),
-                );
+                .add_systems(Update, (position_camera_once, field::update));
             widget.bevy_app.finish();
             widget.bevy_app.cleanup();
             widget
