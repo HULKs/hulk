@@ -1,14 +1,12 @@
 use std::time::Duration;
 
+use color_eyre::eyre::eyre;
 use coordinate_systems::{Field, Ground, Robot};
 use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
 use linear_algebra::{Isometry2, Isometry3, point, vector};
-use ros_z::{
-    qos::{QosDurability, QosProfile},
-    time::Time,
-};
+use ros_z::time::Time;
 use ros_z_debug::{
-    ObservationPolicy, RetentionPolicy, TopicObservation,
+    RetentionPolicy, TopicObservation,
     query::{TimeEncoding, TimeProjection},
 };
 use serde::{Deserialize, Serialize};
@@ -22,6 +20,8 @@ use types::{
     time_wrapper::TimeWrapper,
 };
 
+use self::observation::MapData;
+use super::map_observation::MapObservation;
 use crate::{
     backend::RobotBackend,
     panel::{Panel, PanelCreationContext, PanelUiContext},
@@ -35,7 +35,6 @@ use self::layer::{EnabledLayer, Layer};
 
 mod layer;
 mod layers;
-#[allow(dead_code)]
 mod observation;
 
 struct GroundToField {
@@ -68,10 +67,6 @@ impl GroundToField {
             localization,
             robot_to_ground,
         }
-    }
-
-    fn latest(&self) -> Option<Isometry2<Ground, Field>> {
-        self.project(&self.localization.latest()?.value)
     }
 
     fn nearest(&self, time: Time) -> Option<Isometry2<Ground, Field>> {
@@ -135,8 +130,8 @@ impl<T: Layer<Ground>> GenericLayer for EnabledLayer<T, Ground> {
 pub struct MapPanel {
     current_plot_type: PlotType,
 
-    field_dimensions: TopicObservation<FieldDimensions>,
-    ground_to_field: GroundToField,
+    observations: Result<MapObservation, String>,
+    data: MapData,
     zoom_and_pan: ZoomAndPanTransform,
 
     field: EnabledLayer<layers::Field, Field>,
@@ -172,21 +167,7 @@ impl Panel for MapPanel {
         let obstacle_filter = EnabledLayer::new(context.backend.clone(), context.value, false);
         let voronoi_cells = EnabledLayer::new(context.backend.clone(), context.value, false);
 
-        let runtime_handle = context.backend.runtime_handle().clone();
-        let _runtime_context = runtime_handle.enter();
-        let field_dimensions = context
-            .backend
-            .observer()
-            .observe_typed("field_dimensions")
-            .expect("failed to construct field_dimensions observer")
-            .policy(
-                ObservationPolicy::default().with_subscriber_qos(QosProfile {
-                    durability: QosDurability::TransientLocal,
-                    ..Default::default()
-                }),
-            )
-            .spawn();
-        let ground_to_field = GroundToField::new(&context.backend);
+        let observations = MapData::observe(&context).map_err(|error| error.to_string());
 
         let current_plot_type = context
             .value
@@ -201,8 +182,8 @@ impl Panel for MapPanel {
 
         Self {
             current_plot_type,
-            field_dimensions,
-            ground_to_field,
+            observations,
+            data: MapData::default(),
             zoom_and_pan,
             field,
             ball_search_heatmap,
@@ -264,16 +245,34 @@ impl Panel for MapPanel {
             });
     }
 
-    fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
-        let field_dimensions: FieldDimensions = match self.field_dimensions.latest().as_deref() {
-            Some(sample_record) => sample_record.value,
+    fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
+        let binding_changed = self
+            .observations
+            .as_ref()
+            .is_ok_and(|observation| !observation.is_bound(&context));
+        if binding_changed {
+            self.data = MapData::default();
+        }
+        if binding_changed || self.observations.is_err() {
+            self.observations = MapData::observe(&context).map_err(|error| error.to_string());
+        }
+        let result = match &mut self.observations {
+            Ok(observation) => observation.update(&mut self.data, false, MapData::from_frame),
+            Err(error) => Err(eyre!("{error}")),
+        };
+        if let Err(error) = result {
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+        }
+        let field_dimensions = match self.data.field_dimensions {
+            Some(dimensions) => dimensions,
             None => {
                 ui.label("no response for field dimensions");
                 return;
             }
         };
 
-        let ground_to_field = self.ground_to_field.latest().unwrap_or_default();
+        // Without localization we can draw the origin in Ground but not the field pose.
+        let ground_to_field = self.data.ground_to_field.unwrap_or_default();
         let (response, mut painter) = match self.current_plot_type {
             PlotType::Field => {
                 let width = field_dimensions.width;
@@ -331,7 +330,6 @@ impl Panel for MapPanel {
     }
 }
 
-#[allow(dead_code)]
 fn ground_to_field_at(
     estimate: &LocalizationEstimate,
     status: &LocalizationStatus,

@@ -2,7 +2,6 @@ mod audio;
 mod behavior_tree;
 mod image;
 mod map;
-#[allow(dead_code)]
 mod map_observation;
 mod parameter;
 mod plot;
