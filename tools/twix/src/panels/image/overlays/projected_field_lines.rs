@@ -1,17 +1,139 @@
-use crate::panels::field_markings;
+use std::{f32::consts::TAU, time::Duration};
+
+use color_eyre::Report;
 use coordinate_systems::{Camera, Field, Pixel};
 use eframe::egui::{Color32, Stroke};
 use linear_algebra::{Isometry3, Point2, Point3, point};
 use projection::intrinsic::Intrinsic;
-use std::f32::consts::TAU;
+use ros_z::{
+    qos::{QosDurability, QosProfile},
+    time::Time,
+};
+use ros_z_debug::{
+    ObservationPolicy,
+    query::{TemporalMatch, TimeProjection, plan::Selection},
+};
+use types::{
+    camera_geometry::CameraGeometry,
+    field_dimensions::FieldDimensions,
+    localization::{LocalizationEstimate, LocalizationState, LocalizationStatus},
+    time_wrapper::TimeWrapper,
+};
+
+use super::super::{
+    image_overlay::ImageOverlay,
+    inputs::{OverlayInput, OverlayInputs},
+};
+use crate::panels::{
+    field_markings,
+    localized_image::{CAMERA_GAP, camera_at, localization_at},
+};
 use twix_visualization::twix_painter::TwixPainter;
-use types::field_dimensions::FieldDimensions;
 
 const NEAR_Z: f32 = 1.0e-4;
 const FIELD_STROKE: Stroke = Stroke {
     width: 2.0,
     color: Color32::from_rgb(80, 220, 255),
 };
+#[derive(Default)]
+pub(in crate::panels::image) struct ProjectedFieldLinesOverlay {
+    sample: Option<ProjectedFieldSample>,
+}
+
+impl ImageOverlay for ProjectedFieldLinesOverlay {
+    fn inputs(&self) -> Vec<OverlayInput> {
+        let bracket = Selection::Bracket {
+            max_gap: Duration::from_secs(2),
+        };
+        let mut dimensions = OverlayInput::new::<FieldDimensions>(
+            "field_dimensions",
+            Selection::latest(),
+            TimeProjection::SourceTime,
+        );
+        let mut status =
+            OverlayInput::wrapped::<LocalizationStatus>("localization/status", Selection::latest());
+        let latched = ObservationPolicy::default().with_subscriber_qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        });
+        dimensions.source.live_policy = latched;
+        status.source.live_policy = latched;
+        vec![
+            OverlayInput::wrapped::<TimeWrapper<CameraGeometry>>(
+                "camera_geometry",
+                Selection::Bracket {
+                    max_gap: CAMERA_GAP,
+                },
+            )
+            .require_frame(),
+            OverlayInput::wrapped::<LocalizationEstimate>("localization/estimate", bracket)
+                .require_frame(),
+            status,
+            dimensions,
+        ]
+    }
+
+    fn prepare(&mut self, image_time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
+        self.sample = None;
+        let camera = camera_at(inputs.state(0), image_time)?;
+        let poses = inputs.decode::<LocalizationEstimate>(1, image_time)?;
+        let status = inputs.decode::<LocalizationStatus>(2, image_time)?;
+        let dimensions = inputs
+            .decode::<FieldDimensions>(3, image_time)
+            .ok()
+            .flatten();
+        self.sample = (|| {
+            let status = status.as_ref()?.last();
+            if status.value.state != LocalizationState::Tracking {
+                return None;
+            }
+            let epoch = status.value.epoch;
+            let generation = status.value.generation;
+            let (before, after) = match poses.as_ref()? {
+                TemporalMatch::Exact(record) => (record, record),
+                TemporalMatch::Bracket { before, after } => (before, after),
+                TemporalMatch::Before(_) => return None,
+            };
+            let field_to_robot = localization_at(
+                [&before.value, &after.value].into_iter(),
+                image_time,
+                Some((epoch, generation)),
+            )?;
+            let camera = camera?;
+            let sample = ProjectedFieldSample {
+                projection: FieldProjection {
+                    field_to_camera: camera.robot_to_camera * field_to_robot,
+                    intrinsics: camera.intrinsics,
+                },
+                dimensions: dimensions
+                    .as_ref()
+                    .map_or(FieldDimensions::SPL_2025, |p| p.last().value),
+            };
+            sample
+                .projection
+                .field_to_camera
+                .inner
+                .to_homogeneous()
+                .iter()
+                .all(|v| v.is_finite())
+                .then_some(sample)
+        })();
+        Ok(())
+    }
+
+    fn image_overlay(&self, painter: &TwixPainter<Pixel>) {
+        let Some(sample) = &self.sample else {
+            return;
+        };
+        sample.projection.draw_field(painter, &sample.dimensions);
+    }
+}
+
+struct ProjectedFieldSample {
+    projection: FieldProjection,
+    dimensions: FieldDimensions,
+}
+
 struct FieldProjection {
     field_to_camera: Isometry3<Field, Camera>,
     intrinsics: Intrinsic,
@@ -97,8 +219,102 @@ impl FieldProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panels::image::tests::raw_sample;
+    use color_eyre::eyre::eyre;
     use linear_algebra::vector;
+    use nalgebra::SMatrix;
+    use ros_z_debug::query::plan::State;
     use std::f32::consts::FRAC_PI_2;
+    use types::localization::PoseEstimate;
+
+    #[test]
+    fn exposure_snapshot_requires_matching_pose_generation_and_recovers_delayed_inputs()
+    -> Result<(), Report> {
+        let mut overlay = ProjectedFieldLinesOverlay::default();
+        let epoch = 1;
+        let camera = |time| {
+            raw_sample(
+                "/camera_geometry",
+                time as u64,
+                time,
+                time,
+                &TimeWrapper {
+                    time: Time::from_nanos(time),
+                    inner: CameraGeometry::default(),
+                },
+            )
+        };
+        let mut pose_id = 0;
+        let mut pose = |time, epoch, generation, tracked: bool| {
+            pose_id += 1;
+            raw_sample(
+                "/localization/estimate",
+                pose_id,
+                time,
+                time,
+                &LocalizationEstimate {
+                    state: LocalizationState::Tracking,
+                    time: Time::from_nanos(time),
+                    epoch,
+                    generation,
+                    robot_to_local: PoseEstimate {
+                        pose: Isometry3::identity(),
+                        covariance: SMatrix::zeros(),
+                    },
+                    robot_to_field: tracked.then_some(PoseEstimate {
+                        pose: Isometry3::from_translation(vector![time as f64, 0.0, 0.0]),
+                        covariance: SMatrix::zeros(),
+                    }),
+                },
+            )
+        };
+        let status = raw_sample(
+            "/localization/status",
+            1,
+            0,
+            0,
+            &LocalizationStatus {
+                time: Time::from_nanos(0),
+                epoch,
+                generation: 2,
+                state: LocalizationState::Tracking,
+                heading: None,
+            },
+        );
+        let mut states = vec![
+            State::Ready(vec![camera(10), camera(30)]),
+            State::Pending,
+            State::Ready(vec![status]),
+            State::Ready(vec![]),
+            State::Ready(vec![]),
+        ];
+        let mut inputs = OverlayInputs::default();
+        let time = Time::from_nanos(20);
+        inputs.update(&states);
+        overlay.prepare(time, &mut inputs)?;
+        assert!(overlay.sample.is_none());
+        states[1] = State::Ready(vec![pose(10, epoch, 2, true), pose(30, epoch, 2, true)]);
+        inputs.update(&states);
+        overlay.prepare(time, &mut inputs)?;
+        let sample = overlay
+            .sample
+            .as_ref()
+            .ok_or_else(|| eyre!("missing interpolated field"))?;
+        assert_eq!(sample.projection.field_to_camera.inner.translation.x, -20.0);
+        for (after_epoch, generation, tracked) in
+            [(epoch, 3, true), (epoch, 2, false), (epoch + 1, 2, true)]
+        {
+            states[1] = State::Ready(vec![
+                pose(10, epoch, 2, true),
+                pose(30, after_epoch, generation, tracked),
+            ]);
+            inputs.update(&states);
+            overlay.prepare(time, &mut inputs)?;
+            assert!(overlay.sample.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn projection_rejects_invalid_depth_and_clips_crossing_segments() {
         let projection = FieldProjection {

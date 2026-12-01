@@ -6,16 +6,15 @@ use ros_z_debug::{
     SampleRecord, TargetIdentity, TopicReference,
     query::{
         TemporalMatch, TimeEncoding, TimeProjection, decode_record,
-        plan::{InputSpec, Sample, Selection, Source, State, TopicSource},
+        plan::{InputSpec, Sample, Selection, State, TopicSource},
     },
 };
-use std::{iter::once, sync::Arc};
+use std::sync::Arc;
 
 use crate::panels::sample::{SampleIdentity, same_inputs};
 
 pub(super) struct OverlayInput {
     pub source: TopicSource,
-    fallback: Option<TopicSource>,
     pub selection: Selection,
     pub prefer_frame: bool,
     pub require_frame: bool,
@@ -35,7 +34,6 @@ impl OverlayInput {
         source.expected_type = Some(T::type_info());
         Self {
             source,
-            fallback: None,
             selection,
             prefer_frame: false,
             require_frame: false,
@@ -47,13 +45,16 @@ impl OverlayInput {
         self
     }
 
+    pub fn require_frame(mut self) -> Self {
+        self.require_frame = true;
+        self
+    }
+
     pub fn into_spec(mut self, namespace: &str) -> Result<InputSpec, Report> {
         let target = TargetIdentity::new(namespace)?;
-        for source in once(&mut self.source).chain(self.fallback.iter_mut()) {
-            source.topic = TopicReference::new(&source.topic)?.resolve(&target)?;
-        }
+        self.source.topic = TopicReference::new(&self.source.topic)?.resolve(&target)?;
         Ok(InputSpec {
-            source: Source::first_present(once(self.source).chain(self.fallback)),
+            source: self.source.into(),
             selection: self.selection,
         })
     }
@@ -66,6 +67,10 @@ pub(super) struct OverlayInputs {
 }
 
 impl OverlayInputs {
+    pub fn state(&self, slot: usize) -> Option<&State<Vec<Sample>>> {
+        self.states.get(slot)
+    }
+
     pub fn update(&mut self, inputs: &[State<Vec<Sample>>]) -> bool {
         let same = same_inputs(&self.states, inputs, |a, b| {
             SampleIdentity::from(a) == SampleIdentity::from(b)

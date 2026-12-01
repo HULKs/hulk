@@ -16,10 +16,8 @@ use types::{
 
 // Image transport on Wi-Fi can itself take more than 200 ms.
 pub(super) const LIVE_LOOKBACK: Duration = Duration::from_millis(500);
-#[allow(dead_code)]
 pub(super) const CAMERA_GAP: Duration = Duration::from_millis(200);
 
-#[allow(dead_code)]
 pub(super) fn camera_at(
     state: Option<&State<Vec<Sample>>>,
     time: Time,
@@ -76,7 +74,6 @@ pub(super) fn live_image(
     primary
 }
 
-#[allow(dead_code)]
 pub(super) fn localization_at<'a>(
     estimates: impl Iterator<Item = &'a LocalizationEstimate> + Clone,
     anchor: Time,

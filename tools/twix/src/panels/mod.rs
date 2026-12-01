@@ -1,6 +1,5 @@
 mod audio;
 mod behavior_tree;
-#[allow(dead_code)]
 mod field_markings;
 mod image;
 mod localized_image;
