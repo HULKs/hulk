@@ -10257,6 +10257,7 @@ dependencies = [
  "geometry",
  "hulk_widgets",
  "image",
+ "kinematics",
  "linear_algebra",
  "log",
  "nalgebra 0.34.2",

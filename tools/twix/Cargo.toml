@@ -25,6 +25,7 @@ egui_tiles = { workspace = true }
 geometry = { workspace = true }
 hulk_widgets = { workspace = true }
 image = { workspace = true }
+kinematics = { workspace = true }
 linear_algebra = { workspace = true }
 log = { workspace = true }
 nalgebra = { workspace = true }

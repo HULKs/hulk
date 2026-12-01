@@ -24,6 +24,8 @@ use crate::{
 };
 
 mod field;
+#[allow(dead_code, unused_imports)]
+mod robot;
 use transforms::convert_point;
 mod transforms;
 
