@@ -7,7 +7,10 @@ use kinematics::{
 use linear_algebra::{Isometry2, Point3, Pose2, Vector2};
 use ros_z::{Message, time::Time};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use types::fall_detection::{FallDetection, Posture};
+
+pub(crate) const MAX_SAMPLE_GAP: Duration = Duration::from_millis(100);
 
 /// Parameters controlling contact-aware odometry integration.
 #[derive(Debug, Clone, Serialize, Deserialize, Message)]
