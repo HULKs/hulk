@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
     camera_geometry::CameraGeometry, field_dimensions::FieldDimensions,
-    localization::LocalizationStatus, time_wrapper::TimeWrapper, world_state::BallState,
+    localization::LocalizationStatus, time_wrapper::TimeWrapper,
+    visual_localization::VisualLocalizationFrame as FieldMarkAssociations, world_state::BallState,
 };
 
 use super::{
@@ -33,6 +34,7 @@ use crate::{
 };
 use transforms::*;
 
+mod associations;
 mod ball;
 mod camera;
 mod field;
@@ -45,6 +47,7 @@ struct Settings {
     field: bool,
     robot: bool,
     camera: bool,
+    associations: bool,
     ball: bool,
 }
 
@@ -54,6 +57,7 @@ impl Default for Settings {
             field: true,
             robot: true,
             camera: true,
+            associations: false,
             ball: true,
         }
     }
@@ -66,6 +70,7 @@ struct ViewerData {
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
     camera_geometry: Option<CameraGeometry>,
     camera_frame: Option<Arc<SampleRecord<RosImage>>>,
+    field_mark_associations: Option<Arc<SampleRecord<TimeWrapper<FieldMarkAssociations>>>>,
     ball: Option<BallState>,
 }
 
@@ -73,6 +78,7 @@ struct ViewerData {
 struct Slots {
     kinematics: [usize; 2],
     geometry: Option<usize>,
+    associations: Option<usize>,
     ball: Option<usize>,
 }
 
@@ -146,7 +152,7 @@ impl Observations {
             kinematics,
             ..default()
         };
-        if settings.camera {
+        if settings.camera || settings.associations {
             let geometry = InputSpec {
                 source: source::<TimeWrapper<CameraGeometry>>(
                     &target,
@@ -168,6 +174,18 @@ impl Observations {
             }
             slots.geometry = Some(inputs.len());
             inputs.push(geometry);
+        }
+        if settings.associations {
+            slots.associations = Some(inputs.len());
+            inputs.push(InputSpec {
+                source: source::<TimeWrapper<FieldMarkAssociations>>(
+                    &target,
+                    "field_mark_association/visual_localization",
+                    payload_time,
+                )?
+                .into(),
+                selection: Selection::Exact,
+            });
         }
         if settings.ball {
             slots.ball = Some(inputs.len());
@@ -221,6 +239,16 @@ impl ViewerData {
         let camera_geometry = slots
             .geometry
             .and_then(|slot| camera_at(frame.inputs.get(slot), time).ok().flatten());
+        let field_mark_associations = slots.associations.and_then(|slot| {
+            let status = status?;
+            input::<TimeWrapper<FieldMarkAssociations>>(frame, slot)
+                .ok()?
+                .pop()
+                .filter(|record| {
+                    record.value.inner.epoch == status.epoch
+                        && record.value.inner.generation == status.generation
+                })
+        });
         let ball = slots
             .ball
             .and_then(|slot| input::<Option<BallState>>(frame, slot).ok()?.last()?.value);
@@ -238,6 +266,7 @@ impl ViewerData {
             robot_kinematics,
             camera_geometry,
             camera_frame,
+            field_mark_associations,
             ball,
         })
     }
@@ -272,7 +301,13 @@ impl Panel for Map3DPanel {
                 })
                 .add_systems(
                     Startup,
-                    (field::setup, robot::setup, camera::setup, ball::setup),
+                    (
+                        field::setup,
+                        robot::setup,
+                        camera::setup,
+                        associations::setup,
+                        ball::setup,
+                    ),
                 )
                 .add_systems(
                     Update,
@@ -281,6 +316,7 @@ impl Panel for Map3DPanel {
                         field::update,
                         robot::update,
                         (camera::update_camera_image, camera::update_camera_viewport).chain(),
+                        associations::update,
                         ball::update,
                     ),
                 );
@@ -304,6 +340,7 @@ impl Panel for Map3DPanel {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
             ui.checkbox(&mut self.settings.camera, "Camera");
+            ui.checkbox(&mut self.settings.associations, "Associations");
             ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
@@ -329,6 +366,7 @@ impl Panel for Map3DPanel {
         if self.observations.as_ref().is_none_or(|observations| {
             binding_changed
                 || observations.settings.camera != self.settings.camera
+                || observations.settings.associations != self.settings.associations
                 || observations.settings.ball != self.settings.ball
                 || observations.live != Observations::live(&context)
         }) {
