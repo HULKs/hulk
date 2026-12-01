@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use types::{
     field_dimensions::FieldDimensions,
-    localization::{LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field},
+    localization::{
+        LocalizationEstimate, LocalizationState, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
+        project_ground_to_field,
+    },
     time_wrapper::TimeWrapper,
 };
 
@@ -32,6 +35,8 @@ use self::layer::{EnabledLayer, Layer};
 
 mod layer;
 mod layers;
+#[allow(dead_code)]
+mod observation;
 
 struct GroundToField {
     localization: TopicObservation<LocalizationEstimate>,
@@ -323,5 +328,58 @@ impl Panel for MapPanel {
             .generic_paint(&painter, ground_to_field, &field_dimensions);
         self.voronoi_cells
             .generic_paint(&painter, ground_to_field, &field_dimensions);
+    }
+}
+
+#[allow(dead_code)]
+fn ground_to_field_at(
+    estimate: &LocalizationEstimate,
+    status: &LocalizationStatus,
+    ground: &TimeWrapper<Option<Isometry3<Ground, Robot>>>,
+) -> Option<Isometry2<Ground, Field>> {
+    if estimate.state != LocalizationState::Tracking
+        || status.state != LocalizationState::Tracking
+        || (estimate.epoch, estimate.generation) != (status.epoch, status.generation)
+        || estimate.time.abs_diff(ground.time) > MAX_GROUND_POSE_TIME_DISTANCE
+    {
+        return None;
+    }
+    Some(project_ground_to_field(
+        estimate.robot_to_field?.pose,
+        ground.inner?.inverse(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::{tracking_estimate, tracking_status};
+    use ros_z::time::Time;
+
+    #[test]
+    fn replay_pose_uses_recorded_ground_transform_and_checks_freshness() {
+        let time = 1_000_000_000;
+        let mut estimate = tracking_estimate(time, 3.0);
+        let mut status = tracking_status(time);
+        let mut ground = TimeWrapper {
+            time: estimate.time,
+            inner: Some(Isometry3::wrap(nalgebra::Isometry3::translation(
+                0.2, 2.0, -0.5,
+            ))),
+        };
+        let pose = ground_to_field_at(&estimate, &status, &ground).unwrap();
+        assert!((pose.translation().x() - 3.2).abs() < 1e-6);
+        assert!((pose.translation().y() - 2.0).abs() < 1e-6);
+        status.generation = 3;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        status.generation = 2;
+        ground.time = Time::zero();
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        ground.time = estimate.time;
+        ground.inner = None;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        ground.inner = Some(Isometry3::identity());
+        estimate.robot_to_field = None;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
     }
 }
