@@ -38,6 +38,8 @@ mod associations;
 mod ball;
 mod camera;
 mod field;
+#[cfg(test)]
+mod gpu_test;
 mod robot;
 mod transforms;
 

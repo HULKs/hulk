@@ -86,10 +86,25 @@ Choose a panel from the **+** picker.
 | Text | Display a topic's latest payload or a selected field as JSON. |
 | Image | Display the latest raw camera frame from a `Nv12Image` or ROS `Image` topic, defaulting to `inputs/left_image`. |
 | Map | Display field or ground views with selectable layers for robot pose, balls, obstacles, and paths. |
+| [3D Map](#3d-map) | Display the field, articulated K1 robot, ball, camera, and field-mark associations. |
 | Parameter | Discover nodes with remote parameter services, display snapshots or selected paths as JSON, and write selected paths to active layers with revision checks. |
 | Audio | Display microphone spectra and a waterfall for the selected channel, defaulting to `audio_spectrums`. |
 | [Plot](#plot-panel) | Compare numeric topics or fields over time. |
 | [Timeline](#mcap-timeline) | Seek and play back an MCAP recording. |
+
+## 3D Map
+
+Select **3D Map** in the panel selector. Its **Layers** menu independently toggles the field, articulated K1 robot, ball, camera frustum/image plane, and field-mark associations. Drag with the left mouse button to orbit, drag with the right button to pan, and scroll to zoom. Layer settings are saved with the layout.
+
+The **Ball** layer draws the ball at the field position reported by `ball_state`, using the radius from the field dimensions. If either is unavailable, the ball is hidden.
+
+With the camera enabled, Live selects the newest exposure in the last 500 ms with nearby localization and matching camera geometry. If no image qualifies or the camera is disabled, the latest localization estimate sets the scene time.
+
+The robot uses the available `robot_kinematics` sample closest to the scene time, before or after it, regardless of age. If no sample is available, Twix uses fixed offsets for the robot's links instead of measured joint positions.
+
+As in Projected Field Lines, Twix uses a tracking pose from the epoch and generation at the scene time. Within 100 ms it prefers an exact match, then the first valid estimate after that time, then the last before it. The camera and associations share `camera_geometry` sampled at the scene time. Associations must match that timestamp exactly; missing associations do not hide the camera or robot.
+
+K1 meshes are compiled into Twix; no mesh files or source checkout are needed at runtime. The panel requires a WGPU adapter supporting at least nine storage buffers per shader stage.
 
 ## Topic and field selection
 
