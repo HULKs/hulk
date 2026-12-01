@@ -12,7 +12,6 @@ use ros_z_debug::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use types::{
-    field_dimensions::FieldDimensions,
     localization::{
         LocalizationEstimate, LocalizationState, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
         project_ground_to_field,
@@ -31,7 +30,7 @@ use twix_visualization::{
     zoom_and_pan::ZoomAndPanTransform,
 };
 
-use self::layer::{EnabledLayer, Layer};
+use self::layer::EnabledLayer;
 
 mod layer;
 mod layers;
@@ -91,40 +90,6 @@ impl GroundToField {
 enum PlotType {
     Field,
     Ground,
-}
-
-trait GenericLayer {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    );
-}
-
-impl<T: Layer<Field>> GenericLayer for EnabledLayer<T, Field> {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        _ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    ) {
-        self.paint_or_disable(painter, field_dimensions)
-    }
-}
-
-impl<T: Layer<Ground>> GenericLayer for EnabledLayer<T, Ground> {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    ) {
-        self.paint_or_disable(
-            &painter.transform_painter(ground_to_field.inverse()),
-            field_dimensions,
-        )
-    }
 }
 
 pub struct MapPanel {
@@ -271,9 +236,13 @@ impl Panel for MapPanel {
             }
         };
 
+        let field_visible =
+            self.current_plot_type == PlotType::Field || self.data.ground_to_field.is_some();
+        let ground_visible =
+            self.current_plot_type == PlotType::Ground || self.data.ground_to_field.is_some();
         // Without localization we can draw the origin in Ground but not the field pose.
         let ground_to_field = self.data.ground_to_field.unwrap_or_default();
-        let (response, mut painter) = match self.current_plot_type {
+        let (response, mut field_painter) = match self.current_plot_type {
             PlotType::Field => {
                 let width = field_dimensions.width;
                 let length = field_dimensions.length;
@@ -299,34 +268,48 @@ impl Panel for MapPanel {
                 (response, painter.transform_painter(ground_to_field))
             }
         };
-        self.zoom_and_pan.apply(ui, &mut painter, &response);
+        self.zoom_and_pan.apply(ui, &mut field_painter, &response);
+        let ground_painter = field_painter.transform_painter(ground_to_field.inverse());
 
         // draw largest layers first so they don't obscure smaller ones
-        self.field
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-
-        self.ball_search_heatmap
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.path_obstacles
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.obstacles
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.path
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.robot_pose
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.odometry
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_percepts
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_position
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_filter
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.obstacle_filter
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.voronoi_cells
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
+        if field_visible {
+            self.field
+                .paint_or_disable(&field_painter, &field_dimensions);
+            self.ball_search_heatmap
+                .paint_or_disable(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.path_obstacles
+                .paint_or_disable(&ground_painter, &field_dimensions);
+            self.obstacles
+                .paint_or_disable(&ground_painter, &field_dimensions);
+            self.path
+                .paint_or_disable(&ground_painter, &field_dimensions);
+            self.robot_pose
+                .paint_or_disable(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.odometry
+                .paint_or_disable(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.ball_percepts
+                .paint_or_disable(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.ball_position
+                .paint_or_disable(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.ball_filter
+                .paint_or_disable(&ground_painter, &field_dimensions);
+            self.obstacle_filter
+                .paint_or_disable(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.voronoi_cells
+                .paint_or_disable(&field_painter, &field_dimensions);
+        }
     }
 }
 
