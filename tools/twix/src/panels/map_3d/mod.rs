@@ -12,20 +12,19 @@ use ros_z_debug::{
     SampleRecord, TargetIdentity,
     query::{
         Cursor, TimeEncoding, TimeProjection, decode_record,
-        plan::{Frame, InputSpec, Selection, Source, State},
+        plan::{self, Expr, Frame, InputSpec, Sample, Selection, Source, State},
     },
 };
+use ros2::sensor_msgs::image::Image as RosImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
-    field_dimensions::FieldDimensions,
-    localization::{LocalizationEstimate, LocalizationStatus},
-    time_wrapper::TimeWrapper,
-    world_state::BallState,
+    camera_geometry::CameraGeometry, field_dimensions::FieldDimensions,
+    localization::LocalizationStatus, time_wrapper::TimeWrapper, world_state::BallState,
 };
 
 use super::{
-    localized_image::localization_at,
+    localized_image::{CAMERA_GAP, camera_at, live_image, localization_at},
     map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, source},
 };
 use crate::{
@@ -35,7 +34,6 @@ use crate::{
 use transforms::*;
 
 mod ball;
-#[allow(dead_code)]
 mod camera;
 mod field;
 mod robot;
@@ -46,6 +44,7 @@ mod transforms;
 struct Settings {
     field: bool,
     robot: bool,
+    camera: bool,
     ball: bool,
 }
 
@@ -54,6 +53,7 @@ impl Default for Settings {
         Self {
             field: true,
             robot: true,
+            camera: true,
             ball: true,
         }
     }
@@ -64,17 +64,39 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Robot, Field>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    camera_geometry: Option<CameraGeometry>,
+    camera_frame: Option<Arc<SampleRecord<RosImage>>>,
     ball: Option<BallState>,
 }
 
 #[derive(Default)]
 struct Slots {
     kinematics: [usize; 2],
+    geometry: Option<usize>,
     ball: Option<usize>,
 }
+
+fn camera_anchor(
+    target: &TargetIdentity,
+    live: bool,
+    required: &[InputSpec],
+    fallback: Expr<Option<Sample>>,
+) -> Result<Expr<Option<Sample>>> {
+    let images = Source::from(source::<RosImage>(
+        target,
+        "inputs/left_image",
+        TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?,
+    )?);
+    Ok(if live {
+        live_image(&images, required, &[], fallback)
+    } else {
+        images.latest(plan::cursor()).or_else(fallback)
+    })
+}
+
 struct Observations {
-    slots: Slots,
     settings: Settings,
+    slots: Slots,
     live: bool,
     frame: MapObservation,
 }
@@ -93,7 +115,7 @@ impl Observations {
     fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
         let target = TargetIdentity::new(context.backend().namespace())?;
         let payload_time = TimeProjection::field(".time", TimeEncoding::RosZTime)?;
-        let (primary, mut inputs) = base_inputs(
+        let (mut primary, mut inputs) = base_inputs(
             &target,
             &payload_time,
             Selection::Bracket {
@@ -124,6 +146,29 @@ impl Observations {
             kinematics,
             ..default()
         };
+        if settings.camera {
+            let geometry = InputSpec {
+                source: source::<TimeWrapper<CameraGeometry>>(
+                    &target,
+                    "camera_geometry",
+                    payload_time.clone(),
+                )?
+                .into(),
+                selection: Selection::Bracket {
+                    max_gap: CAMERA_GAP,
+                },
+            };
+            if settings.camera {
+                primary = camera_anchor(
+                    &target,
+                    live,
+                    &[inputs[ESTIMATE].clone(), geometry.clone()],
+                    primary,
+                )?;
+            }
+            slots.geometry = Some(inputs.len());
+            inputs.push(geometry);
+        }
         if settings.ball {
             slots.ball = Some(inputs.len());
             inputs.push(InputSpec {
@@ -149,11 +194,20 @@ impl ViewerData {
     fn from_frame(frame: &Frame, slots: &Slots) -> Result<Self> {
         let time = frame.primary.record.time;
         let status = input::<LocalizationStatus>(frame, STATUS)?;
+        let status = status.last().map(|record| &record.value);
+        let estimates = input::<types::localization::LocalizationEstimate>(frame, ESTIMATE)?;
         let frame_id = status
-            .last()
-            .filter(|s| s.value.state == types::localization::LocalizationState::Tracking)
-            .map(|record| (record.value.epoch, record.value.generation));
-        let estimates = input::<LocalizationEstimate>(frame, ESTIMATE)?;
+            .filter(|s| s.state == types::localization::LocalizationState::Tracking)
+            .map(|s| (s.epoch, s.generation));
+        let localization = localization_at(
+            estimates
+                .iter()
+                .filter(|e| e.value.state == types::localization::LocalizationState::Tracking)
+                .map(|e| &e.value),
+            time,
+            frame_id,
+        )
+        .map(|pose| pose.inverse());
         let mut candidates = slots.kinematics.map(|slot| match frame.inputs.get(slot) {
             Some(State::Ready(samples)) => samples.first(),
             _ => None,
@@ -164,24 +218,26 @@ impl ViewerData {
             .into_iter()
             .flatten()
             .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
-
+        let camera_geometry = slots
+            .geometry
+            .and_then(|slot| camera_at(frame.inputs.get(slot), time).ok().flatten());
         let ball = slots
             .ball
             .and_then(|slot| input::<Option<BallState>>(frame, slot).ok()?.last()?.value);
+        let camera_frame: Option<Arc<SampleRecord<RosImage>>> =
+            if frame.primary.topic.type_info == <RosImage as ros_z::Message>::type_info() {
+                Some(decode_record(&frame.primary.record, &frame.primary.topic)?)
+            } else {
+                None
+            };
         Ok(Self {
             field_dimensions: input::<FieldDimensions>(frame, DIMENSIONS)
                 .unwrap_or_default()
                 .pop(),
-            localization: localization_at(
-                estimates
-                    .iter()
-                    .filter(|e| e.value.state == types::localization::LocalizationState::Tracking)
-                    .map(|record| &record.value),
-                time,
-                frame_id,
-            )
-            .map(|pose| pose.inverse()),
+            localization,
             robot_kinematics,
+            camera_geometry,
+            camera_frame,
             ball,
         })
     }
@@ -214,13 +270,17 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup, robot::setup, ball::setup))
+                .add_systems(
+                    Startup,
+                    (field::setup, robot::setup, camera::setup, ball::setup),
+                )
                 .add_systems(
                     Update,
                     (
                         position_camera_once,
                         field::update,
                         robot::update,
+                        (camera::update_camera_image, camera::update_camera_viewport).chain(),
                         ball::update,
                     ),
                 );
@@ -243,6 +303,7 @@ impl Panel for Map3DPanel {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
+            ui.checkbox(&mut self.settings.camera, "Camera");
             ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
@@ -267,6 +328,7 @@ impl Panel for Map3DPanel {
         }
         if self.observations.as_ref().is_none_or(|observations| {
             binding_changed
+                || observations.settings.camera != self.settings.camera
                 || observations.settings.ball != self.settings.ball
                 || observations.live != Observations::live(&context)
         }) {
