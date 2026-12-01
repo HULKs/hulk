@@ -1,7 +1,7 @@
 //! Overlay declarations and typed decoding. Temporal selection belongs to the
 //! shared query-plan evaluator, not to the renderer.
 use color_eyre::{Report, eyre::bail};
-use ros_z::{Message, TypeInfo, time::Time};
+use ros_z::{Message, time::Time};
 use ros_z_debug::{
     SampleRecord, TargetIdentity, TopicReference,
     query::{
@@ -9,45 +9,9 @@ use ros_z_debug::{
         plan::{InputSpec, Sample, Selection, State, TopicSource},
     },
 };
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
-/// Borrow for comparisons; own only the small identity when caching a texture.
-#[derive(PartialEq, Eq)]
-pub(super) struct SampleIdentity<'a> {
-    topic: Cow<'a, str>,
-    type_info: Cow<'a, TypeInfo>,
-    publication: Option<([u8; 16], i64)>,
-    id: u64,
-    pub time: Time,
-}
-
-impl<'a> From<&'a Sample> for SampleIdentity<'a> {
-    fn from(sample: &'a Sample) -> Self {
-        Self {
-            topic: Cow::Borrowed(&sample.topic.name),
-            type_info: Cow::Borrowed(&sample.topic.type_info),
-            publication: sample.record.publication,
-            id: sample.record.id,
-            time: sample.record.time,
-        }
-    }
-}
-
-impl SampleIdentity<'_> {
-    pub fn type_name(&self) -> &str {
-        &self.type_info.name
-    }
-
-    pub fn into_owned(self) -> SampleIdentity<'static> {
-        SampleIdentity {
-            topic: Cow::Owned(self.topic.into_owned()),
-            type_info: Cow::Owned(self.type_info.into_owned()),
-            publication: self.publication,
-            id: self.id,
-            time: self.time,
-        }
-    }
-}
+use crate::panels::sample::{SampleIdentity, same_inputs};
 
 pub(super) struct OverlayInput {
     pub source: TopicSource,
@@ -97,16 +61,9 @@ pub(super) struct OverlayInputs {
 
 impl OverlayInputs {
     pub fn update(&mut self, inputs: &[State<Vec<Sample>>]) -> bool {
-        let same = self.states.len() == inputs.len()
-            && self.states.iter().zip(inputs).all(|(a, b)| match (a, b) {
-                (State::Pending, State::Pending) => true,
-                (State::Failed(a), State::Failed(b)) => a == b,
-                (State::Ready(a), State::Ready(b)) => a
-                    .iter()
-                    .map(SampleIdentity::from)
-                    .eq(b.iter().map(SampleIdentity::from)),
-                _ => false,
-            });
+        let same = same_inputs(&self.states, inputs, |a, b| {
+            SampleIdentity::from(a) == SampleIdentity::from(b)
+        });
         if !same {
             inputs.clone_into(&mut self.states);
         }

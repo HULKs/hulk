@@ -31,7 +31,7 @@ use uuid::Uuid;
 mod image_overlay;
 mod inputs;
 mod overlays;
-use inputs::SampleIdentity;
+use super::sample::SampleIdentity;
 
 pub const DEFAULT_IMAGE_TOPIC: &str = "inputs/left_image";
 
@@ -409,9 +409,9 @@ fn format_image_time(time: Time) -> String {
 mod tests {
     use super::*;
     use crate::backend::RobotBackend;
+    pub(super) use crate::panels::tests::raw_sample;
     use eframe::egui::Color32;
-    use ros_z::{message::WireEncoder, time::Time};
-    use ros_z_debug::query::{RawRecord, TopicInfo};
+    use ros_z::time::Time;
     use std::{
         sync::{
             Arc,
@@ -424,31 +424,6 @@ mod tests {
         object_detection::{Object, RobocupObjectLabel},
         time_wrapper::TimeWrapper,
     };
-
-    pub(super) fn raw_sample<T: Message>(
-        topic: &str,
-        id: u64,
-        time: i64,
-        source_time: i64,
-        value: &T,
-    ) -> Sample {
-        Sample {
-            topic: TopicInfo {
-                name: topic.into(),
-                type_info: T::type_info(),
-                schema: None,
-                error: None,
-            },
-            record: Arc::new(RawRecord {
-                publication: None,
-                id,
-                time: Time::from_nanos(time),
-                source_time: Time::from_nanos(source_time),
-                log_time: None,
-                data: T::Codec::serialize(value).unwrap().into(),
-            }),
-        }
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nv12_image_uses_publication_source_time() {
