@@ -21,6 +21,7 @@ use types::{
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     time_wrapper::TimeWrapper,
+    world_state::BallState,
 };
 
 use super::{
@@ -33,6 +34,7 @@ use crate::{
 };
 use transforms::*;
 
+mod ball;
 mod field;
 mod robot;
 mod transforms;
@@ -42,6 +44,7 @@ mod transforms;
 struct Settings {
     field: bool,
     robot: bool,
+    ball: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +52,7 @@ impl Default for Settings {
         Self {
             field: true,
             robot: true,
+            ball: true,
         }
     }
 }
@@ -58,13 +62,17 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Robot, Field>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    ball: Option<BallState>,
 }
 
+#[derive(Default)]
 struct Slots {
     kinematics: [usize; 2],
+    ball: Option<usize>,
 }
 struct Observations {
     slots: Slots,
+    settings: Settings,
     live: bool,
     frame: MapObservation,
 }
@@ -80,7 +88,7 @@ impl Observations {
             == Cursor::Live
     }
 
-    fn new(context: &impl ObservationContext, _settings: &Settings) -> Result<Self> {
+    fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
         let target = TargetIdentity::new(context.backend().namespace())?;
         let payload_time = TimeProjection::field(".time", TimeEncoding::RosZTime)?;
         let (primary, mut inputs) = base_inputs(
@@ -110,10 +118,26 @@ impl Observations {
             });
             slot
         });
-        let slots = Slots { kinematics };
+        let mut slots = Slots {
+            kinematics,
+            ..default()
+        };
+        if settings.ball {
+            slots.ball = Some(inputs.len());
+            inputs.push(InputSpec {
+                source: source::<Option<BallState>>(
+                    &target,
+                    "ball_state",
+                    TimeProjection::SourceTime,
+                )?
+                .into(),
+                selection: Selection::latest(),
+            });
+        }
         Ok(Self {
             live,
             slots,
+            settings: settings.clone(),
             frame: MapObservation::new(context, primary.attach(inputs))?,
         })
     }
@@ -139,6 +163,9 @@ impl ViewerData {
             .flatten()
             .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
 
+        let ball = slots
+            .ball
+            .and_then(|slot| input::<Option<BallState>>(frame, slot).ok()?.last()?.value);
         Ok(Self {
             field_dimensions: input::<FieldDimensions>(frame, DIMENSIONS)
                 .unwrap_or_default()
@@ -153,6 +180,7 @@ impl ViewerData {
             )
             .map(|pose| pose.inverse()),
             robot_kinematics,
+            ball,
         })
     }
 }
@@ -184,8 +212,16 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup, robot::setup))
-                .add_systems(Update, (position_camera_once, field::update, robot::update));
+                .add_systems(Startup, (field::setup, robot::setup, ball::setup))
+                .add_systems(
+                    Update,
+                    (
+                        position_camera_once,
+                        field::update,
+                        robot::update,
+                        ball::update,
+                    ),
+                );
             widget.bevy_app.finish();
             widget.bevy_app.cleanup();
             widget
@@ -205,6 +241,7 @@ impl Panel for Map3DPanel {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
+            ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
 
@@ -227,7 +264,9 @@ impl Panel for Map3DPanel {
                 .insert_resource(ViewerData::default());
         }
         if self.observations.as_ref().is_none_or(|observations| {
-            binding_changed || observations.live != Observations::live(&context)
+            binding_changed
+                || observations.settings.ball != self.settings.ball
+                || observations.live != Observations::live(&context)
         }) {
             self.observations = match Observations::new(&context, &self.settings) {
                 Ok(observations) => Some(observations),

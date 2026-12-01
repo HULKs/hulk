@@ -58,6 +58,10 @@ mod tests {
         }
     }
 
+    pub(super) fn sample<T: Message>(topic: &str, id: u64, time: i64, value: &T) -> Sample {
+        raw_sample(topic, id, time, time, value)
+    }
+
     pub(super) fn tracking_estimate(time: i64, x: f64) -> LocalizationEstimate {
         LocalizationEstimate {
             state: LocalizationState::Tracking,
