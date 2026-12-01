@@ -46,25 +46,33 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let mut estimator = OdometryEstimator::default();
+    let mut imu_history = CacheInner::new(128);
 
     loop {
         let parameters = parameters.snapshot().typed().clone();
         let imu_state = imu_state_sub.recv_with_metadata().await?;
         let imu_time = imu_state.source_time;
-        let maybe_robot_kinematics_wrapper = robot_kinematics_cache.get_nearest(imu_time);
-        let maybe_fall_detection = fall_detection_cache.get_nearest(imu_time);
         let imu_state = imu_state.into_message();
+        imu_history.insert(
+            imu_time,
+            TimeWrapper {
+                time: imu_time,
+                inner: imu_state,
+            },
+        );
+        let robot_kinematics = robot_kinematics_cache.get_before(imu_time);
+        let (imu_state, robot_kinematics) =
+            align_input(imu_time, imu_state, &imu_history, robot_kinematics);
+        let fall_detection = fall_detection_cache.get_nearest(imu_time);
 
         if let Some(pose) = estimator.update(
             EstimatorInput {
                 time: imu_time,
                 imu_state: &imu_state,
-                robot_kinematics: maybe_robot_kinematics_wrapper
+                robot_kinematics: robot_kinematics.as_deref(),
+                fall_detection: fall_detection
                     .as_deref()
-                    .map(|wrapper| &wrapper.inner),
-                fall_detection: maybe_fall_detection
-                    .as_deref()
-                    .filter(|fall_detection| fall_detection.is_valid(node.clock().now())),
+                    .filter(|fall| fall.is_valid(node.clock().now())),
             },
             &parameters,
         ) {

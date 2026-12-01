@@ -9,6 +9,7 @@ use ros_z::{Message, time::Time};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use types::fall_detection::{FallDetection, Posture};
+use types::time_wrapper::TimeWrapper;
 
 pub(crate) const MAX_SAMPLE_GAP: Duration = Duration::from_millis(100);
 
@@ -36,9 +37,11 @@ pub struct Parameters {
 }
 
 pub struct EstimatorInput<'a> {
+    /// Source time of the IMU sample that triggered publication.
     pub time: Time,
+    /// Robot attitude at the encoder timestamp.
     pub imu_state: &'a ImuState,
-    pub robot_kinematics: Option<&'a RobotKinematics>,
+    pub robot_kinematics: Option<&'a TimeWrapper<RobotKinematics>>,
     pub fall_detection: Option<&'a FallDetection>,
 }
 
@@ -48,6 +51,7 @@ pub struct OdometryEstimator {
     yaw_offset_at_start: Option<f32>,
     last_yaw: Option<f32>,
     last_time: Option<Time>,
+    last_kinematics_time: Option<Time>,
     support_side: Option<SoleSide>,
     previous_support_contact: Option<Vector2<Robot>>,
 }
@@ -58,7 +62,40 @@ impl OdometryEstimator {
         input: EstimatorInput<'_>,
         parameters: &Parameters,
     ) -> Option<Pose2<Odometry>> {
-        let robot_kinematics = input.robot_kinematics?;
+        let Some(robot_kinematics) = input.robot_kinematics else {
+            self.clear_contact_tracking();
+            return None;
+        };
+        let time = robot_kinematics.time;
+        // Ignore late or duplicate readings without moving the reference pose.
+        if self.last_kinematics_time.is_some_and(|last| time <= last) {
+            return None;
+        }
+        self.last_kinematics_time = Some(time);
+        let robot_kinematics = &robot_kinematics.inner;
+        if !input
+            .imu_state
+            .roll_pitch_yaw
+            .inner
+            .iter()
+            .all(|v| v.is_finite())
+            || [
+                robot_kinematics.left_leg.sole_to_robot.inner,
+                robot_kinematics.right_leg.sole_to_robot.inner,
+            ]
+            .iter()
+            .any(|pose| !pose.to_homogeneous().iter().all(|v| v.is_finite()))
+            || time.abs_diff(input.time) > MAX_SAMPLE_GAP
+        {
+            self.clear_contact_tracking();
+            return None;
+        }
+        if self
+            .last_time
+            .is_some_and(|last| time.duration_since(last) > MAX_SAMPLE_GAP)
+        {
+            self.clear_contact_tracking();
+        }
 
         let yaw_offset = *self
             .yaw_offset_at_start
@@ -68,7 +105,7 @@ impl OdometryEstimator {
         if !is_upright(input.fall_detection) {
             self.clear_contact_tracking();
             self.pose = pose_with_yaw(self.pose, yaw);
-            self.last_time = Some(input.time);
+            self.last_time = Some(time);
             return Some(self.pose);
         }
 
@@ -78,14 +115,18 @@ impl OdometryEstimator {
             input.imu_state.roll_pitch_yaw.y(),
             &parameters.left_sole_contact_vertices,
             parameters.contact_height_epsilon,
-        )?;
+        );
         let right_contact = kinematics::sole_contact::estimate_sole_contact(
             robot_kinematics.right_leg.sole_to_robot,
             input.imu_state.roll_pitch_yaw.x(),
             input.imu_state.roll_pitch_yaw.y(),
             &parameters.right_sole_contact_vertices,
             parameters.contact_height_epsilon,
-        )?;
+        );
+        let (Some(left_contact), Some(right_contact)) = (left_contact, right_contact) else {
+            self.clear_contact_tracking();
+            return None;
+        };
         let support_side = kinematics::sole_contact::select_support_side(
             left_contact,
             right_contact,
@@ -99,7 +140,7 @@ impl OdometryEstimator {
         let Some(support_side) = support_side else {
             self.clear_contact_tracking();
             self.pose = pose_with_yaw(self.pose, yaw);
-            self.last_time = Some(input.time);
+            self.last_time = Some(time);
             return Some(self.pose);
         };
 
@@ -109,12 +150,12 @@ impl OdometryEstimator {
         };
 
         let Some(previous_contact) = self.previous_support_contact else {
-            self.anchor(support_side, current_contact, yaw, input.time);
+            self.anchor(support_side, current_contact, yaw, time);
             return Some(self.pose);
         };
 
         if self.support_side != Some(support_side) {
-            self.anchor(support_side, current_contact, yaw, input.time);
+            self.anchor(support_side, current_contact, yaw, time);
             return Some(self.pose);
         }
 
@@ -124,8 +165,10 @@ impl OdometryEstimator {
         translation.inner.x *= parameters.translation_scale.x();
         translation.inner.y *= parameters.translation_scale.y();
 
-        if self.delta_exceeds_limits(input.time, translation, yaw_delta, parameters) {
-            self.anchor(support_side, current_contact, yaw, input.time);
+        if !translation.inner.iter().all(|v| v.is_finite())
+            || self.delta_exceeds_limits(time, translation, yaw_delta, parameters)
+        {
+            self.anchor(support_side, current_contact, yaw, time);
             return Some(self.pose);
         }
 
@@ -137,7 +180,7 @@ impl OdometryEstimator {
 
         self.previous_support_contact = Some(current_contact);
         self.last_yaw = Some(yaw);
-        self.last_time = Some(input.time);
+        self.last_time = Some(time);
 
         Some(self.pose)
     }
@@ -197,14 +240,8 @@ fn is_upright(fall_detection: Option<&FallDetection>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use booster::ImuState;
-    use coordinate_systems::{LeftSole, RightSole};
-    use kinematics::robot_kinematics::{
-        RobotKinematics, RobotLeftLegKinematics, RobotRightLegKinematics,
-    };
+    use kinematics::robot_kinematics::{RobotLeftLegKinematics, RobotRightLegKinematics};
     use linear_algebra::{IntoTransform, point, vector};
-    use ros_z::time::Time;
-    use types::fall_detection::{FallDetection, Posture};
 
     use super::*;
 
@@ -261,6 +298,13 @@ mod tests {
         kinematics_with_heights(left_x, -0.02, right_x, 0.0)
     }
 
+    fn sample(milliseconds: i64, inner: RobotKinematics) -> TimeWrapper<RobotKinematics> {
+        TimeWrapper {
+            time: Time::from_nanos(milliseconds * 1_000_000),
+            inner,
+        }
+    }
+
     fn kinematics_with_heights(
         left_x: f32,
         left_z: f32,
@@ -282,21 +326,39 @@ mod tests {
         }
     }
 
+    fn input<'a>(
+        imu_state: &'a ImuState,
+        feet: &'a TimeWrapper<RobotKinematics>,
+        fall_detection: Option<&'a FallDetection>,
+    ) -> EstimatorInput<'a> {
+        EstimatorInput {
+            time: feet.time,
+            imu_state,
+            robot_kinematics: Some(feet),
+            fall_detection,
+        }
+    }
+
+    fn anchored_estimator(parameters: &Parameters) -> OdometryEstimator {
+        let mut estimator = OdometryEstimator::default();
+        estimator.update(
+            input(
+                &imu(0.0),
+                &sample(1000, kinematics(0.0, 0.0)),
+                Some(&upright()),
+            ),
+            parameters,
+        );
+        estimator
+    }
+
     #[test]
     fn first_valid_frame_anchors_without_translation() {
         let mut estimator = OdometryEstimator::default();
         let imu = imu(1.0);
-        let kinematics = kinematics(0.0, 0.0);
+        let kinematics = sample(1000, kinematics(0.0, 0.0));
         let pose = estimator
-            .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_000_000_000),
-                    imu_state: &imu,
-                    robot_kinematics: Some(&kinematics),
-                    fall_detection: Some(&upright()),
-                },
-                &parameters(),
-            )
+            .update(input(&imu, &kinematics, Some(&upright())), &parameters())
             .expect("valid frame publishes");
 
         assert!(pose.position().x().abs() < 1.0e-6);
@@ -306,31 +368,13 @@ mod tests {
 
     #[test]
     fn support_contact_motion_integrates_opposite_robot_motion() {
-        let mut estimator = OdometryEstimator::default();
         let parameters = parameters();
+        let mut estimator = anchored_estimator(&parameters);
         let imu = imu(0.0);
-        let first = kinematics(0.0, 0.0);
-        estimator.update(
-            EstimatorInput {
-                time: Time::from_nanos(1_000_000_000),
-                imu_state: &imu,
-                robot_kinematics: Some(&first),
-                fall_detection: Some(&upright()),
-            },
-            &parameters,
-        );
 
-        let second = kinematics(0.05, 0.0);
+        let second = sample(1010, kinematics(0.05, 0.0));
         let pose = estimator
-            .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_010_000_000),
-                    imu_state: &imu,
-                    robot_kinematics: Some(&second),
-                    fall_detection: Some(&upright()),
-                },
-                &parameters,
-            )
+            .update(input(&imu, &second, Some(&upright())), &parameters)
             .expect("second frame publishes");
 
         assert!(pose.position().x() < -0.049);
@@ -338,31 +382,13 @@ mod tests {
 
     #[test]
     fn support_switch_reanchors_without_translation_jump() {
-        let mut estimator = OdometryEstimator::default();
         let parameters = parameters();
+        let mut estimator = anchored_estimator(&parameters);
         let imu = imu(0.0);
-        let first = kinematics_with_heights(0.0, -0.02, 0.0, 0.0);
-        estimator.update(
-            EstimatorInput {
-                time: Time::from_nanos(1_000_000_000),
-                imu_state: &imu,
-                robot_kinematics: Some(&first),
-                fall_detection: Some(&upright()),
-            },
-            &parameters,
-        );
 
-        let second = kinematics_with_heights(0.5, 0.0, 0.5, -0.02);
+        let second = sample(1010, kinematics_with_heights(0.5, 0.0, 0.5, -0.02));
         let pose = estimator
-            .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_010_000_000),
-                    imu_state: &imu,
-                    robot_kinematics: Some(&second),
-                    fall_detection: Some(&upright()),
-                },
-                &parameters,
-            )
+            .update(input(&imu, &second, Some(&upright())), &parameters)
             .expect("support switch frame publishes");
 
         assert!(pose.position().x().abs() < 1.0e-6);
@@ -371,32 +397,14 @@ mod tests {
 
     #[test]
     fn excessive_delta_rejection_keeps_last_valid_pose_and_reanchors() {
-        let mut estimator = OdometryEstimator::default();
         let mut parameters = parameters();
         parameters.max_linear_speed = 0.1;
+        let mut estimator = anchored_estimator(&parameters);
         let imu = imu(0.0);
-        let first = kinematics(0.0, 0.0);
-        estimator.update(
-            EstimatorInput {
-                time: Time::from_nanos(1_000_000_000),
-                imu_state: &imu,
-                robot_kinematics: Some(&first),
-                fall_detection: Some(&upright()),
-            },
-            &parameters,
-        );
 
-        let second = kinematics(1.0, 0.0);
+        let second = sample(1010, kinematics(1.0, 0.0));
         let pose = estimator
-            .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_010_000_000),
-                    imu_state: &imu,
-                    robot_kinematics: Some(&second),
-                    fall_detection: Some(&upright()),
-                },
-                &parameters,
-            )
+            .update(input(&imu, &second, Some(&upright())), &parameters)
             .expect("rejected-delta frame still publishes last pose");
 
         assert!(pose.position().x().abs() < 1.0e-6);
@@ -404,67 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn falling_state_clears_anchor_and_suppresses_translation() {
-        let mut estimator = OdometryEstimator::default();
+    fn fallen_or_missing_fall_state_clears_anchor_and_suppresses_translation() {
         let parameters = parameters();
         let imu = imu(0.0);
-        let first = kinematics(0.0, 0.0);
-        estimator.update(
-            EstimatorInput {
-                time: Time::from_nanos(1_000_000_000),
-                imu_state: &imu,
-                robot_kinematics: Some(&first),
-                fall_detection: Some(&upright()),
-            },
-            &parameters,
-        );
-
-        let second = kinematics(0.5, 0.0);
-        let pose = estimator
-            .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_010_000_000),
-                    imu_state: &imu,
-                    robot_kinematics: Some(&second),
-                    fall_detection: Some(&fallen()),
-                },
-                &parameters,
-            )
-            .expect("falling frame publishes unchanged pose");
-
-        assert!(pose.position().x().abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn missing_fall_state_clears_anchor_and_suppresses_translation() {
-        let mut estimator = OdometryEstimator::default();
-        let parameters = parameters();
-        let imu = imu(0.0);
-        let first = kinematics(0.0, 0.0);
-        estimator.update(
-            EstimatorInput {
-                time: Time::from_nanos(1_000_000_000),
-                imu_state: &imu,
-                robot_kinematics: Some(&first),
-                fall_detection: Some(&upright()),
-            },
-            &parameters,
-        );
-
-        let second = kinematics(0.5, 0.0);
-        let pose = estimator
-            .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_010_000_000),
-                    imu_state: &imu,
-                    robot_kinematics: Some(&second),
-                    fall_detection: None,
-                },
-                &parameters,
-            )
-            .expect("missing fall state publishes unchanged pose");
-
-        assert!(pose.position().x().abs() < 1.0e-6);
+        let second = sample(1010, kinematics(0.5, 0.0));
+        for state in [Some(fallen()), None] {
+            let mut estimator = anchored_estimator(&parameters);
+            let pose = estimator.update(input(&imu, &second, state.as_ref()), &parameters);
+            assert!(pose.is_some_and(|pose| pose.position().x().abs() < 1.0e-6));
+        }
     }
 
     #[test]
@@ -502,19 +458,49 @@ mod tests {
         assert!(pose.is_none());
 
         let valid_imu = imu(1.5);
-        let kinematics = kinematics(0.0, 0.0);
+        let kinematics = sample(1010, kinematics(0.0, 0.0));
         let pose = estimator
             .update(
-                EstimatorInput {
-                    time: Time::from_nanos(1_010_000_000),
-                    imu_state: &valid_imu,
-                    robot_kinematics: Some(&kinematics),
-                    fall_detection: Some(&upright()),
-                },
+                input(&valid_imu, &kinematics, Some(&upright())),
                 &parameters(),
             )
             .expect("first valid frame publishes");
 
         assert!(pose.orientation().angle().abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn encoder_times_control_speed_limits_despite_imu_skew_and_duplicates() {
+        let mut estimator = OdometryEstimator::default();
+        let mut parameters = parameters();
+        parameters.max_linear_speed = 0.5;
+        let imu = imu(0.0);
+        let ready = upright();
+        let mut update = |encoder_ms, imu_ms: i64, x| {
+            let feet = sample(encoder_ms, kinematics(x, 0.0));
+            estimator.update(
+                EstimatorInput {
+                    time: Time::from_nanos(imu_ms * 1_000_000),
+                    imu_state: &imu,
+                    robot_kinematics: Some(&feet),
+                    fall_detection: Some(&ready),
+                },
+                &parameters,
+            )
+        };
+
+        update(1000, 1090, 0.0).unwrap();
+        // The encoder timestamps give 0.4 m/s. Using the IMU timestamps would double that speed.
+        let pose = update(1020, 1100, -0.008).unwrap();
+        assert!((pose.position().x() - 0.008).abs() < 1e-6);
+        assert!(update(1020, 1101, -0.008).is_none());
+        assert!(update(1000, 1102, 0.0).is_none());
+        let pose = update(1050, 1103, -0.02).unwrap();
+        assert!((pose.position().x() - 0.02).abs() < 1e-6);
+
+        // A slow IMU trigger must not hide the 2 m/s measured by the encoders.
+        let pose = update(1060, 1153, -0.04).unwrap();
+        assert!((pose.position().x() - 0.02).abs() < 1e-6);
+        assert!(update(1060, 1154, -0.04).is_none());
     }
 }
