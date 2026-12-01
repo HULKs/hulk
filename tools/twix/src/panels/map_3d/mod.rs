@@ -35,6 +35,8 @@ use crate::{
 use transforms::*;
 
 mod ball;
+#[allow(dead_code)]
+mod camera;
 mod field;
 mod robot;
 mod transforms;
