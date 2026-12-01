@@ -95,7 +95,10 @@
       twix = mkCrate {
         name = "twix";
         cargoToml = ./tools/twix/Cargo.toml;
-        extraFiles = [ ./tools/twix/presets ];
+        extraFiles = [
+          ./tools/twix/presets
+          ./tools/mujoco-simulator/mujoco-simulator/K1/meshes
+        ];
         nativeBuildInputs = with pkgs; [ pkg-config rustPlatform.bindgenHook ];
         libraries = guiLibraries;
       };

@@ -5,6 +5,7 @@ use color_eyre::Result;
 use eframe::egui::Ui;
 use egui_bevy::BevyWidget;
 use egui_material_icons::icons::ICON_MAP;
+use kinematics::robot_kinematics::RobotKinematics;
 use ros_z::qos::{QosDurability, QosProfile};
 use ros_z_debug::{
     ObservationPolicy, SampleRecord, TargetIdentity,

@@ -1,5 +1,203 @@
-use super::convert_point;
+use super::{RobotKinematics, convert_point};
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
+
+#[derive(Clone, Copy)]
+enum RobotMaterial {
+    SilverPlastic,
+    BlackPlastic,
+    BlackMetalRough,
+    Logo,
+}
+
+impl RobotMaterial {
+    fn material(self, materials: &mut Assets<StandardMaterial>) -> Handle<StandardMaterial> {
+        let (color, metallic, roughness, reflectance) = match self {
+            Self::SilverPlastic => (Color::srgba(0.8, 0.8, 0.8, 1.0), 0.0, 0.5, 0.0),
+            Self::BlackPlastic => (Color::srgba(0.1, 0.1, 0.1, 1.0), 0.0, 0.5, 0.0),
+            Self::BlackMetalRough => (Color::srgba(0.1, 0.1, 0.1, 1.0), 0.1, 0.9, 0.1),
+            Self::Logo => (
+                Color::srgba(0.792_156_9, 0.819_607_85, 0.933_333_34, 1.0),
+                0.0,
+                0.5,
+                0.0,
+            ),
+        };
+
+        materials.add(StandardMaterial {
+            base_color: color,
+            metallic,
+            perceptual_roughness: roughness,
+            reflectance,
+            ..default()
+        })
+    }
+}
+
+struct LinkDescriptor {
+    name: &'static str,
+    mesh: &'static [u8],
+    material: RobotMaterial,
+    link_to_robot: fn(&RobotKinematics) -> nalgebra::Isometry3<f32>,
+    fallback_translation: [f32; 3],
+}
+
+macro_rules! link {
+    ($name:literal, $material:ident, $($transform:ident).+, $fallback:expr) => {
+        LinkDescriptor {
+            name: $name,
+            mesh: include_bytes!(concat!(
+                "../../../../mujoco-simulator/mujoco-simulator/K1/meshes/",
+                $name,
+                ".STL"
+            )),
+            material: RobotMaterial::$material,
+            link_to_robot: |kinematics| kinematics.$($transform).+.inner,
+            fallback_translation: $fallback,
+        }
+    };
+}
+
+const LINK_DESCRIPTORS: &[LinkDescriptor] = &[
+    link!(
+        "Trunk",
+        SilverPlastic,
+        torso.torso_to_robot,
+        [0.0, 0.0, 0.6]
+    ),
+    link!("K1logo", Logo, torso.torso_to_robot, [0.0, 0.0, 0.6]),
+    link!(
+        "Head_1",
+        BlackPlastic,
+        head.neck_to_robot,
+        [0.0056, 0.0, 0.8149]
+    ),
+    link!(
+        "Head_2",
+        BlackPlastic,
+        head.head_to_robot,
+        [0.0056, 0.0, 0.8479]
+    ),
+    link!(
+        "Left_Arm_1",
+        BlackMetalRough,
+        left_arm.inner_shoulder_to_robot,
+        [0.0, 0.077, 0.7845]
+    ),
+    link!(
+        "Left_Arm_2",
+        BlackMetalRough,
+        left_arm.outer_shoulder_to_robot,
+        [0.0025, 0.145, 0.771]
+    ),
+    link!(
+        "Left_Arm_3",
+        BlackMetalRough,
+        left_arm.upper_arm_to_robot,
+        [0.0025, 0.189_428, 0.771]
+    ),
+    link!(
+        "Left_Arm_4",
+        BlackMetalRough,
+        left_arm.forearm_to_robot,
+        [0.0025, 0.310_928, 0.771]
+    ),
+    link!(
+        "Right_Arm_1",
+        BlackMetalRough,
+        right_arm.inner_shoulder_to_robot,
+        [0.0, -0.077, 0.7845]
+    ),
+    link!(
+        "Right_Arm_2",
+        BlackMetalRough,
+        right_arm.outer_shoulder_to_robot,
+        [0.0025, -0.145, 0.771]
+    ),
+    link!(
+        "Right_Arm_3",
+        BlackMetalRough,
+        right_arm.upper_arm_to_robot,
+        [0.0025, -0.189_428, 0.771]
+    ),
+    link!(
+        "Right_Arm_4",
+        BlackMetalRough,
+        right_arm.forearm_to_robot,
+        [0.0025, -0.310_928, 0.771]
+    ),
+    link!(
+        "Left_Hip_Pitch",
+        BlackMetalRough,
+        left_leg.pelvis_to_robot,
+        [0.0, 0.096, 0.523]
+    ),
+    link!(
+        "Left_Hip_Roll",
+        BlackMetalRough,
+        left_leg.hip_to_robot,
+        [0.0, 0.096, 0.497]
+    ),
+    link!(
+        "Left_Hip_Yaw",
+        BlackMetalRough,
+        left_leg.thigh_to_robot,
+        [0.012, 0.096, 0.4485]
+    ),
+    link!(
+        "Left_Shank",
+        BlackPlastic,
+        left_leg.tibia_to_robot,
+        [-0.002, 0.096, 0.3315]
+    ),
+    link!(
+        "Left_Ankle_Cross",
+        BlackPlastic,
+        left_leg.ankle_to_robot,
+        [-0.001_802_94, 0.0962, 0.08631]
+    ),
+    link!(
+        "Left_Foot",
+        SilverPlastic,
+        left_leg.foot_to_robot,
+        [-0.001_802_94, 0.0962, 0.08631]
+    ),
+    link!(
+        "Right_Hip_Pitch",
+        BlackMetalRough,
+        right_leg.pelvis_to_robot,
+        [0.0, -0.096, 0.523]
+    ),
+    link!(
+        "Right_Hip_Roll",
+        BlackMetalRough,
+        right_leg.hip_to_robot,
+        [0.0, -0.096, 0.497]
+    ),
+    link!(
+        "Right_Hip_Yaw",
+        BlackMetalRough,
+        right_leg.thigh_to_robot,
+        [0.012, -0.096, 0.4485]
+    ),
+    link!(
+        "Right_Shank",
+        BlackPlastic,
+        right_leg.tibia_to_robot,
+        [-0.002, -0.096, 0.3315]
+    ),
+    link!(
+        "Right_Ankle_Cross",
+        BlackPlastic,
+        right_leg.ankle_to_robot,
+        [-0.001_802_94, -0.0962, 0.08631]
+    ),
+    link!(
+        "Right_Foot",
+        SilverPlastic,
+        right_leg.foot_to_robot,
+        [-0.001_802_94, -0.0962, 0.08631]
+    ),
+];
 
 fn load_binary_stl(bytes: &[u8]) -> Result<Mesh, String> {
     let (count, records) = bytes
@@ -40,4 +238,42 @@ fn load_binary_stl(bytes: &[u8]) -> Result<Mesh, String> {
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; triangle_count * 3]);
     Ok(mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_meshes_parse_and_truncated_stl_is_rejected() {
+        assert_eq!(LINK_DESCRIPTORS.len(), 24);
+        assert!(load_binary_stl(&[]).is_err());
+        for descriptor in LINK_DESCRIPTORS {
+            let mesh = load_binary_stl(descriptor.mesh)
+                .unwrap_or_else(|error| panic!("{}: {error}", descriptor.name));
+            let triangle_count =
+                u32::from_le_bytes(descriptor.mesh[80..84].try_into().unwrap()) as usize;
+            assert!(triangle_count > 0, "{}", descriptor.name);
+            assert_eq!(
+                mesh.count_vertices(),
+                triangle_count * 3,
+                "{}",
+                descriptor.name
+            );
+            assert!(load_binary_stl(&descriptor.mesh[..84]).is_err());
+        }
+
+        // Zero normal, vertices at the origin, +X and +Y: +Z maps to Bevy's +Y.
+        let mut stl = [0; 84 + 50];
+        stl[80..84].copy_from_slice(&1u32.to_le_bytes());
+        stl[108..112].copy_from_slice(&1f32.to_le_bytes());
+        stl[124..128].copy_from_slice(&1f32.to_le_bytes());
+        let mesh = load_binary_stl(&stl).unwrap();
+        let normals = mesh
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        assert_eq!(normals, &[Vec3::Y.to_array(); 3]);
+    }
 }
