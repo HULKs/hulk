@@ -1,4 +1,4 @@
-use std::{f32::consts::TAU, time::Duration};
+use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
 use color_eyre::Report;
 use coordinate_systems::{Camera, Field, Pixel};
@@ -10,7 +10,7 @@ use ros_z::{
     time::Time,
 };
 use ros_z_debug::{
-    ObservationPolicy,
+    ObservationPolicy, SampleRecord,
     query::{TemporalMatch, TimeProjection, plan::Selection},
 };
 use types::{
@@ -18,6 +18,7 @@ use types::{
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationState, LocalizationStatus},
     time_wrapper::TimeWrapper,
+    visual_localization::VisualLocalizationFrame,
 };
 
 use super::super::{
@@ -35,6 +36,11 @@ const FIELD_STROKE: Stroke = Stroke {
     width: 2.0,
     color: Color32::from_rgb(80, 220, 255),
 };
+const RESIDUAL_STROKE: Stroke = Stroke {
+    width: 2.0,
+    color: Color32::from_rgb(255, 80, 200),
+};
+
 #[derive(Default)]
 pub(in crate::panels::image) struct ProjectedFieldLinesOverlay {
     sample: Option<ProjectedFieldSample>,
@@ -70,6 +76,10 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
                 .require_frame(),
             status,
             dimensions,
+            OverlayInput::wrapped::<TimeWrapper<VisualLocalizationFrame>>(
+                "field_mark_association/visual_localization",
+                Selection::Exact,
+            ),
         ]
     }
 
@@ -80,6 +90,10 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
         let status = inputs.decode::<LocalizationStatus>(2, image_time)?;
         let dimensions = inputs
             .decode::<FieldDimensions>(3, image_time)
+            .ok()
+            .flatten();
+        let associations = inputs
+            .decode::<TimeWrapper<VisualLocalizationFrame>>(4, image_time)
             .ok()
             .flatten();
         self.sample = (|| {
@@ -108,6 +122,9 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
                 dimensions: dimensions
                     .as_ref()
                     .map_or(FieldDimensions::SPL_2025, |p| p.last().value),
+                associations: associations.as_ref().map(|p| p.last().clone()).filter(|p| {
+                    p.value.inner.epoch == epoch && p.value.inner.generation == generation
+                }),
             };
             sample
                 .projection
@@ -126,12 +143,24 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
             return;
         };
         sample.projection.draw_field(painter, &sample.dimensions);
+        if let Some(frame) = &sample.associations {
+            for association in &frame.value.inner.associations {
+                if !association.detection.inner.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                if let Some(projected) = sample.projection.project(association.field_point) {
+                    painter.line_segment(association.detection, projected, RESIDUAL_STROKE);
+                    painter.circle_filled(projected, 3.5, RESIDUAL_STROKE.color);
+                }
+            }
+        }
     }
 }
 
 struct ProjectedFieldSample {
     projection: FieldProjection,
     dimensions: FieldDimensions,
+    associations: Option<Arc<SampleRecord<TimeWrapper<VisualLocalizationFrame>>>>,
 }
 
 struct FieldProjection {
@@ -218,14 +247,113 @@ impl FieldProjection {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
     use super::*;
     use crate::panels::image::tests::raw_sample;
     use color_eyre::eyre::eyre;
     use linear_algebra::vector;
     use nalgebra::SMatrix;
     use ros_z_debug::query::plan::State;
-    use std::f32::consts::FRAC_PI_2;
     use types::localization::PoseEstimate;
+
+    fn renders_field_lines(paint: impl Fn(&TwixPainter<Pixel>)) -> bool {
+        use eframe::egui::{Context, Shape};
+        use twix_visualization::twix_painter::Orientation;
+
+        let output = Context::default().run_ui(Default::default(), |ui| {
+            let (_, painter) = TwixPainter::allocate(
+                ui,
+                vector![200.0, 200.0],
+                point![0.0, 0.0],
+                Orientation::LeftHanded,
+            );
+            paint(&painter);
+        });
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape.shape, Shape::LineSegment { stroke, .. } if stroke.color == FIELD_STROKE.color))
+    }
+
+    #[test]
+    fn field_lines_render_without_associations_and_clear_on_stale_live_frames() -> Result<(), Report>
+    {
+        use crate::panels::image::image_overlay::ImageOverlays;
+        use ros_z_debug::query::plan::Frame;
+        use serde_json::json;
+
+        let mut overlays = ImageOverlays::new(Some(&json!({
+            "projected_field_lines": {"active": true},
+        })));
+        overlays.declarations("/robot", true, true)?;
+        let time = Time::from_nanos(20);
+        let camera = raw_sample(
+            "/robot/camera_geometry",
+            1,
+            20,
+            20,
+            &TimeWrapper {
+                time,
+                inner: CameraGeometry {
+                    robot_to_camera: Isometry3::from_translation(vector![0.0, 0.0, 10.0]),
+                    intrinsics: Intrinsic::new(
+                        nalgebra::vector![100.0, 100.0],
+                        point![100.0, 100.0],
+                    ),
+                },
+            },
+        );
+        let pose = PoseEstimate {
+            pose: Isometry3::identity(),
+            covariance: SMatrix::zeros(),
+        };
+        let estimate = raw_sample(
+            "/robot/localization/estimate",
+            1,
+            20,
+            20,
+            &LocalizationEstimate {
+                state: LocalizationState::Tracking,
+                time,
+                epoch: 1,
+                generation: 2,
+                robot_to_local: pose,
+                robot_to_field: Some(PoseEstimate {
+                    pose: Isometry3::identity(),
+                    covariance: SMatrix::zeros(),
+                }),
+            },
+        );
+        let status = raw_sample(
+            "/robot/localization/status",
+            1,
+            20,
+            20,
+            &LocalizationStatus {
+                time,
+                epoch: 1,
+                generation: 2,
+                state: LocalizationState::Tracking,
+                heading: None,
+            },
+        );
+        let frame = Frame {
+            primary: raw_sample("/robot/inputs/left_image", 1, 20, 20, &0u64),
+            inputs: vec![
+                State::Ready(vec![camera]),
+                State::Ready(vec![estimate]),
+                State::Ready(vec![status]),
+                State::Ready(vec![]),
+                State::Failed("missing topic".into()),
+            ],
+        };
+        overlays.prepare(&frame, Some(time));
+        assert!(renders_field_lines(|painter| overlays.paint(painter, time)));
+        overlays.prepare(&frame, Some(time.saturating_add(Duration::from_secs(1))));
+        assert!(!renders_field_lines(|painter| overlays.paint(painter, time)));
+        Ok(())
+    }
 
     #[test]
     fn exposure_snapshot_requires_matching_pose_generation_and_recovers_delayed_inputs()
@@ -301,6 +429,7 @@ mod tests {
             .as_ref()
             .ok_or_else(|| eyre!("missing interpolated field"))?;
         assert_eq!(sample.projection.field_to_camera.inner.translation.x, -20.0);
+        assert!(sample.associations.is_none());
         for (after_epoch, generation, tracked) in
             [(epoch, 3, true), (epoch, 2, false), (epoch + 1, 2, true)]
         {
