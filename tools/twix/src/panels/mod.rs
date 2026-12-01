@@ -1,6 +1,7 @@
 mod audio;
 mod behavior_tree;
 mod image;
+mod localized_image;
 mod map;
 mod map_observation;
 mod parameter;

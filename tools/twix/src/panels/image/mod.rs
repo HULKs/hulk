@@ -9,7 +9,7 @@ use coordinate_systems::Pixel;
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Ui};
 use hulk_widgets::CompletionEdit;
 use image::RgbImage;
-use image_overlay::ImageOverlays;
+use image_overlay::{Declarations, ImageOverlays};
 use linear_algebra::{point, vector};
 use ros_z::{Message, message::WireDecoder, time::Time};
 use ros_z_debug::{
@@ -27,6 +27,8 @@ use twix_visualization::{
 };
 use types::nv12_image::Nv12Image;
 use uuid::Uuid;
+
+use super::localized_image::live_image;
 
 mod image_overlay;
 mod inputs;
@@ -110,16 +112,20 @@ impl ImagePanel {
                     TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?
                 },
             ));
-            let (inputs, preferences) =
-                self.overlays.declarations(&binding.namespace, supported)?;
-            let primary = if binding.follow && !preferences.is_empty() {
-                let time = plan::available(
-                    preferences
-                        .iter()
-                        .map(|source| source.latest(plan::cursor()).effective_time()),
+            let Declarations {
+                inputs,
+                preferences,
+                required,
+            } = self
+                .overlays
+                .declarations(&binding.namespace, supported, binding.follow)?;
+            let primary = if binding.follow {
+                live_image(
+                    &images,
+                    &required,
+                    &preferences,
+                    images.latest(plan::cursor()),
                 )
-                .min();
-                images.exact(time).or_else(images.latest(plan::cursor()))
             } else {
                 images.latest(plan::cursor())
             };
@@ -170,7 +176,13 @@ impl ImagePanel {
                     .render_cache
                     .refresh(&context.egui_context(), &frame.primary)
                 {
-                    self.overlays.prepare(&frame);
+                    self.overlays.prepare(
+                        &frame,
+                        observed
+                            .binding
+                            .follow
+                            .then_some(snapshot.raw.evaluation.cursor),
+                    );
                 }
             }
             State::Ready(None) => {
@@ -637,9 +649,10 @@ mod tests {
         let pause = paused.clone();
         let latest = published.clone();
         let publisher = tokio::spawn(async move {
-            let mut time = 1u64;
+            let mut previous = None;
             loop {
                 if !pause.load(Ordering::Relaxed) {
+                    let time = node.clock().now().as_nanos() as u64;
                     images
                         .publish(
                             Time::from_nanos(time as i64),
@@ -652,19 +665,23 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    if time > 3 {
+                    if let Some(exposure) = previous.replace(time) {
                         objects
                             .publish(
-                                Time::from_nanos((time - 3) as i64),
+                                Time::from_nanos(exposure as i64),
                                 &vec![Object::<RobocupObjectLabel>::from([
                                     0., 0., 1., 1., 0.9, 0.,
                                 ])],
                             )
                             .await
                             .unwrap();
+                        // The newest detection's image was dropped in transport.
+                        objects
+                            .publish(Time::from_nanos((time - 1) as i64), &Vec::new())
+                            .await
+                            .unwrap();
                     }
                     latest.store(time, Ordering::Relaxed);
-                    time += 1;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

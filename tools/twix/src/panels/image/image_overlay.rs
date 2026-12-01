@@ -2,6 +2,7 @@ use super::{
     inputs::{OverlayInput, OverlayInputs},
     overlays::{HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay},
 };
+use crate::panels::localized_image::LIVE_LOOKBACK;
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{
@@ -9,7 +10,7 @@ use eframe::egui::{
     containers::menu::{MenuButton, MenuConfig},
 };
 use ros_z::time::Time;
-use ros_z_debug::query::plan::{Frame, InputSpec, Source};
+use ros_z_debug::query::plan::{Frame, InputSpec};
 use serde_json::{Value, json};
 use std::ops::Range;
 use twix_visualization::twix_painter::TwixPainter;
@@ -28,6 +29,7 @@ struct OverlayEntry {
     enabled: bool,
     overlay: Box<dyn ImageOverlay>,
     slots: Range<usize>,
+    requires_recent_frame: bool,
     frame: Option<Time>,
     error: Option<String>,
     inputs: OverlayInputs,
@@ -41,6 +43,7 @@ impl OverlayEntry {
             enabled: false,
             overlay: Box::new(overlay),
             slots: 0..0,
+            requires_recent_frame: false,
             frame: None,
             error: None,
             inputs: OverlayInputs::default(),
@@ -58,6 +61,13 @@ impl OverlayEntry {
 pub(super) struct ImageOverlays {
     entries: Vec<OverlayEntry>,
     pub revision: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Declarations {
+    pub inputs: Vec<InputSpec>,
+    pub preferences: Vec<InputSpec>,
+    pub required: Vec<InputSpec>,
 }
 
 impl ImageOverlays {
@@ -92,25 +102,31 @@ impl ImageOverlays {
         &mut self,
         namespace: &str,
         supported: bool,
-    ) -> Result<(Vec<InputSpec>, Vec<Source>), Report> {
-        let mut inputs = Vec::new();
-        let mut preferences = Vec::new();
+        _live: bool,
+    ) -> Result<Declarations, Report> {
+        let mut declarations = Declarations::default();
         for entry in &mut self.entries {
             entry.clear();
-            let start = inputs.len();
+            entry.requires_recent_frame = false;
+            let start = declarations.inputs.len();
             if supported && entry.enabled {
                 for input in entry.overlay.inputs() {
                     let prefer_frame = input.prefer_frame;
+                    let require_frame = input.require_frame;
                     let spec = input.into_spec(namespace)?;
-                    if prefer_frame {
-                        preferences.push(spec.source.clone());
+                    if require_frame {
+                        entry.requires_recent_frame = true;
+                        declarations.required.push(spec.clone());
                     }
-                    inputs.push(spec);
+                    if prefer_frame {
+                        declarations.preferences.push(spec.clone());
+                    }
+                    declarations.inputs.push(spec);
                 }
             }
-            entry.slots = start..inputs.len();
+            entry.slots = start..declarations.inputs.len();
         }
-        Ok((inputs, preferences))
+        Ok(declarations)
     }
 
     pub(super) fn clear(&mut self) {
@@ -119,10 +135,16 @@ impl ImageOverlays {
         }
     }
 
-    pub(super) fn prepare(&mut self, frame: &Frame) {
+    pub(super) fn prepare(&mut self, frame: &Frame, live_cursor: Option<Time>) {
         let time = frame.primary.record.time;
         for entry in &mut self.entries {
             if !entry.enabled || entry.slots.is_empty() {
+                continue;
+            }
+            if entry.requires_recent_frame
+                && live_cursor.is_some_and(|cursor| cursor.abs_diff(time) > LIVE_LOOKBACK)
+            {
+                entry.clear();
                 continue;
             }
             let Some(inputs) = frame.inputs.get(entry.slots.clone()) else {
