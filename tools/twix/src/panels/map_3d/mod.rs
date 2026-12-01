@@ -1,53 +1,70 @@
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
 use color_eyre::Result;
+use coordinate_systems::{Field, Robot};
 use eframe::egui::Ui;
 use egui_bevy::BevyWidget;
 use egui_material_icons::icons::ICON_MAP;
 use kinematics::robot_kinematics::RobotKinematics;
-use ros_z::qos::{QosDurability, QosProfile};
+use linear_algebra::Isometry3;
 use ros_z_debug::{
-    ObservationPolicy, SampleRecord, TargetIdentity,
+    SampleRecord, TargetIdentity,
     query::{
-        Cursor, TimeProjection,
-        plan::{self, Frame, InputSpec, Selection, Source},
+        Cursor, TimeEncoding, TimeProjection, decode_record,
+        plan::{Frame, InputSpec, Selection, Source, State},
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use types::field_dimensions::FieldDimensions;
+use types::{
+    field_dimensions::FieldDimensions,
+    localization::{LocalizationEstimate, LocalizationStatus},
+    time_wrapper::TimeWrapper,
+};
 
-use super::map_observation::{MapObservation, input, source};
+use super::{
+    localized_image::localization_at,
+    map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, source},
+};
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
     repaint::ObservationContext,
 };
+use transforms::*;
 
 mod field;
-#[allow(dead_code, unused_imports)]
 mod robot;
-use transforms::convert_point;
 mod transforms;
 
 #[derive(Clone, PartialEq, Eq, Resource, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     field: bool,
+    robot: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { field: true }
+        Self {
+            field: true,
+            robot: true,
+        }
     }
 }
 
 #[derive(Default, Resource)]
 struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
+    localization: Option<Isometry3<Robot, Field>>,
+    robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
 }
 
+struct Slots {
+    kinematics: [usize; 2],
+}
 struct Observations {
+    slots: Slots,
     live: bool,
     frame: MapObservation,
 }
@@ -65,30 +82,77 @@ impl Observations {
 
     fn new(context: &impl ObservationContext, _settings: &Settings) -> Result<Self> {
         let target = TargetIdentity::new(context.backend().namespace())?;
-        let mut dimensions =
-            source::<FieldDimensions>(&target, "field_dimensions", TimeProjection::SourceTime)?;
-        let latched = ObservationPolicy::default().with_subscriber_qos(QosProfile {
-            durability: QosDurability::TransientLocal,
-            ..Default::default()
-        });
-        dimensions.live_policy = latched;
-        let primary = Source::from(dimensions.clone()).latest(plan::cursor());
+        let payload_time = TimeProjection::field(".time", TimeEncoding::RosZTime)?;
+        let (primary, mut inputs) = base_inputs(
+            &target,
+            &payload_time,
+            Selection::Bracket {
+                max_gap: Duration::from_secs(2),
+            },
+        )?;
         let live = Self::live(context);
-        let inputs = vec![InputSpec {
-            source: dimensions.into(),
-            selection: Selection::latest(),
-        }];
+        let kinematics = Source::from(source::<TimeWrapper<RobotKinematics>>(
+            &target,
+            "robot_kinematics",
+            payload_time.clone(),
+        )?);
+        let kinematics = [
+            Selection::latest(),
+            Selection::After {
+                count: NonZeroUsize::MIN,
+            },
+        ]
+        .map(|selection| {
+            let slot = inputs.len();
+            inputs.push(InputSpec {
+                source: kinematics.clone(),
+                selection,
+            });
+            slot
+        });
+        let slots = Slots { kinematics };
         Ok(Self {
             live,
+            slots,
             frame: MapObservation::new(context, primary.attach(inputs))?,
         })
     }
 }
 
 impl ViewerData {
-    fn from_frame(frame: &Frame, _settings: &Settings) -> Result<Self> {
+    fn from_frame(frame: &Frame, slots: &Slots) -> Result<Self> {
+        let time = frame.primary.record.time;
+        let status = input::<LocalizationStatus>(frame, STATUS)?;
+        let frame_id = status
+            .last()
+            .filter(|s| s.value.state == types::localization::LocalizationState::Tracking)
+            .map(|record| (record.value.epoch, record.value.generation));
+        let estimates = input::<LocalizationEstimate>(frame, ESTIMATE)?;
+        let mut candidates = slots.kinematics.map(|slot| match frame.inputs.get(slot) {
+            Some(State::Ready(samples)) => samples.first(),
+            _ => None,
+        });
+        // Stable ordering favors the preceding sample on ties.
+        candidates.sort_by_key(|sample| sample.map(|sample| sample.record.time.abs_diff(time)));
+        let robot_kinematics = candidates
+            .into_iter()
+            .flatten()
+            .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
+
         Ok(Self {
-            field_dimensions: input::<FieldDimensions>(frame, 0).unwrap_or_default().pop(),
+            field_dimensions: input::<FieldDimensions>(frame, DIMENSIONS)
+                .unwrap_or_default()
+                .pop(),
+            localization: localization_at(
+                estimates
+                    .iter()
+                    .filter(|e| e.value.state == types::localization::LocalizationState::Tracking)
+                    .map(|record| &record.value),
+                time,
+                frame_id,
+            )
+            .map(|pose| pose.inverse()),
+            robot_kinematics,
         })
     }
 }
@@ -120,8 +184,8 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup,))
-                .add_systems(Update, (position_camera_once, field::update));
+                .add_systems(Startup, (field::setup, robot::setup))
+                .add_systems(Update, (position_camera_once, field::update, robot::update));
             widget.bevy_app.finish();
             widget.bevy_app.cleanup();
             widget
@@ -140,6 +204,7 @@ impl Panel for Map3DPanel {
     fn header_ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
+            ui.checkbox(&mut self.settings.robot, "Robot");
         });
     }
 
@@ -177,7 +242,7 @@ impl Panel for Map3DPanel {
             match observations.frame.update(
                 data.bypass_change_detection(),
                 observations.live,
-                |frame| ViewerData::from_frame(frame, &self.settings),
+                |frame| ViewerData::from_frame(frame, &observations.slots),
             ) {
                 Ok(true) => data.set_changed(),
                 Ok(false) => {}

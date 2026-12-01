@@ -1,5 +1,12 @@
-use super::{RobotKinematics, convert_point};
+use super::{
+    RobotKinematics, Settings, ViewerData, convert_point, robot_to_display, transform_from_isometry,
+};
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
+
+#[derive(Component)]
+pub(super) struct RobotLink {
+    descriptor: &'static LinkDescriptor,
+}
 
 #[derive(Clone, Copy)]
 enum RobotMaterial {
@@ -198,6 +205,60 @@ const LINK_DESCRIPTORS: &[LinkDescriptor] = &[
         [-0.001_802_94, -0.0962, 0.08631]
     ),
 ];
+
+pub(super) fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    use RobotMaterial::*;
+    // Keep enum order: each RobotMaterial discriminant indexes this array.
+    let handles = [SilverPlastic, BlackPlastic, BlackMetalRough, Logo]
+        .map(|material| material.material(&mut materials));
+
+    for descriptor in LINK_DESCRIPTORS {
+        let mesh = match load_binary_stl(descriptor.mesh) {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                log::warn!("failed to load {}: {error}", descriptor.name);
+                continue;
+            }
+        };
+
+        commands.spawn((
+            Name::new(descriptor.name),
+            RobotLink { descriptor },
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(handles[descriptor.material as usize].clone()),
+            Transform::default(),
+        ));
+    }
+}
+
+pub(super) fn update(
+    data: Res<ViewerData>,
+    settings: Res<Settings>,
+    mut links: Query<(&RobotLink, &mut Transform, &mut Visibility)>,
+) {
+    let robot_to_display = robot_to_display(&data);
+
+    for (link, mut transform, mut visibility) in &mut links {
+        let Some(robot_to_display) = robot_to_display.filter(|_| settings.robot) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Visible;
+        let link_to_robot = data
+            .robot_kinematics
+            .as_ref()
+            .map(|kinematics| (link.descriptor.link_to_robot)(&kinematics.value.inner))
+            .unwrap_or_else(|| {
+                let [x, y, z] = link.descriptor.fallback_translation;
+                nalgebra::Isometry3::translation(x, y, z)
+            });
+        *transform = transform_from_isometry(robot_to_display * link_to_robot);
+    }
+}
 
 fn load_binary_stl(bytes: &[u8]) -> Result<Mesh, String> {
     let (count, records) = bytes
