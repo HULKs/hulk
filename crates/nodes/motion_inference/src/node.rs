@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use booster::{JointsMotorState, LowState};
-use kinematics::joints::{Joints, body::LowerBodyJoints};
+use kinematics::joints::{
+    Joints,
+    body::{BodyJoints, LowerBodyJoints},
+};
 use ros_z::{
     Message,
     prelude::*,
@@ -83,11 +86,7 @@ macro_rules! inference_service {
     };
 }
 
-inference_service!(
-    WalkInferenceService,
-    WalkCommand,
-    LowerBodyJoints<MotorCommand>
-);
+inference_service!(WalkInferenceService, WalkCommand, BodyJoints<MotorCommand>);
 inference_service!(
     KickInferenceService,
     KickCommand,

@@ -43,7 +43,7 @@
   // Offsets: radians. Position-PD gains: kp in Nm/rad, kd in Nm/(rad/s).
   policies: {
     Walk: {
-      model_file: "K1_walk.onnx",
+      model_file: "K1_HULKs_walk.onnx",
       action_limit: 2.0,
       offset: {
         head: { yaw: 0.0, pitch: 0.0 },

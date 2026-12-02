@@ -15,7 +15,8 @@ use types::{
 use crate::{
     config::{Parameters, Policy},
     get_up::{GetUp, observation::Observation as GetUpObservation},
-    locomotion::{KickRequest, Locomotion, kick, walk},
+    hulks_walk::HulksWalk,
+    locomotion::{KickRequest, Locomotion, kick},
     network::Network,
     observation::{SensorFrame, VelocityEstimator},
     trace::{Event, Trace},
@@ -162,7 +163,9 @@ impl Inference {
             if active.policy == policy {
                 return;
             }
-            if active.policy.is_locomotion() && policy.is_locomotion() {
+            if matches!(active.policy, Policy::Kick | Policy::SoftKick)
+                && matches!(policy, Policy::Kick | Policy::SoftKick)
+            {
                 active.policy = policy;
                 return;
             }
@@ -240,6 +243,7 @@ impl Inference {
 }
 
 enum State {
+    Walk(HulksWalk),
     Locomotion(Locomotion),
     GetUp(GetUp),
 }
@@ -259,7 +263,8 @@ impl Execution {
         joints: &JointLimits,
     ) -> Self {
         let state = match policy {
-            Policy::Walk | Policy::Kick | Policy::SoftKick => {
+            Policy::Walk => State::Walk(HulksWalk::new()),
+            Policy::Kick | Policy::SoftKick => {
                 State::Locomotion(Locomotion::new(sensor, parameters, joints))
             }
             Policy::GetUp => State::GetUp(GetUp::new(sensor, now, parameters)),
@@ -287,6 +292,13 @@ impl Execution {
         joints: &JointLimits,
     ) -> Vec<f32> {
         match &mut self.state {
+            State::Walk(state) => {
+                let InferenceCommand::Walk(command) = request else {
+                    unreachable!("walk execution requires a walking command");
+                };
+                state.observe(sensor, command);
+                state.to_tensor().to_vec()
+            }
             State::Locomotion(state) => match request {
                 InferenceCommand::Kick(KickCommand { soft, request }) => {
                     let ball_positions = state.record_kick_sample(sensor, request, joints);
@@ -303,25 +315,7 @@ impl Execution {
                     .to_tensor()
                     .to_vec()
                 }
-                _ => {
-                    state.record_walk_sample(sensor, joints);
-                    let (linear_velocity, angular_velocity) = match request {
-                        InferenceCommand::Walk(WalkCommand {
-                            velocity,
-                            angular_velocity,
-                        }) => (velocity, angular_velocity),
-                        _ => (Vector2::zeros(), 0.0),
-                    };
-                    walk::Observation::new(
-                        state,
-                        &velocity.walking,
-                        standing,
-                        linear_velocity,
-                        angular_velocity,
-                    )
-                    .to_tensor()
-                    .to_vec()
-                }
+                _ => unreachable!("locomotion execution requires a kick command"),
             },
             State::GetUp(state) => {
                 GetUpObservation::new(state, sensor, &velocity.get_up, now, joints)
@@ -333,6 +327,11 @@ impl Execution {
 
     fn decode(&mut self, sensor: &SensorFrame, actions: &[f32]) -> Result<Joints<MotorCommand>> {
         Ok(match &mut self.state {
+            State::Walk(state) => state.decode(
+                actions
+                    .try_into()
+                    .wrap_err("invalid walking action count")?,
+            ),
             State::Locomotion(state) => state.decode(
                 self.policy,
                 actions

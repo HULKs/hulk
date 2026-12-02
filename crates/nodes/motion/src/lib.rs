@@ -16,6 +16,7 @@ use kinematics::joints::{
 };
 use linear_algebra::{Isometry3, Vector2, vector};
 use motion_inference::{
+    config::Policy,
     inference::{GetUpCommand, KickCommand, WalkCommand, joints_are_finite},
     locomotion::{KickRequest, leg},
     node::{
@@ -215,7 +216,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         kick_inference_client,
         get_up_inference_client,
         motion_emergency_stop_pub,
-        reset_inference: true,
+        inference: InferenceState::default(),
         get_up_failed: false,
 
         // TODO probably bad defaults
@@ -300,7 +301,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
         let do_inference = motion_plan.should_run_inference(
             &mut cycles_since_last_inference,
-            motion_state.reset_inference,
+            motion_state.inference.reset,
         );
 
         let current_arms = arm_positions.unwrap_or_else(|| {
@@ -320,25 +321,19 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             )
             .await?;
 
-        // dirty hack
-        if let (
-            &MotionCommand::Stand { .. },
-            &mut RobotCommand::Custom {
-                ref mut joints_command,
-            },
-        ) = (motion_command.as_ref(), &mut robot_command)
-        {
-            joints_command.left_leg.ankle_up.kp /= 2.0;
-            joints_command.left_leg.ankle_down.kp /= 2.0;
-            joints_command.right_leg.ankle_up.kp /= 2.0;
-            joints_command.right_leg.ankle_down.kp /= 2.0;
-        }
-
         robot_command = prioritize_damping(
             motion_command_cache.get_latest().as_deref(),
             robot_command,
-            &mut motion_state.reset_inference,
+            &mut motion_state.inference.reset,
         );
+        if matches!(robot_command, RobotCommand::Damping | RobotCommand::Prepare) {
+            motion_state.inference.finish(
+                &robot_command,
+                None,
+                false,
+                &mut motion_state.last_joints_command,
+            );
+        }
         robot_command_pub
             .publish(clock.now(), &robot_command)
             .await?;
@@ -358,6 +353,64 @@ fn prioritize_damping(
     }
 }
 
+struct InferenceState {
+    reset: bool,
+    applied: Option<Policy>,
+}
+
+impl Default for InferenceState {
+    fn default() -> Self {
+        Self {
+            reset: true,
+            applied: None,
+        }
+    }
+}
+
+impl InferenceState {
+    fn hold_transition(
+        &mut self,
+        next: Option<Policy>,
+        do_inference: bool,
+        last_command: &Joints<MotorCommand>,
+    ) -> Option<RobotCommand> {
+        let walking_transition = next.is_some()
+            && next != self.applied
+            && (next == Some(Policy::Walk) || self.applied == Some(Policy::Walk));
+        if !walking_transition {
+            return None;
+        }
+        self.reset = true;
+        // Until the policy tick, keep the entire old command, not its legs with new arms/head.
+        (!do_inference).then(|| match self.applied {
+            Some(_) => RobotCommand::Custom {
+                joints_command: last_command.clone(),
+            },
+            None => RobotCommand::Damping,
+        })
+    }
+
+    fn finish(
+        &mut self,
+        command: &RobotCommand,
+        policy: Option<Policy>,
+        do_inference: bool,
+        last_command: &mut Joints<MotorCommand>,
+    ) {
+        if !matches!(command, RobotCommand::Custom { .. }) {
+            self.reset = true;
+            if self.applied == Some(Policy::Walk) {
+                *last_command = Joints::fill(MotorCommand::damping());
+            }
+            self.applied = None;
+        } else if do_inference {
+            // Cached 500 Hz commands must not consume a reset intended for the next inference.
+            self.reset = false;
+            self.applied = policy;
+        }
+    }
+}
+
 struct MotionState {
     head_motion: HeadMotionState,
     field_dimensions: Cache<FieldDimensions>,
@@ -368,7 +421,7 @@ struct MotionState {
     kick_inference_client: ServiceClient<KickInferenceService>,
     get_up_inference_client: ServiceClient<GetUpInferenceService>,
     motion_emergency_stop_pub: Publisher<()>,
-    reset_inference: bool,
+    inference: InferenceState,
     get_up_failed: bool,
     last_joints_command: Joints<MotorCommand>,
     last_timestamp: Time,
@@ -391,6 +444,19 @@ enum MotionPlan {
 }
 
 impl MotionPlan {
+    fn policy(&self) -> Option<Policy> {
+        match self {
+            Self::Damping | Self::Prepare => None,
+            Self::Walk { .. } => Some(Policy::Walk),
+            Self::Kick { command, .. } => Some(if command.soft {
+                Policy::SoftKick
+            } else {
+                Policy::Kick
+            }),
+            Self::GetUp { .. } => Some(Policy::GetUp),
+        }
+    }
+
     fn blocks_failed_get_up(&self, get_up_failed: &mut bool) -> bool {
         *get_up_failed &= matches!(self, Self::GetUp { .. });
         *get_up_failed
@@ -517,54 +583,49 @@ impl MotionState {
         let now = clock.now();
         let is_get_up = matches!(motion_plan, MotionPlan::GetUp { .. });
         let block_get_up = motion_plan.blocks_failed_get_up(&mut self.get_up_failed);
+        let policy = motion_plan.policy();
+        let held_command =
+            self.inference
+                .hold_transition(policy, do_inference, &self.last_joints_command);
 
-        let robot_command = match motion_plan {
-            MotionPlan::Damping => RobotCommand::Damping,
-            MotionPlan::Prepare => RobotCommand::Prepare,
-            MotionPlan::GetUp { .. } if block_get_up => RobotCommand::Damping,
-            MotionPlan::GetUp { command } => {
-                self.infer_get_up(command, clock, parameters, do_inference)
+        let robot_command = if let Some(held_command) = held_command {
+            held_command
+        } else {
+            match motion_plan {
+                MotionPlan::Damping => RobotCommand::Damping,
+                MotionPlan::Prepare => RobotCommand::Prepare,
+                MotionPlan::GetUp { .. } if block_get_up => RobotCommand::Damping,
+                MotionPlan::GetUp { command } => {
+                    self.infer_get_up(command, clock, parameters, do_inference)
+                        .await?
+                }
+                MotionPlan::Walk {
+                    head_motion,
+                    command,
+                } => {
+                    self.infer_walk(head_motion, command, clock, parameters, do_inference)
+                        .await?
+                }
+                MotionPlan::Kick {
+                    head_motion,
+                    command,
+                } => {
+                    self.infer_generic::<KickInferenceService, _>(
+                        head_motion,
+                        InferenceRequest::new(
+                            command,
+                            self.inference.reset,
+                            clock.now(),
+                            parameters.inference_timeout,
+                        ),
+                        clock,
+                        parameters,
+                        joint_limits,
+                        current_arms,
+                        do_inference,
+                    )
                     .await?
-            }
-            MotionPlan::Walk {
-                head_motion,
-                command,
-            } => {
-                self.infer_generic::<WalkInferenceService, _>(
-                    head_motion,
-                    InferenceRequest::new(
-                        command,
-                        self.reset_inference,
-                        clock.now(),
-                        parameters.inference_timeout,
-                    ),
-                    clock,
-                    parameters,
-                    joint_limits,
-                    current_arms,
-                    do_inference,
-                )
-                .await?
-            }
-            MotionPlan::Kick {
-                head_motion,
-                command,
-            } => {
-                self.infer_generic::<KickInferenceService, _>(
-                    head_motion,
-                    InferenceRequest::new(
-                        command,
-                        self.reset_inference,
-                        clock.now(),
-                        parameters.inference_timeout,
-                    ),
-                    clock,
-                    parameters,
-                    joint_limits,
-                    current_arms,
-                    do_inference,
-                )
-                .await?
+                }
             }
         };
 
@@ -582,12 +643,12 @@ impl MotionState {
         if is_get_up && matches!(robot_command, RobotCommand::Damping) {
             self.get_up_failed = true;
         }
-        if !matches!(robot_command, RobotCommand::Custom { .. }) {
-            self.reset_inference = true;
-        } else if do_inference {
-            // Cached 500 Hz commands must not consume a reset intended for the next inference.
-            self.reset_inference = false;
-        }
+        self.inference.finish(
+            &robot_command,
+            policy,
+            do_inference,
+            &mut self.last_joints_command,
+        );
         if let RobotCommand::Custom { joints_command } = &robot_command {
             self.last_joints_command = joints_command.clone();
             self.last_timestamp = now;
@@ -688,6 +749,61 @@ impl MotionState {
         })
     }
 
+    async fn infer_walk(
+        &mut self,
+        head_motion: HeadMotion,
+        command: WalkCommand,
+        clock: &Clock,
+        parameters: &Parameters,
+        do_inference: bool,
+    ) -> Result<RobotCommand> {
+        let request = InferenceRequest::new(
+            command,
+            self.inference.reset,
+            clock.now(),
+            parameters.inference_timeout,
+        );
+        let body_fut = async {
+            if do_inference {
+                self.walk_inference_client
+                    .call_with_timeout_async(&request, parameters.inference_timeout)
+                    .await
+            } else {
+                Ok(Ok(BodyJoints::from(self.last_joints_command.clone())))
+            }
+        };
+        let head_fut = self
+            .head_motion_client
+            .call_with_timeout_async(&head_motion, parameters.head_motion_timeout);
+        let (body_result, head_result) = tokio::join!(body_fut, head_fut);
+        let head = match head_result {
+            Ok(Ok(head)) => head,
+            Ok(Err(error)) => {
+                error!(%error, "Head motion failed, damping head joints");
+                HeadJoints::fill(MotorCommand::damping())
+            }
+            Err(error) => {
+                error!(%error, "Failed to call HeadMotion service, damping head joints");
+                HeadJoints::fill(MotorCommand::damping())
+            }
+        };
+        Ok(match body_result {
+            Ok(Ok(body)) => RobotCommand::Custom {
+                joints_command: Joints::from_head_and_body(head, body),
+            },
+            Ok(Err(error)) => {
+                error!(%error, "Walk inference failed, sending RobotCommand::Damping");
+                self.send_emergency_stop_signal().await?;
+                RobotCommand::Damping
+            }
+            Err(error) => {
+                error!(%error, "Failed to call walk inference, sending RobotCommand::Damping");
+                self.send_emergency_stop_signal().await?;
+                RobotCommand::Damping
+            }
+        })
+    }
+
     async fn infer_get_up(
         &mut self,
         command: GetUpCommand,
@@ -703,7 +819,7 @@ impl MotionState {
 
         let command = InferenceRequest::new(
             command,
-            self.reset_inference,
+            self.inference.reset,
             clock.now(),
             parameters.inference_timeout,
         );
@@ -833,14 +949,6 @@ trait InferGeneric<S: Service> {
     const INFERENCE_NAME: &'static str;
 
     fn inference_client(&self) -> &ServiceClient<S>;
-}
-
-impl InferGeneric<WalkInferenceService> for MotionState {
-    const INFERENCE_NAME: &'static str = "walk";
-
-    fn inference_client(&self) -> &ServiceClient<WalkInferenceService> {
-        &self.walk_inference_client
-    }
 }
 
 impl InferGeneric<KickInferenceService> for MotionState {

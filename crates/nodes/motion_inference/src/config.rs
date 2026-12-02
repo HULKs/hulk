@@ -26,7 +26,10 @@ impl Policy {
 
     pub fn dimensions(self) -> (usize, usize) {
         match self {
-            Self::Walk => (344, 13),
+            Self::Walk => (
+                crate::hulks_walk::INPUT_SIZE,
+                crate::hulks_walk::OUTPUT_SIZE,
+            ),
             Self::Kick | Self::SoftKick => (59, 13),
             Self::GetUp => (73, 22),
         }
