@@ -256,7 +256,13 @@ async fn gammaray_robot(
     robot
         .ssh_to_overlay()?
         .arg(format!(
-            "SSHPASS='br{}' /nix/var/nix/profiles/hulks/bin/sshpass -e ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o NumberOfPasswordPrompts=1 root@192.168.127.10 'systemctl disable --now cam_rectify_stream.service'",
+            r#"SSHPASS='br{}' /nix/var/nix/profiles/hulks/bin/sshpass -e ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o NumberOfPasswordPrompts=1 root@192.168.127.10 '
+                load_state=$(systemctl show --property=LoadState --value cam_rectify_stream.service) || exit $?
+                if [ "$load_state" = "not-found" ]; then
+                    exit 0
+                fi
+                systemctl disable --now cam_rectify_stream.service
+            '"#,
             password.replace('\'', "'\\''")
         ))
         .ssh_with_log("disabling x5 camera rectify service", &progress_bar)
