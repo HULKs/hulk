@@ -11,6 +11,11 @@ hostname = "Ute"
 id = "1422125017018"
 
 [[robots]]
+number = 44
+hostname = "Karl-Heinz"
+id = "1422025073492"
+
+[[robots]]
 number = 99
 hostname = "PeterFox"
 id = "1421625071398"
