@@ -4,16 +4,10 @@ use coordinate_systems::{Ground, Robot};
 use kinematics::joints::head::HeadJoints;
 use linear_algebra::Isometry3;
 use projection::camera_matrix::CameraMatrix;
-use ros_z::{
-    cache::Cache,
-    node::Node,
-    qos::{QosDurability, QosProfile},
-    time::Time,
-};
+use ros_z::time::Time;
 use types::{
-    field_dimensions::FieldDimensions, filtered_game_controller_state::FilteredGameControllerState,
-    joint_limits::JointLimits, motion_command::HeadMotion, motor_command::MotorCommand,
-    time_wrapper::TimeWrapper,
+    field_dimensions::GlobalFieldSide, joint_limits::JointLimits, motion_command::HeadMotion,
+    motor_command::MotorCommand, time_wrapper::TimeWrapper,
 };
 
 use self::{
@@ -31,54 +25,20 @@ mod patterns;
 
 pub use parameters::Parameters;
 
+pub struct HeadMotionInputs<'a> {
+    pub field_width: Option<f32>,
+    pub camera_matrix: Option<&'a CameraMatrix>,
+    pub ground_to_robot: Option<&'a TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
+    pub global_field_side: Option<GlobalFieldSide>,
+}
+
+#[derive(Default)]
 pub struct HeadMotionState {
     controller: HeadController,
     logger: HeadMotionLogger,
-    field_dimensions: Cache<FieldDimensions>,
-    camera_matrix: Cache<TimeWrapper<CameraMatrix>>,
-    ground_to_robot: Cache<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
-    game_controller_state: Cache<FilteredGameControllerState>,
 }
 
 impl HeadMotionState {
-    pub async fn new(node: &Node) -> Result<Self> {
-        let field_dimensions = node
-            .subscriber::<FieldDimensions>("field_dimensions")
-            .qos(QosProfile {
-                durability: QosDurability::TransientLocal,
-                ..Default::default()
-            })
-            .cache(1)
-            .build()
-            .await?;
-        let camera_matrix = node
-            .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
-            .cache(1)
-            .with_stamp(|wrapper: &TimeWrapper<CameraMatrix>| wrapper.time)
-            .build()
-            .await?;
-        let ground_to_robot = node
-            .subscriber::<TimeWrapper<Option<Isometry3<Ground, Robot>>>>("ground_to_robot")
-            .cache(1)
-            .with_stamp(|wrapper: &TimeWrapper<Option<Isometry3<Ground, Robot>>>| wrapper.time)
-            .build()
-            .await?;
-        let game_controller_state = node
-            .subscriber::<FilteredGameControllerState>("filtered_game_controller_state")
-            .cache(1)
-            .build()
-            .await?;
-
-        Ok(Self {
-            controller: HeadController::default(),
-            logger: HeadMotionLogger::default(),
-            field_dimensions,
-            camera_matrix,
-            ground_to_robot,
-            game_controller_state,
-        })
-    }
-
     pub fn observe(
         &mut self,
         observation: Result<(HeadJoints<MotorState>, Time)>,
@@ -103,30 +63,27 @@ impl HeadMotionState {
         request: &HeadMotion,
         parameters: &Parameters,
         joint_limits: &JointLimits,
+        inputs: HeadMotionInputs<'_>,
         now: Time,
     ) -> HeadJoints<MotorCommand> {
-        let geometry = self
+        let geometry = inputs
             .ground_to_robot
-            .get_latest()
             .filter(|ground| {
                 ground.time <= now
                     && now.duration_since(ground.time) <= parameters.maximum_ground_pose_age
             })
             .and_then(|ground| ground.inner)
-            .zip(self.camera_matrix.get_latest())
-            .map(|(ground_to_robot, camera)| LookAtGeometry {
-                camera_matrix: camera.inner.clone(),
+            .zip(inputs.camera_matrix)
+            .map(|(ground_to_robot, camera_matrix)| LookAtGeometry {
+                camera_matrix: camera_matrix.clone(),
                 ground_to_robot,
             });
         let inputs = HeadInputs {
             parameters,
             joint_limits,
             geometry,
-            field_width: self.field_dimensions.get_latest().map(|field| field.width),
-            global_field_side: self
-                .game_controller_state
-                .get_latest()
-                .map(|game| game.global_field_side),
+            field_width: inputs.field_width,
+            global_field_side: inputs.global_field_side,
         };
         match self.controller.evaluate(request, &inputs, now) {
             Ok(output) => {

@@ -5,16 +5,16 @@ use color_eyre::{
     Result,
     eyre::{WrapErr, ensure, eyre},
 };
-use coordinate_systems::Ground;
+use coordinate_systems::{Ground, Robot};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use head_motion::HeadMotionState;
+use head_motion::{HeadMotionInputs, HeadMotionState};
 use kinematics::joints::{
     Joints,
     body::{BodyJoints, LowerBodyJoints, UpperBodyJoints},
 };
-use linear_algebra::{Vector2, vector};
+use linear_algebra::{Isometry3, Vector2, vector};
 use motion_inference::{
     inference::{GetUpCommand, KickCommand, WalkCommand, joints_are_finite},
     locomotion::{KickRequest, leg},
@@ -23,8 +23,10 @@ use motion_inference::{
         KickInferenceService, WALK_INFERENCE_SERVICE, WalkInferenceService,
     },
 };
+use projection::camera_matrix::CameraMatrix;
 use ros_z::{
     Message, Service,
+    cache::Cache,
     context::Context,
     node::Node,
     parameter::NodeParametersExt,
@@ -34,10 +36,13 @@ use ros_z::{
     time::{Clock, Time},
 };
 use types::{
+    field_dimensions::FieldDimensions,
+    filtered_game_controller_state::FilteredGameControllerState,
     joint_limits::JointLimits,
     motion_command::{HeadMotion, MotionCommand},
     motor_command::MotorCommand,
     robot_command::RobotCommand,
+    time_wrapper::TimeWrapper,
     walking_velocity_limits::{WALKING_VELOCITY_LIMITS_TOPIC, WalkingVelocityLimits},
 };
 
@@ -90,7 +95,32 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             .validate()
             .map_err(|error| format!("head_motion.{error}"))
     })?;
-    let head_motion = HeadMotionState::new(&node).await?;
+    let field_dimensions = node
+        .subscriber::<FieldDimensions>("field_dimensions")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
+        .cache(1)
+        .build()
+        .await?;
+    let camera_matrix = node
+        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .cache(1)
+        .with_stamp(|wrapper: &TimeWrapper<CameraMatrix>| wrapper.time)
+        .build()
+        .await?;
+    let ground_to_robot = node
+        .subscriber::<TimeWrapper<Option<Isometry3<Ground, Robot>>>>("ground_to_robot")
+        .cache(1)
+        .with_stamp(|wrapper: &TimeWrapper<Option<Isometry3<Ground, Robot>>>| wrapper.time)
+        .build()
+        .await?;
+    let game_controller_state = node
+        .subscriber::<FilteredGameControllerState>("filtered_game_controller_state")
+        .cache(1)
+        .build()
+        .await?;
 
     let motion_command_cache = node
         .subscriber::<MotionCommand>("behavior/motion_command")
@@ -176,7 +206,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let clock = node.clock();
 
     let mut motion_state = MotionState {
-        head_motion,
+        head_motion: HeadMotionState::default(),
+        field_dimensions,
+        camera_matrix,
+        ground_to_robot,
+        game_controller_state,
         walk_inference_client,
         kick_inference_client,
         get_up_inference_client,
@@ -326,6 +360,10 @@ fn prioritize_damping(
 
 struct MotionState {
     head_motion: HeadMotionState,
+    field_dimensions: Cache<FieldDimensions>,
+    camera_matrix: Cache<TimeWrapper<CameraMatrix>>,
+    ground_to_robot: Cache<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
+    game_controller_state: Cache<FilteredGameControllerState>,
     walk_inference_client: ServiceClient<WalkInferenceService>,
     kick_inference_client: ServiceClient<KickInferenceService>,
     get_up_inference_client: ServiceClient<GetUpInferenceService>,
@@ -573,11 +611,25 @@ impl MotionState {
         MotionState: InferGeneric<S>,
         E: Message + for<'a> Deserialize<'a> + Serialize + Display,
     {
+        let now = clock.now();
         let head = self.head_motion.command(
             &head_motion,
             &parameters.head_motion,
             joint_limits,
-            clock.now(),
+            HeadMotionInputs {
+                ground_to_robot: self.ground_to_robot.get_latest().as_deref(),
+                camera_matrix: self
+                    .camera_matrix
+                    .get_latest()
+                    .as_deref()
+                    .map(|camera| &camera.inner),
+                field_width: self.field_dimensions.get_latest().map(|field| field.width),
+                global_field_side: self
+                    .game_controller_state
+                    .get_latest()
+                    .map(|game| game.global_field_side),
+            },
+            now,
         );
         let inference_result = if do_inference {
             InferGeneric::<S>::inference_client(self)

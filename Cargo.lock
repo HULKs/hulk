@@ -6603,6 +6603,7 @@ dependencies = [
  "kinematics",
  "linear_algebra",
  "motion_inference",
+ "projection",
  "ros-z",
  "serde",
  "tracing",
