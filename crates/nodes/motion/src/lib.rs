@@ -9,11 +9,10 @@ use coordinate_systems::Ground;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use head_motion::node::{HEAD_MOTION_SERVICE_TOPIC, HeadMotionService};
+use head_motion::HeadMotionState;
 use kinematics::joints::{
     Joints,
     body::{BodyJoints, LowerBodyJoints, UpperBodyJoints},
-    head::HeadJoints,
 };
 use linear_algebra::{Vector2, vector};
 use motion_inference::{
@@ -29,8 +28,8 @@ use ros_z::{
     context::Context,
     node::Node,
     parameter::NodeParametersExt,
-    pubsub::Publisher,
-    qos::{QosDurability, QosProfile, QosReliability},
+    pubsub::{Publisher, QueueOverflowReporting},
+    qos::{QosDurability, QosHistory, QosProfile, QosReliability},
     service::ServiceClient,
     time::{Clock, Time},
 };
@@ -67,8 +66,8 @@ struct ArmParameters {
 struct Parameters {
     arms: ArmParameters,
     walking: WalkingParameters,
+    head_motion: head_motion::Parameters,
     inference_timeout: Duration,
-    head_motion_timeout: Duration,
     maximum_command_age: Duration,
 }
 
@@ -85,6 +84,13 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     );
 
     let parameters = node.bind_parameter_as::<Parameters>("motion")?;
+    parameters.add_validation_hook(|parameters| {
+        parameters
+            .head_motion
+            .validate()
+            .map_err(|error| format!("head_motion.{error}"))
+    })?;
+    let head_motion = HeadMotionState::new(&node).await?;
 
     let motion_command_cache = node
         .subscriber::<MotionCommand>("behavior/motion_command")
@@ -105,7 +111,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
     let serial_motor_states_sub = node
         .subscriber::<Joints<MotorState>>("inputs/serial_motor_states")
-        .cache(1)
+        .qos(QosProfile {
+            history: QosHistory::from_depth(1),
+            ..Default::default()
+        })
+        .queue_overflow_reporting(QueueOverflowReporting::Silent)
         .build()
         .await?;
 
@@ -146,22 +156,17 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await
         .wrap_err("failed to build get up inference service client")?;
 
-    let head_motion_client = node
-        .service_client::<HeadMotionService>(HEAD_MOTION_SERVICE_TOPIC)
-        .build()
-        .await
-        .wrap_err("failed to build head motion service client")?;
-
     let joint_limits_sub = node
         .subscriber::<JointLimits>("joint_limits")
         .qos(QosProfile {
             durability: QosDurability::TransientLocal,
+            history: QosHistory::from_depth(1),
             ..Default::default()
         })
         .build()
         .await?;
 
-    let joint_limits = joint_limits_sub
+    let mut joint_limits = joint_limits_sub
         .recv()
         .await
         .wrap_err("failed to receive joint limits")?;
@@ -171,7 +176,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let clock = node.clock();
 
     let mut motion_state = MotionState {
-        head_motion_client,
+        head_motion,
         walk_inference_client,
         kick_inference_client,
         get_up_inference_client,
@@ -187,12 +192,43 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut timer = node.create_timer(Duration::from_millis(2));
     let mut cycles_since_last_inference = 0u8;
     let mut walking_velocity_limits = WalkingVelocityLimits::default();
+    let mut arm_positions = None;
 
     loop {
         timer.tick().await;
         let now = clock.now();
 
         let parameters = &parameters.snapshot().typed;
+        // TODO: use try_recv (#3128)
+        if joint_limits_sub.is_ready() {
+            match joint_limits_sub.recv().await {
+                Ok(limits) => match limits.validate() {
+                    Ok(()) => joint_limits = limits,
+                    Err(error) => warn!("Ignoring invalid joint limits update: {error}"),
+                },
+                Err(error) => warn!("Failed to receive joint limits update: {error}"),
+            }
+        }
+        // TODO: use try_recv (#3128)
+        if serial_motor_states_sub.is_ready() {
+            let observation = serial_motor_states_sub
+                .recv_with_metadata()
+                .await
+                .map(|received| {
+                    arm_positions = Some(
+                        received
+                            .message
+                            .upper_body_as_ref()
+                            .map(|motor_state| motor_state.position),
+                    );
+                    (received.message.head, received.source_time)
+                });
+            motion_state.head_motion.observe(
+                observation.map_err(Into::into),
+                &parameters.head_motion,
+                now,
+            );
+        }
         if let Some(limits) = walking_velocity_limits_cache.get_latest()
             && limits.validate().is_ok()
         {
@@ -235,18 +271,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             motion_state.reset_inference,
         );
 
-        let joint_state = serial_motor_states_sub
-            .get_latest()
-            .map(|joints_state| {
-                joints_state
-                    .upper_body_as_ref()
-                    .map(|motor_state| motor_state.position)
-            })
-            .unwrap_or_else(|| {
-                warn!("no serial motor state available, using a fallback. Arms might look wonky.");
+        let current_arms = arm_positions.unwrap_or_else(|| {
+            warn!("no serial motor state available, using a fallback. Arms might look wonky.");
 
-                UpperBodyJoints::default()
-            });
+            UpperBodyJoints::default()
+        });
 
         let mut robot_command = motion_state
             .infer(
@@ -254,7 +283,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 clock,
                 parameters,
                 &joint_limits,
-                joint_state,
+                current_arms,
                 do_inference,
             )
             .await?;
@@ -296,7 +325,7 @@ fn prioritize_damping(
 }
 
 struct MotionState {
-    head_motion_client: ServiceClient<HeadMotionService>,
+    head_motion: HeadMotionState,
     walk_inference_client: ServiceClient<WalkInferenceService>,
     kick_inference_client: ServiceClient<KickInferenceService>,
     get_up_inference_client: ServiceClient<GetUpInferenceService>,
@@ -544,37 +573,21 @@ impl MotionState {
         MotionState: InferGeneric<S>,
         E: Message + for<'a> Deserialize<'a> + Serialize + Display,
     {
-        let (inference_result, head_motion_result) = if do_inference {
-            let inference_fut = InferGeneric::<S>::inference_client(self)
-                .call_with_timeout_async(&command, parameters.inference_timeout);
-            let head_motion_fut = self
-                .head_motion_client
-                .call_with_timeout_async(&head_motion, parameters.head_motion_timeout);
-            tokio::join!(inference_fut, head_motion_fut)
+        let head = self.head_motion.command(
+            &head_motion,
+            &parameters.head_motion,
+            joint_limits,
+            clock.now(),
+        );
+        let inference_result = if do_inference {
+            InferGeneric::<S>::inference_client(self)
+                .call_with_timeout_async(&command, parameters.inference_timeout)
+                .await
         } else {
-            let head_motion_fut = self
-                .head_motion_client
-                .call_with_timeout_async(&head_motion, parameters.head_motion_timeout);
-            (
-                Ok(Ok(self
-                    .last_joints_command
-                    .lower_body_as_ref()
-                    .map(Clone::clone))),
-                head_motion_fut.await,
-            )
-        };
-        let head = match head_motion_result {
-            Ok(Ok(head_joints)) => head_joints,
-            Ok(Err(head_motion_error)) => {
-                error!("Head motion failed, damping head joints: {head_motion_error}");
-
-                HeadJoints::fill(MotorCommand::damping())
-            }
-            Err(ros_z_error) => {
-                error!("Failed to call HeadMotion service, damping head motion! {ros_z_error}");
-
-                HeadJoints::fill(MotorCommand::damping())
-            }
+            Ok(Ok(self
+                .last_joints_command
+                .lower_body_as_ref()
+                .map(Clone::clone)))
         };
         let lower_body_command = match inference_result {
             Ok(Ok(joints_command)) => LowerRobotCommand::Custom {

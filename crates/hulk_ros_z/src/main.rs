@@ -266,7 +266,6 @@ async fn spawn_all(
         hardware_interface::run_boxed(ctx.clone(), booster_session.clone()),
         &motion_handle,
     );
-    join_set.spawn_on(head_motion::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(
         low_state_bridge::run_boxed(ctx.clone(), booster_session.clone()),
         &motion_handle,

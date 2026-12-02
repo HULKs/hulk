@@ -42,9 +42,8 @@ under perception load.
 
 The ROS-Z Booster stack bypasses the legacy `commands_sender` path. Behavior publishes `behavior/motion_command`, and `hardware_interface` owns Booster Zenoh RPC mode changes, walking commands, head rotation, stand-up requests, LED forwarding, and `rt/kick_ball` publishing.
 
-Head motion runs in `crates/nodes/head_motion`.
-The launcher starts its `services/head_motion` service, which accepts a `HeadMotion` request and returns `HeadJoints<MotorCommand>`.
-Connecting the service caller in central motion remains pending.
+The `motion` node calls the `head_motion` library (`crates/head_motion`).
+Head-motion settings are under `head_motion` in `etc/parameters/base/motion.json5`.
 
 `hardware_interface` reads its runtime parameters from `etc/parameters/base/hardware_interface.json5`.
 The removed split ROS-Z nodes no longer consume `commands/high_level_command`, `services/get_robot_mode`, or `command_sender` parameters.

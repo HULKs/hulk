@@ -1,9 +1,9 @@
 //! Head target selection and joint control, independent of ROS interfaces and logging.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use color_eyre::{
-    Result,
+    Report, Result,
     eyre::{ensure, eyre},
 };
 use kinematics::joints::head::HeadJoints;
@@ -21,9 +21,9 @@ use crate::{
     patterns::{ScanKind, ScanState},
 };
 
-pub(crate) struct HeadInputs {
-    pub(crate) parameters: Arc<Parameters>,
-    pub(crate) joint_limits: Arc<JointLimits>,
+pub(crate) struct HeadInputs<'a> {
+    pub(crate) parameters: &'a Parameters,
+    pub(crate) joint_limits: &'a JointLimits,
     pub(crate) geometry: Option<LookAtGeometry>,
     pub(crate) field_width: Option<f32>,
     pub(crate) global_field_side: Option<GlobalFieldSide>,
@@ -90,12 +90,13 @@ impl HeadController {
     pub(crate) fn evaluate(
         &mut self,
         request: &HeadMotion,
-        inputs: &HeadInputs,
+        inputs: &HeadInputs<'_>,
         now: Time,
     ) -> Result<HeadOutput> {
-        let parameters = &inputs.parameters;
+        request.validate().map_err(Report::msg)?;
+        let parameters = inputs.parameters;
         let observation = self.current_observation(now, parameters.maximum_observation_age)?;
-        let joint_limits = &inputs.joint_limits;
+        let joint_limits = inputs.joint_limits;
 
         let mode = mode_for(request, parameters.injected_head_joints.is_some());
         self.prepare_mode(mode, now, parameters.joint_control.reseed_after);
@@ -169,11 +170,11 @@ impl HeadController {
     fn compute_target(
         &mut self,
         request: &HeadMotion,
-        inputs: &HeadInputs,
+        inputs: &HeadInputs<'_>,
         start_position: HeadJoints<f32>,
         now: Time,
     ) -> HeadTarget {
-        let parameters = &inputs.parameters;
+        let parameters = inputs.parameters;
         if let Some(position) = parameters.injected_head_joints {
             return HeadTarget::new(move_to(position, parameters.direct_travel_speed));
         }
