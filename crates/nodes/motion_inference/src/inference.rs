@@ -137,8 +137,10 @@ impl Inference {
     ) -> Result<Box<Joints<MotorCommand>>> {
         self.validate_update(sensor, request, walking_velocity_limits)?;
         self.velocity = velocity;
-        self.activate(now, sensor, request.policy(), joints);
+        // Walk already advanced after its last action; kick advances by elapsed time.
+        // Advance the outgoing policy before switching so neither interval is counted twice.
         let standing = self.advance_gait(now, request);
+        self.activate(now, sensor, request.policy(), joints);
         self.infer(now, sensor, request, standing, joints, trace)
     }
 
@@ -163,9 +165,12 @@ impl Inference {
             if active.policy == policy {
                 return;
             }
-            if matches!(active.policy, Policy::Kick | Policy::SoftKick)
-                && matches!(policy, Policy::Kick | Policy::SoftKick)
-            {
+            if active.policy.is_locomotion() && policy.is_locomotion() {
+                if policy == Policy::Walk {
+                    if let State::Locomotion { walk, .. } = &mut active.state {
+                        walk.set_previous_target(&sensor.last_commanded_position);
+                    }
+                }
                 active.policy = policy;
                 return;
             }
@@ -243,8 +248,7 @@ impl Inference {
 }
 
 enum State {
-    Walk(HulksWalk),
-    Locomotion(Locomotion),
+    Locomotion { walk: HulksWalk, kick: Locomotion },
     GetUp(GetUp),
 }
 
@@ -263,10 +267,10 @@ impl Execution {
         joints: &JointLimits,
     ) -> Self {
         let state = match policy {
-            Policy::Walk => State::Walk(HulksWalk::new()),
-            Policy::Kick | Policy::SoftKick => {
-                State::Locomotion(Locomotion::new(sensor, parameters, joints))
-            }
+            Policy::Walk | Policy::Kick | Policy::SoftKick => State::Locomotion {
+                walk: HulksWalk::new(),
+                kick: Locomotion::new(sensor, parameters, joints),
+            },
             Policy::GetUp => State::GetUp(GetUp::new(sensor, now, parameters)),
         };
         Self {
@@ -277,8 +281,14 @@ impl Execution {
     }
 
     fn advance(&mut self, seconds: f32, standing: bool) {
-        if let State::Locomotion(state) = &mut self.state {
-            state.advance(seconds, standing);
+        if let State::Locomotion { walk, kick } = &mut self.state {
+            if self.policy != Policy::Walk {
+                kick.advance(seconds, standing);
+                walk.set_gait(
+                    kick.phase,
+                    kick.parameters.locomotion.base_frequency + kick.frequency_offset,
+                );
+            }
         }
     }
 
@@ -292,31 +302,40 @@ impl Execution {
         joints: &JointLimits,
     ) -> Vec<f32> {
         match &mut self.state {
-            State::Walk(state) => {
-                let InferenceCommand::Walk(command) = request else {
-                    unreachable!("walk execution requires a walking command");
-                };
-                state.observe(sensor, command);
-                state.to_tensor().to_vec()
-            }
-            State::Locomotion(state) => match request {
-                InferenceCommand::Kick(KickCommand { soft, request }) => {
-                    let ball_positions = state.record_kick_sample(sensor, request, joints);
-                    kick::Observation::new(
-                        state,
-                        sensor,
-                        &velocity.walking,
-                        standing,
-                        request,
-                        soft,
-                        ball_positions,
-                        joints,
-                    )
-                    .to_tensor()
-                    .to_vec()
+            State::Locomotion { walk, kick } => {
+                kick.previous_target = sensor.last_commanded_position;
+                match request {
+                    InferenceCommand::Walk(command) => {
+                        kick.record_walk_sample(sensor, joints);
+                        walk.observe(sensor, command);
+                        walk.to_tensor().to_vec()
+                    }
+                    InferenceCommand::Kick(KickCommand { soft, request }) => {
+                        // No walking velocity is requested while kicking. Keep recent sensor
+                        // history and re-encode actual targets, not the kick policy's actions.
+                        walk.set_previous_target(&sensor.last_commanded_position);
+                        walk.set_gait(
+                            kick.phase,
+                            kick.parameters.locomotion.base_frequency + kick.frequency_offset,
+                        );
+                        walk.observe(sensor, WalkCommand::stand());
+                        let ball_positions = kick.record_kick_sample(sensor, request, joints);
+                        kick::Observation::new(
+                            kick,
+                            sensor,
+                            &velocity.walking,
+                            standing,
+                            request,
+                            soft,
+                            ball_positions,
+                            joints,
+                        )
+                        .to_tensor()
+                        .to_vec()
+                    }
+                    _ => unreachable!("locomotion execution requires a locomotion command"),
                 }
-                _ => unreachable!("locomotion execution requires a kick command"),
-            },
+            }
             State::GetUp(state) => {
                 GetUpObservation::new(state, sensor, &velocity.get_up, now, joints)
                     .to_tensor()
@@ -327,18 +346,27 @@ impl Execution {
 
     fn decode(&mut self, sensor: &SensorFrame, actions: &[f32]) -> Result<Joints<MotorCommand>> {
         Ok(match &mut self.state {
-            State::Walk(state) => state.decode(
-                actions
-                    .try_into()
-                    .wrap_err("invalid walking action count")?,
-            ),
-            State::Locomotion(state) => state.decode(
-                self.policy,
-                actions
-                    .try_into()
-                    .wrap_err("invalid locomotion action count")?,
-                sensor,
-            ),
+            State::Locomotion { walk, kick } => {
+                if self.policy == Policy::Walk {
+                    let commands = walk.decode(
+                        actions
+                            .try_into()
+                            .wrap_err("invalid walking action count")?,
+                    );
+                    kick.phase = walk.phase;
+                    kick.frequency_offset =
+                        walk.frequency - kick.parameters.locomotion.base_frequency;
+                    commands
+                } else {
+                    kick.decode(
+                        self.policy,
+                        actions
+                            .try_into()
+                            .wrap_err("invalid locomotion action count")?,
+                        sensor,
+                    )
+                }
+            }
             State::GetUp(state) => {
                 state.decode(actions.try_into().wrap_err("invalid get-up action count")?)
             }

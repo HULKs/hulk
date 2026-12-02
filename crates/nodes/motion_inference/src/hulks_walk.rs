@@ -33,8 +33,8 @@ const KD: [f32; 22] = [
 pub(crate) struct HulksWalk {
     history: VecDeque<[f32; FRAME_SIZE]>,
     previous_action: [f32; OUTPUT_SIZE],
-    phase: f32,
-    frequency: f32,
+    pub(crate) phase: f32,
+    pub(crate) frequency: f32,
     moving: bool,
 }
 
@@ -47,6 +47,20 @@ impl HulksWalk {
             frequency: 2.0,
             moving: false,
         }
+    }
+
+    pub(crate) fn set_previous_target(&mut self, target: &Joints<f32>) {
+        for (index, position) in target.into_iter().skip(2).enumerate() {
+            self.previous_action[index] =
+                (position - DEFAULT_POSITION[index + 2]) / ACTION_SCALE[index + 2];
+        }
+    }
+
+    pub(crate) fn set_gait(&mut self, phase: f32, frequency: f32) {
+        // Both policies encode full cycles as [cos, sin]; keep their clock continuous.
+        self.phase = phase;
+        self.frequency = frequency;
+        self.previous_action[20] = frequency - 1.5;
     }
 
     pub(crate) fn observe(&mut self, sensor: &SensorFrame, command: WalkCommand) {

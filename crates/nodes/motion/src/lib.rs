@@ -304,7 +304,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             && policy != motion_state.inference.applied
             && (policy == Some(Policy::Walk)
                 || motion_state.inference.applied == Some(Policy::Walk));
-        motion_state.inference.reset |= walking_transition;
         let do_inference = motion_plan.should_run_inference(
             &mut cycles_since_last_inference,
             motion_state.inference.reset,
