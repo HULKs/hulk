@@ -1,4 +1,4 @@
-{ lib, _cuda, cudaPackages_13_2, nativeCuda, callPackage, patchelf }:
+{ lib, _cuda, cudaPackages_13_2, nativeCuda, callPackage }:
 let
   cudaCompat = callPackage ../cuda-compat-orin/package.nix { };
   cuda = (cudaPackages_13_2.override {
@@ -11,11 +11,18 @@ let
     cuda_nvcc = nativeCuda.cuda_nvcc.override {
       inherit (final) setupCudaHook;
     };
-    cudnn-frontend = previous.cudnn-frontend.override {
+    cudnn-frontend = (previous.cudnn-frontend.override {
       cuda_nvcc = final.cuda_nvcc;
       withSamples = false;
       withTests = false;
-    };
+    }).overrideAttrs (previousAttrs: {
+      # Keep the semicolon-separated CUDA includes out of the installed CMake target.
+      postPatch = previousAttrs.postPatch + ''
+        substituteInPlace CMakeLists.txt \
+          --replace-fail '$<BUILD_INTERFACE:''${CUDAToolkit_INCLUDE_DIRS}>' \
+                         '"$<BUILD_INTERFACE:''${CUDAToolkit_INCLUDE_DIRS}>"'
+      '';
+    });
   });
 in
 (cuda.pkgs.onnxruntime.override {
@@ -25,7 +32,6 @@ in
   openvinoSupport = false;
   ncclSupport = false;
 }).overrideAttrs (previous: {
-  nativeBuildInputs = previous.nativeBuildInputs ++ [ patchelf ];
   buildInputs = previous.buildInputs ++ [ cuda.tensorrt ];
   cmakeFlags = previous.cmakeFlags ++ [
     (lib.cmakeFeature "CMAKE_CUDA_ARCHITECTURES" "87-real")
