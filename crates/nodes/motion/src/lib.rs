@@ -233,7 +233,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let now = clock.now();
 
         let parameters = &parameters.snapshot().typed;
-        // TODO: use try_recv (#3128)
         if joint_limits_sub.is_ready() {
             match joint_limits_sub.recv().await {
                 Ok(limits) => match limits.validate() {
@@ -243,7 +242,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 Err(error) => warn!("Failed to receive joint limits update: {error}"),
             }
         }
-        // TODO: use try_recv (#3128)
         if serial_motor_states_sub.is_ready() {
             let observation = serial_motor_states_sub
                 .recv_with_metadata()
