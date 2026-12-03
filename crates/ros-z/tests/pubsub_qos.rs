@@ -5,6 +5,7 @@ use std::{num::NonZeroUsize, time::Duration};
 use ros_z::{
     context::ContextBuilder,
     qos::{QosDurability, QosHistory, QosProfile, QosReliability},
+    time::Time,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -493,7 +494,10 @@ mod tests {
         };
 
         let publisher = pub_node.publisher::<String>(topic).qos(qos).build().await?;
-        publisher.publish(&"cached".into()).await?;
+        let source_time = Time::from_nanos(123_456_789);
+        publisher
+            .publish_with_source_time(&"cached".into(), source_time)
+            .await?;
 
         let cache = cache_node
             .subscriber::<String>(topic)
@@ -504,8 +508,8 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(stamp) = cache.latest_stamp() {
-                    let message = cache.get_before(stamp).expect("stamp came from cache");
+                if let Some((stamp, message)) = cache.get_latest_with_stamp() {
+                    assert_eq!(stamp, source_time);
                     assert_eq!(message.as_str(), "cached");
                     break;
                 }
