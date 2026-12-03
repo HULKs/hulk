@@ -8,7 +8,7 @@ use hsl_network_messages::GameControllerStateMessage;
 use ros_z::{prelude::*, time::Time};
 use types::{
     field_dimensions::GlobalFieldSide, game_controller_state::GameControllerState,
-    messages::IncomingMessage, time_wrapper::TimeWrapper,
+    messages::IncomingMessage,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Message)]
@@ -27,7 +27,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
     let parameters = node.bind_parameter_as::<Parameters>("game_controller_filter")?;
     let network_message_sub = node
-        .subscriber::<TimeWrapper<IncomingMessage>>("filtered_message")
+        .subscriber::<IncomingMessage>("filtered_message")
         .build()
         .await?;
     let last_contact_pub = node
@@ -49,12 +49,10 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let parameters_snapshot = parameters.snapshot();
         let parameters = parameters_snapshot.typed();
 
-        let network_message = network_message_sub.recv().await?;
+        let network_message = network_message_sub.recv_with_metadata().await?;
 
-        let TimeWrapper {
-            time,
-            inner: IncomingMessage::GameController(source_address, message),
-        } = network_message
+        let time = network_message.source_time;
+        let IncomingMessage::GameController(source_address, message) = network_message.message
         else {
             continue;
         };
