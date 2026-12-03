@@ -1,9 +1,12 @@
-use std::{num::NonZeroUsize, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use ros_z::{
     Message,
+    attachment::Attachment,
+    cache::Cache,
     context::ContextBuilder,
     entity::{EndpointEntity, EndpointKind, SchemaHash, TypeInfo},
+    error::WireError,
     message::{SerdeCdrCodec, WireEncoder},
     qos::{QosDurability, QosHistory, QosProfile, QosReliability},
     schema::SchemaBuilder,
@@ -851,4 +854,143 @@ async fn test_vec_u8_pubsub() {
 
     publisher_handle.await.expect("Publisher task panicked");
     subscriber_handle.await.expect("Subscriber task panicked");
+}
+
+async fn wait_for_cached_message<T>(cache: &Cache<T>) -> (Time, Arc<T>) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(entry) = cache.get_latest_with_stamp() {
+                return entry;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cache should receive a valid sample")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_source_time_indexes_cache_with_and_without_transport_time() -> ros_z::Result<()> {
+    for enabled in [true, false] {
+        // Isolated contexts already use native Zenoh config. Override its timestamping default.
+        let context = ContextBuilder::isolated_for_test()
+            .with_json("timestamping/enabled", enabled)
+            .build()
+            .await?;
+        let node = context.create_node("explicit_source_time").build().await?;
+        let topic = "/explicit_source_time_topic";
+        let publisher = node.publisher::<TestMessage>(topic).build().await?;
+        let subscriber = node.subscriber::<TestMessage>(topic).build().await?;
+        let cache = node
+            .subscriber::<TestMessage>(topic)
+            .cache(1)
+            .build()
+            .await?;
+
+        let message = TestMessage {
+            data: vec![4, 5, 6],
+            counter: 42,
+        };
+        let source_time = Time::from_nanos(123_456_789);
+        publisher.publish(source_time, &message).await?;
+
+        let received =
+            tokio::time::timeout(Duration::from_secs(2), subscriber.recv_with_metadata())
+                .await
+                .expect("receive should not time out")?;
+        assert_eq!(received.message, message);
+        assert_eq!(received.source_time, source_time);
+        assert_eq!(received.transport_time.is_some(), enabled);
+        assert_ne!(received.transport_time, Some(source_time));
+
+        let (stamp, cached) = wait_for_cached_message(&cache).await;
+        assert_eq!(stamp, source_time);
+        assert_eq!(*cached, message);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_receive_rejects_invalid_samples_and_caches_continue() -> ros_z::Result<()> {
+    let context = test_context().await?;
+    let node = context.create_node("invalid_samples").build().await?;
+    let topic = "/invalid_samples";
+    let subscriber = node.subscriber::<TestMessage>(topic).build().await?;
+    let publisher = node.publisher::<TestMessage>(topic).build().await?;
+    let source_cache = node
+        .subscriber::<TestMessage>(topic)
+        .cache(8)
+        .build()
+        .await?;
+    let extractor_cache = node
+        .subscriber::<TestMessage>(topic)
+        .cache(8)
+        .with_stamp(|message| Time::from_nanos(message.counter as i64))
+        .build()
+        .await?;
+
+    let key_expr = topic_key_expr_for::<TestMessage>(&node, topic);
+    let payload = SerdeCdrCodec::<TestMessage>::serialize(&TestMessage {
+        data: vec![1, 2, 3],
+        counter: 99,
+    })
+    .unwrap();
+    let attachment = zenoh::bytes::ZBytes::from(Attachment::with_source_time(
+        0,
+        ros_z::EndpointGlobalId::from([1; ros_z::ENDPOINT_GLOBAL_ID_SIZE]),
+        Time::from_nanos(88),
+    ));
+    let session = node.session();
+    session.put(&key_expr, payload.clone()).await.unwrap();
+    session
+        .put(&key_expr, payload)
+        .attachment(vec![0_u8])
+        .await
+        .unwrap();
+    session
+        .put(&key_expr, Vec::<u8>::new())
+        .attachment(attachment)
+        .await
+        .unwrap();
+
+    let message = TestMessage {
+        data: vec![4, 5, 6],
+        counter: 42,
+    };
+    let source_time = Time::from_nanos(77);
+    publisher.publish(source_time, &message).await?;
+
+    let mut errors = Vec::new();
+    for _ in 0..3 {
+        let error = tokio::time::timeout(Duration::from_secs(2), subscriber.recv_with_metadata())
+            .await
+            .expect("receive should not time out")
+            .expect_err("typed receive should reject invalid samples");
+        let ros_z::Error::Wire(error) = error else {
+            panic!("expected wire error, got {error:?}");
+        };
+        errors.push(*error);
+    }
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [
+                WireError::MissingSampleAttachment,
+                WireError::SampleAttachmentDecode { .. },
+                WireError::Decode { .. },
+            ]
+        ),
+        "unexpected wire errors: {errors:?}"
+    );
+
+    for (cache, expected_stamp) in [
+        (&source_cache, source_time),
+        (&extractor_cache, Time::from_nanos(message.counter as i64)),
+    ] {
+        let (stamp, cached) = wait_for_cached_message(cache).await;
+        assert_eq!(stamp, expected_stamp);
+        assert_eq!(*cached, message);
+        assert_eq!(cache.len(), 1);
+    }
+    Ok(())
 }
