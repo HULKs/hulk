@@ -14,8 +14,7 @@ use ort::{
     },
     value::{PrimitiveTensorElementType, TensorRef},
 };
-use ros2::sensor_msgs::image::Image;
-use types::stereo_image_pair::StereoImagePair;
+use types::nv12_image::Nv12Image;
 
 pub const NUM_KEYPOINTS: usize = 512;
 const DESCRIPTOR_DIMENSION: usize = 64;
@@ -107,13 +106,16 @@ impl FeatureExtractor {
 
     pub fn extract<'a>(
         &'a mut self,
-        current: &StereoImagePair,
+        left: &Nv12Image,
+        right: &Nv12Image,
         previous: &PreviousFeatureState,
     ) -> Result<FeatureOutput<'a>> {
-        check_stereo_pair_support(current)?;
+        check_image_support(left)?;
+        check_image_support(right)?;
+        ensure_same_shape(left, right, "left", "right")?;
 
-        let current_left = image_tensor(&current.left)?;
-        let current_right = image_tensor(&current.right)?;
+        let current_left = image_tensor(left)?;
+        let current_right = image_tensor(right)?;
         let previous_left_keypoints = previous.keypoints_tensor()?;
         let previous_left_descriptors = previous.descriptors_tensor()?;
         let previous_left_valid = previous.valid_tensor()?;
@@ -323,7 +325,7 @@ impl<From, To> Matches<'_, From, To> {
     }
 }
 
-fn image_tensor(image: &Image) -> Result<TensorRef<'_, u8>> {
+fn image_tensor(image: &Nv12Image) -> Result<TensorRef<'_, u8>> {
     TensorRef::from_array_view((
         [image.height as usize / 2, image.width as usize / 2, 6],
         image.data.as_ref(),
@@ -331,17 +333,7 @@ fn image_tensor(image: &Image) -> Result<TensorRef<'_, u8>> {
     .map_err(Into::into)
 }
 
-fn check_stereo_pair_support(stereo: &StereoImagePair) -> Result<()> {
-    check_image_support(&stereo.left)?;
-    check_image_support(&stereo.right)?;
-    ensure_same_shape(&stereo.left, &stereo.right, "left", "right")
-}
-
-fn check_image_support(image: &Image) -> Result<()> {
-    if image.encoding != "nv12" {
-        bail!("unsupported encoding: {}", image.encoding);
-    }
-
+fn check_image_support(image: &Nv12Image) -> Result<()> {
     let height = image.height as usize;
     let width = image.width as usize;
 
@@ -360,7 +352,12 @@ fn check_image_support(image: &Image) -> Result<()> {
     Ok(())
 }
 
-fn ensure_same_shape(left: &Image, right: &Image, left_name: &str, right_name: &str) -> Result<()> {
+fn ensure_same_shape(
+    left: &Nv12Image,
+    right: &Nv12Image,
+    left_name: &str,
+    right_name: &str,
+) -> Result<()> {
     if left.height != right.height
         || left.width != right.width
         || left.data.len() != right.data.len()

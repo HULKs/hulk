@@ -9,7 +9,7 @@ use crate::{
 
 use coordinate_systems::Camera;
 use linear_algebra::{Point3, point};
-use types::{stereo_camera_info::StereoCameraInfo, stereo_image_pair::StereoImagePair};
+use types::{nv12_image::Nv12Image, stereo_camera_info::StereoCameraInfo};
 
 use color_eyre::{Result, eyre::Report};
 use nalgebra as na;
@@ -52,7 +52,8 @@ impl VisualOdometryPipeline {
     /// not have enough valid correspondences.
     pub fn process(
         &mut self,
-        stereo_image_pair: &StereoImagePair,
+        left: &Nv12Image,
+        right: &Nv12Image,
         parameters: &StereoVisualOdometryPoseEstimationParameters,
     ) -> Result<Option<na::Isometry3<f32>>> {
         parameters.validate().map_err(Report::msg)?;
@@ -60,7 +61,7 @@ impl VisualOdometryPipeline {
         let odometry = {
             let features = self
                 .feature_extractor
-                .extract(stereo_image_pair, &self.previous_features)?;
+                .extract(left, right, &self.previous_features)?;
             let current_left = features.current_left()?;
             let current_right = features.current_right()?;
             let stereo_matches = features.stereo_matches()?;
