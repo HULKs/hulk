@@ -163,7 +163,8 @@ impl QueueDropContext {
 
 // Admission to the local queue, after any transient-local replay coordination.
 #[tracing::instrument(name = "enqueue_sample", level = "trace", skip_all, fields(
-    publication_id = trace_publication_id(&sample), subscriber_id = %context.subscriber_id,
+    publication_id = publication_id_from_sample(&sample).map(tracing::field::display),
+    subscriber_id = %context.subscriber_id,
     topic = %context.topic, node_name = %context.node_name, node_namespace = %context.node_namespace,
     queue_capacity = context.queue_capacity,
 ))]
@@ -178,7 +179,8 @@ fn record_queue_push(
     };
     // The containing enqueue span describes the incoming sample, not the victim.
     tracing::trace!(name: "discarded", parent: None,
-        publication_id = trace_publication_id(&victim), subscriber_id = %context.subscriber_id,
+        publication_id = publication_id_from_sample(&victim).map(tracing::field::display),
+        subscriber_id = %context.subscriber_id,
         topic = %context.topic, node_name = %context.node_name, node_namespace = %context.node_namespace,
         reason = "queue_overflow", queue_capacity = context.queue_capacity,
     );
@@ -217,24 +219,17 @@ fn record_queue_push(
     }
 }
 
-// Only call inside a tracing field: raw samples need not have a ROS-Z attachment.
-fn trace_publication_id(sample: &Sample) -> Option<impl tracing::field::Value> {
-    // The `log` fallback can evaluate span fields even without a dispatcher.
-    if tracing::level_filters::LevelFilter::current() < tracing::Level::TRACE {
-        return None;
-    }
-    publication_id_from_sample(sample).map(tracing::field::display)
-}
-
 pub(super) fn trace_dequeue(id: EndpointGlobalId, entity: &EndpointEntity, sample: &Sample) {
     tracing::trace!(name: "dequeue",
-        publication_id = trace_publication_id(sample), subscriber_id = %id,
+        publication_id = publication_id_from_sample(sample).map(tracing::field::display),
+        subscriber_id = %id,
         topic = %entity.topic, node_name = %entity.node.name, node_namespace = %entity.node.namespace,
     );
 }
 
 #[tracing::instrument(level = "trace", skip_all, fields(
-    publication_id = trace_publication_id(sample), subscriber_id = %id,
+    publication_id = publication_id_from_sample(sample).map(tracing::field::display),
+    subscriber_id = %id,
     topic = %entity.topic, node_name = %entity.node.name, node_namespace = %entity.node.namespace,
 ), err(level = "trace"))]
 fn process_sample<T>(
