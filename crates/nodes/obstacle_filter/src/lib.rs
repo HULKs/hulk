@@ -124,7 +124,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
     let mut detections = node
         .create_future_map_builder()
-        .create_future_subscriber::<TimeWrapper<Vec<Object<RobocupObjectLabel>>>>(
+        .create_future_subscriber::<Vec<Object<RobocupObjectLabel>>>(
             "detected_objects",
             Duration::from_millis(50),
         )
@@ -152,9 +152,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     };
                     let mut outputs = Vec::new();
                     for (detection_time, (detected_objects,)) in item.persistent {
-                        let detected_objects = detected_objects
-                            .map(|detected_objects| detected_objects.inner)
-                            .unwrap_or_default();
+                        let detected_objects = detected_objects.unwrap_or_default();
                         let camera_matrix = camera_matrix_cache.get_nearest(detection_time);
                         let current_odometry_to_last_odometry =
                             current_odometry_to_last_odometry_cache.get_nearest(detection_time);

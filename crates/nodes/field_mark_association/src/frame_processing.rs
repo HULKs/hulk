@@ -26,7 +26,7 @@ use crate::{
 
 const MAX_CAMERA_MATRIX_TIME_DISTANCE: Duration = Duration::from_millis(100);
 
-type DetectedObjects = TimeWrapper<Vec<Object<RobocupObjectLabel>>>;
+type DetectedObjects = Vec<Object<RobocupObjectLabel>>;
 type DetectedObjectsItem<'a> = FutureItem<'a, (Option<DetectedObjects>,)>;
 
 pub(crate) struct DetectionProcessingContext<'a> {
@@ -123,7 +123,7 @@ fn prepare_detection_frame(
 
     Some(PreparedDetectionFrame {
         image_time,
-        objects: objects.map(|item| item.inner).unwrap_or_default(),
+        objects: objects.unwrap_or_default(),
         robot_to_camera: robot_to_camera(&camera_matrix),
         camera_matrix,
         field_dimensions: *field_dimensions.as_ref(),

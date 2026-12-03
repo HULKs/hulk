@@ -17,7 +17,6 @@ use types::{
     bounding_box::BoundingBox,
     object_detection::{LabelIndex, NUMBER_OF_VALUES_PER_OBJECT, Object, RobocupObjectLabel},
     parameters::DetectionParameters,
-    time_wrapper::TimeWrapper,
 };
 
 pub const NUMBER_OF_DETECTIONS: usize = 300;
@@ -90,7 +89,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let detected_objects_pub = node
-        .announcing_publisher::<TimeWrapper<Vec<Object<RobocupObjectLabel>>>>("detected_objects")
+        .announcing_publisher::<Vec<Object<RobocupObjectLabel>>>("detected_objects")
         .await?;
 
     let initial_parameters_snapshot = node_parameters.snapshot();
@@ -122,7 +121,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             .wait_for(|parameters| parameters.typed().enable)
             .await?;
 
-        let image = image_sub.recv().await?;
+        let received = image_sub.recv_with_metadata().await?;
 
         let parameter_snapshot = node_parameters.snapshot();
         let parameters = parameter_snapshot.typed();
@@ -130,8 +129,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             continue;
         }
 
-        let image_time = image.header.stamp.into();
-        let detected_objects_pending = detected_objects_pub.announce(image_time).await?;
+        let detected_objects_pending = detected_objects_pub.announce(received.source_time).await?;
+        let image = received.message;
 
         check_image(&image)?;
 
@@ -184,10 +183,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             .await?;
 
         detected_objects_pending
-            .publish(&TimeWrapper {
-                time: image_time,
-                inner: output.detected_objects,
-            })
+            .publish(&output.detected_objects)
             .await?;
     }
 }
