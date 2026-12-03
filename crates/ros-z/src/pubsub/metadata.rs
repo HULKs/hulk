@@ -3,7 +3,8 @@ use std::{fmt::Display, ops::Deref};
 use zenoh::sample::Sample;
 
 use crate::attachment::{Attachment, EndpointGlobalId};
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::message::WireDecoder;
 use crate::time::Time;
 
 /// A deserialized message together with the transport and source timestamps seen
@@ -65,6 +66,16 @@ pub(super) fn publication_id_from_sample(sample: &Sample) -> Option<PublicationI
 }
 
 impl<T> Received<T> {
+    pub(crate) fn decode_sample<C>(sample: &Sample) -> Result<Self>
+    where
+        C: for<'a> WireDecoder<Input<'a> = &'a [u8], Output = T>,
+    {
+        let payload = sample.payload().to_bytes();
+        let message = C::deserialize(&payload)
+            .map_err(|source| Error::decode(std::any::type_name::<T>(), source))?;
+        Self::try_from_sample(sample, message)
+    }
+
     /// Decode the required publication metadata without decoding the payload.
     pub fn try_from_sample(sample: &Sample, message: T) -> Result<Self> {
         let transport_time = sample
