@@ -55,10 +55,6 @@ pub enum Error {
         reason: &'static str,
     },
 
-    /// Shared-memory setup or buffer conversion failed.
-    #[error(transparent)]
-    Shm(#[from] ShmError),
-
     /// Dynamic message, schema, or discovery operation failed.
     #[error(transparent)]
     Dynamic(Box<crate::dynamic::DynamicError>),
@@ -251,34 +247,6 @@ pub enum ServiceCallError {
     #[error("service call to '{service}' received an error reply")]
     Reply {
         service: String,
-        #[source]
-        source: zenoh::Error,
-    },
-}
-
-/// Errors produced while using Zenoh shared-memory transport support.
-#[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
-pub enum ShmError {
-    /// Shared-memory provider creation failed.
-    #[error("failed to create shared-memory provider with size {size} bytes")]
-    Provider {
-        size: usize,
-        #[source]
-        source: zenoh::Error,
-    },
-
-    /// Shared-memory buffer allocation failed.
-    #[error("failed to allocate shared-memory buffer with capacity {capacity} bytes")]
-    Allocation {
-        capacity: usize,
-        #[source]
-        source: zenoh::Error,
-    },
-
-    /// Shared-memory buffer could not be converted into a Zenoh buffer.
-    #[error("failed to convert shared-memory buffer into ZBuf")]
-    IntoZbuf {
         #[source]
         source: zenoh::Error,
     },

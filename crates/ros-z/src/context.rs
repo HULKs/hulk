@@ -9,15 +9,8 @@ use tracing::debug;
 use zenoh::{Session, Wait};
 
 use crate::{
-    Result,
-    entity::normalize_node_namespace,
-    error::ConfigError,
-    graph::Graph,
-    node::NodeBuilder,
-    session_config,
-    shm::{DEFAULT_SHM_POOL_SIZE, ShmConfig, ShmProviderBuilder},
-    time::Clock,
-    topic_name::validate_namespace,
+    Result, entity::normalize_node_namespace, error::ConfigError, graph::Graph, node::NodeBuilder,
+    session_config, time::Clock, topic_name::validate_namespace,
 };
 
 #[derive(Debug, Default)]
@@ -46,7 +39,6 @@ pub struct ContextBuilder {
     config_file: Option<PathBuf>,
     config_overrides: Vec<(String, serde_json::Value)>,
     enable_logging: bool,
-    shm_config: Option<Arc<ShmConfig>>,
     clock: Option<Clock>,
     runtime_parameter_inputs: RuntimeParameterInputs,
 }
@@ -244,104 +236,6 @@ impl ContextBuilder {
         self
     }
 
-    /// Enable SHM with default pool size (10MB) and threshold (512 bytes).
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_shm_enabled()?
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_shm_enabled(self) -> Result<Self> {
-        let provider = Arc::new(ShmProviderBuilder::new(DEFAULT_SHM_POOL_SIZE).build()?);
-        Ok(ContextBuilder::with_shm_config(
-            self,
-            ShmConfig::new(provider),
-        ))
-    }
-
-    /// Enable SHM with custom pool size.
-    ///
-    /// # Arguments
-    /// * `size_bytes` - Pool size in bytes
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_shm_pool_size(100 * 1024 * 1024)?  // 100MB
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_shm_pool_size(self, size_bytes: usize) -> Result<Self> {
-        let provider = Arc::new(ShmProviderBuilder::new(size_bytes).build()?);
-        Ok(ContextBuilder::with_shm_config(
-            self,
-            ShmConfig::new(provider),
-        ))
-    }
-
-    /// Set custom SHM configuration.
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::context::ContextBuilder;
-    /// use ros_z::shm::{ShmConfig, ShmProviderBuilder};
-    /// use std::sync::Arc;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let provider = Arc::new(ShmProviderBuilder::new(50 * 1024 * 1024).build()?);
-    /// let config = ShmConfig::new(provider).with_threshold(10_000);
-    ///
-    /// let context = ContextBuilder::default()
-    ///     .with_shm_config(config)
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_shm_config(mut self, config: ShmConfig) -> Self {
-        self.shm_config = Some(Arc::new(config));
-        self
-    }
-
-    /// Set SHM threshold (minimum message size for SHM).
-    ///
-    /// Only effective if SHM has been enabled via `with_shm_enabled()` or similar.
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_shm_enabled()?
-    ///     .with_shm_threshold(50_000)  // 50KB threshold
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_shm_threshold(mut self, threshold: usize) -> Self {
-        if let Some(ref mut config) = self.shm_config {
-            // Need to modify Arc content - make it unique or clone
-            let mut new_config = (**config).clone();
-            new_config = new_config.with_threshold(threshold);
-            self.shm_config = Some(Arc::new(new_config));
-        }
-        self
-    }
-
     #[tracing::instrument(name = "ctx_build", skip(self))]
     pub async fn build(self) -> Result<Context> {
         let namespace = resolve_namespace(self.namespace, env::var("ROS_Z_NAMESPACE"))?;
@@ -369,7 +263,6 @@ impl ContextBuilder {
             counter: Arc::new(GlobalCounter::default()),
             namespace,
             graph,
-            shm_config: self.shm_config,
             clock: self.clock.unwrap_or_default(),
             runtime_parameter_inputs: self.runtime_parameter_inputs,
         })
@@ -414,7 +307,6 @@ pub struct Context {
     counter: Arc<GlobalCounter>,
     namespace: String,
     graph: Arc<Graph>,
-    pub(crate) shm_config: Option<Arc<ShmConfig>>,
     pub(crate) clock: Clock,
     runtime_parameter_inputs: RuntimeParameterInputs,
 }
@@ -437,7 +329,6 @@ impl Context {
             session: self.session.clone(),
             counter: self.counter.clone(),
             graph: self.graph.clone(),
-            shm_config: self.shm_config.clone(),
             clock: self.clock.clone(),
             runtime_parameter_inputs: self.runtime_parameter_inputs.clone(),
             enable_schema_service: true,

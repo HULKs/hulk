@@ -13,7 +13,6 @@ pub(super) async fn open_booster_session() -> Result<Session> {
                 gossip: { enabled: false },
             },
             open: { return_conditions: { connect_scouted: false } },
-            transport: { shared_memory: { enabled: false } },
         }"#,
     )
     .map_err(|error| eyre!("invalid Booster Zenoh config: {error}"))?;

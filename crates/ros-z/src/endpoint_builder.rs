@@ -15,7 +15,6 @@ use crate::{
     graph::Graph,
     message::{Message, Service, validated_type_info_for_schema},
     qos::QosProfile,
-    shm::ShmConfig,
     time::Clock,
 };
 
@@ -26,7 +25,6 @@ pub(crate) struct EndpointBuilderContext {
     pub(crate) counter: Arc<GlobalCounter>,
     pub(crate) node: NodeEntity,
     pub(crate) clock: Clock,
-    pub(crate) shm_config: Option<Arc<ShmConfig>>,
     schema_registrar: Option<SchemaRegistrar>,
 }
 
@@ -45,7 +43,6 @@ impl EndpointBuilderContext {
         counter: Arc<GlobalCounter>,
         node: NodeEntity,
         clock: Clock,
-        shm_config: Option<Arc<ShmConfig>>,
         schema_registrar: Option<SchemaRegistrar>,
     ) -> Self {
         Self {
@@ -54,7 +51,6 @@ impl EndpointBuilderContext {
             counter,
             node,
             clock,
-            shm_config,
             schema_registrar,
         }
     }

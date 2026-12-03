@@ -20,7 +20,6 @@ use crate::message::WireEncoder;
 use crate::pubsub::metadata::PublicationId;
 use crate::pubsub::replay::{self, RetainedSample, TransientLocalCache};
 use crate::qos::QosProfile;
-use crate::shm::ShmConfig;
 use crate::time::{Clock, Time};
 use crate::topic_name;
 use ros_z_protocol::qos::{QosDurability, QosHistory, QosReliability};
@@ -50,7 +49,6 @@ pub struct Publisher<T, C: WireEncoder = <T as crate::Message>::Codec> {
     inner: zenoh::pubsub::Publisher<'static>,
     _lv_token: LivelinessToken,
     clock: Clock,
-    shm_config: Option<Arc<ShmConfig>>,
     /// Schema for dynamic message publishing.
     dyn_schema: Option<Schema>,
     /// Cached Zenoh CDR encoding for all published messages.
@@ -94,7 +92,6 @@ struct PreparedPublisherBuild {
     session: Session,
     graph: Arc<Graph>,
     clock: Clock,
-    shm_config: Option<Arc<ShmConfig>>,
     entity: EndpointEntity,
     key_expr: zenoh::key_expr::KeyExpr<'static>,
     topic_key_expr: ros_z_protocol::entity::TopicKE,
@@ -211,7 +208,6 @@ pub struct PublisherBuilder<T, C = <T as crate::Message>::Codec> {
     pub(crate) topic: String,
     pub(crate) type_source: MessageEndpointType,
     pub(crate) qos: ros_z_protocol::qos::QosProfile,
-    pub(crate) shm_config: Option<Arc<ShmConfig>>,
     pub(crate) _phantom_data: PhantomData<(T, C)>,
 }
 
@@ -221,71 +217,17 @@ impl<T, C> PublisherBuilder<T, C> {
         topic: String,
         type_source: MessageEndpointType,
     ) -> Self {
-        let shm_config = context.shm_config.clone();
         Self {
             context,
             topic,
             type_source,
             qos: crate::endpoint_builder::default_protocol_qos(),
-            shm_config,
             _phantom_data: Default::default(),
         }
     }
 
     pub fn qos(mut self, qos: QosProfile) -> Self {
         self.qos = qos.to_protocol_qos();
-        self
-    }
-
-    /// Override SHM configuration for this publisher only.
-    ///
-    /// This overrides any SHM configuration inherited from the node or context.
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::shm::{ShmConfig, ShmProviderBuilder};
-    /// use std::sync::Arc;
-    ///
-    /// # #[tokio::main]
-    /// # async fn main() -> ros_z::Result<()> {
-    /// # let context = ros_z::context::ContextBuilder::default().build().await?;
-    /// # let node = context.create_node("test").build().await?;
-    /// let provider = Arc::new(ShmProviderBuilder::new(20 * 1024 * 1024).build()?);
-    /// let config = ShmConfig::new(provider).with_threshold(5_000);
-    ///
-    /// let publisher = node.publisher::<String>("topic")
-    ///     .shm_config(config)
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn shm_config(mut self, config: ShmConfig) -> Self {
-        self.shm_config = Some(Arc::new(config));
-        self
-    }
-
-    /// Disable SHM for this publisher.
-    ///
-    /// Even if SHM is enabled at the node or context level, this publisher
-    /// will not use shared memory.
-    ///
-    /// # Example
-    /// ```no_run
-    /// # #[tokio::main]
-    /// # async fn main() -> ros_z::Result<()> {
-    /// # let context = ros_z::context::ContextBuilder::default().with_shm_enabled()?.build().await?;
-    /// # let node = context.create_node("test").build().await?;
-    /// // Context has SHM enabled, but disable for this publisher
-    /// let publisher = node.publisher::<String>("small_messages")
-    ///     .without_shm()
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn without_shm(mut self) -> Self {
-        self.shm_config = None;
         self
     }
 }
@@ -349,7 +291,6 @@ where
             session: self.context.session.clone(),
             graph: self.context.graph.clone(),
             clock: self.context.clock.clone(),
-            shm_config: self.shm_config,
             entity,
             key_expr,
             topic_key_expr,
@@ -422,7 +363,6 @@ where
             _lv_token: lv_token,
             endpoint_global_id: prepared.endpoint_global_id,
             clock: prepared.clock,
-            shm_config: prepared.shm_config,
             dyn_schema: prepared.dyn_schema,
             encoding,
             graph: prepared.graph,
@@ -545,7 +485,7 @@ where
         let span = tracing::trace_span!("prepare_payload",
             publication_id = %publication_id, topic = %self.entity.topic,
             node_name = %self.entity.node.name, node_namespace = %self.entity.node.namespace,
-            payload_len = tracing::field::Empty, used_shm = tracing::field::Empty,
+            payload_len = tracing::field::Empty,
         )
         .entered();
 
@@ -555,28 +495,10 @@ where
             validate_dynamic_publish_schema(Some(schema), message)?;
         }
 
-        let shm_payload = self.shm_config.as_ref().and_then(|config| {
-            let estimate = C::serialized_size_hint(message);
-            if estimate < config.threshold() {
-                return None;
-            }
-            C::serialize_to_shm(message, estimate, config.provider())
-                .inspect_err(
-                    |error| warn!(%error, "SHM serialization failed; falling back to heap payload"),
-                )
-                .ok()
-        });
-        let (zbuf, shm_len) = match shm_payload {
-            Some((zbuf, size)) => (zbuf, Some(size)),
-            None => (
-                C::serialize_to_zbuf(message)
-                    .map_err(|source| crate::Error::encode(std::any::type_name::<T>(), source))?,
-                None,
-            ),
-        };
+        let zbuf = C::serialize_to_zbuf(message)
+            .map_err(|source| crate::Error::encode(std::any::type_name::<T>(), source))?;
         if !span.is_disabled() {
-            span.record("used_shm", shm_len.is_some());
-            span.record("payload_len", shm_len.unwrap_or_else(|| zbuf.len()));
+            span.record("payload_len", zbuf.len());
         }
 
         let zbytes = zenoh::bytes::ZBytes::from(zbuf);
