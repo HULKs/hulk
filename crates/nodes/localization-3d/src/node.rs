@@ -69,9 +69,8 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let camera_matrix_cache = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .subscriber::<CameraMatrix>("camera_matrix")
         .cache(128)
-        .with_stamp(|message| message.time)
         .build()
         .await?;
 
@@ -278,13 +277,13 @@ fn should_drop_input_while_damping(primary_state_cache: &Cache<PrimaryState>) ->
 }
 
 async fn wait_for_initial_state(
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
     field_dimensions: &FieldDimensions,
 ) -> InitialState {
     let mut interval = tokio::time::interval(Duration::from_millis(10));
     loop {
         if let Some(camera_matrix) = camera_matrix_cache.get_latest() {
-            return initial_state_from_camera_matrix(&camera_matrix.inner, field_dimensions);
+            return initial_state_from_camera_matrix(&camera_matrix, field_dimensions);
         }
         interval.tick().await;
     }

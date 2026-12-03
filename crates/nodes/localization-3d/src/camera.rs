@@ -5,24 +5,15 @@ use linear_algebra::{Isometry3, point};
 use localization_factrs::CameraIntrinsics;
 use projection::{camera_matrix::CameraMatrix, intrinsic::Intrinsic};
 use ros_z::{cache::Cache, time::Time};
-use types::time_wrapper::TimeWrapper;
 
 const MAX_CAMERA_MATRIX_TIME_DISTANCE: Duration = Duration::from_millis(100);
 
 pub(crate) fn fresh_camera_matrix(
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
     time: Time,
-) -> Option<Arc<TimeWrapper<CameraMatrix>>> {
-    let camera_matrix = camera_matrix_cache.get_nearest(time)?;
-    camera_matrix_is_fresh(&camera_matrix, time).then_some(camera_matrix)
-}
-
-fn camera_matrix_is_fresh(camera_matrix: &TimeWrapper<CameraMatrix>, time: Time) -> bool {
-    time_distance(camera_matrix.time, time) <= MAX_CAMERA_MATRIX_TIME_DISTANCE
-}
-
-fn time_distance(a: Time, b: Time) -> Duration {
-    Duration::from_nanos(a.as_nanos().abs_diff(b.as_nanos()))
+) -> Option<Arc<CameraMatrix>> {
+    let (stamp, camera_matrix) = camera_matrix_cache.get_nearest_with_stamp(time)?;
+    (stamp.abs_diff(time) <= MAX_CAMERA_MATRIX_TIME_DISTANCE).then_some(camera_matrix)
 }
 
 /// Converts ROS-Z camera-matrix intrinsics into the optimizer camera-intrinsics type.

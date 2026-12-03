@@ -3,7 +3,7 @@ use kinematics::{forward::left_sole_to_robot, joints::leg::LegJoints};
 use linear_algebra::{IntoTransform, Isometry3, Orientation3};
 use localization_factrs::{InitialState, OptimizationResult};
 use projection::camera_matrix::CameraMatrix;
-use types::{field_dimensions::FieldDimensions, time_wrapper::TimeWrapper};
+use types::field_dimensions::FieldDimensions;
 
 use crate::camera::camera_intrinsics_from_matrix;
 
@@ -49,15 +49,12 @@ pub(crate) fn initial_localization_for_branch_hint(
 
 pub(crate) fn backend_localization_for_result(
     result: &OptimizationResult,
-    camera_matrix: Option<&TimeWrapper<CameraMatrix>>,
+    camera_matrix: Option<&CameraMatrix>,
 ) -> Isometry3<Field, Robot> {
     let backend_localization = localization_transform_from_backend_pose(&result.transform);
     camera_matrix
         .map(|camera_matrix| {
-            constrain_localization_to_ground(
-                backend_localization,
-                &camera_matrix.inner.ground_to_robot,
-            )
+            constrain_localization_to_ground(backend_localization, &camera_matrix.ground_to_robot)
         })
         .unwrap_or(backend_localization)
 }

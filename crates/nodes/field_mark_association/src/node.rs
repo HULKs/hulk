@@ -39,9 +39,8 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
     parameters.add_validation_hook(FieldMarkAssociationParameters::validate)?;
 
     let camera_matrix_cache = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .subscriber::<CameraMatrix>("camera_matrix")
         .cache(128)
-        .with_stamp(|message| message.time)
         .build()
         .await?;
 

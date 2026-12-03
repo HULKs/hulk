@@ -3,7 +3,7 @@ use linear_algebra::Isometry3;
 use localization_factrs::OptimizationResult;
 use projection::camera_matrix::CameraMatrix;
 use ros_z::{cache::Cache, time::Time};
-use types::{time_wrapper::TimeWrapper, visual_odometry::VisualOdometer};
+use types::visual_odometry::VisualOdometer;
 
 use crate::{
     camera::{fresh_camera_matrix, robot_to_camera},
@@ -36,7 +36,7 @@ impl LiveVisualOdometryLocalization {
         &mut self,
         result: &OptimizationResult,
         visual_odometer_cache: &VisualOdometerCache,
-        camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+        camera_matrix_cache: &Cache<CameraMatrix>,
     ) {
         self.pending_result = Some(result.clone());
         self.anchor = None;
@@ -46,7 +46,7 @@ impl LiveVisualOdometryLocalization {
     pub(crate) fn try_reset_pending(
         &mut self,
         visual_odometer_cache: &VisualOdometerCache,
-        camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+        camera_matrix_cache: &Cache<CameraMatrix>,
     ) {
         let Some(result) = self.pending_result.as_ref() else {
             return;
@@ -63,7 +63,7 @@ impl LiveVisualOdometryLocalization {
     pub(crate) fn field_to_robot_latest(
         &mut self,
         visual_odometer_cache: &VisualOdometerCache,
-        camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+        camera_matrix_cache: &Cache<CameraMatrix>,
     ) -> Option<Isometry3<Field, Robot>> {
         let latest = visual_odometer_cache.get_latest()?;
         self.update_from_odometer(&latest, camera_matrix_cache)
@@ -72,7 +72,7 @@ impl LiveVisualOdometryLocalization {
     pub(crate) fn update_from_odometer(
         &mut self,
         current_odometer: &VisualOdometer,
-        camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+        camera_matrix_cache: &Cache<CameraMatrix>,
     ) -> Option<Isometry3<Field, Robot>> {
         if current_odometer.epoch != self.anchor.as_ref()?.odometer_epoch {
             self.anchor = None;
@@ -84,13 +84,13 @@ impl LiveVisualOdometryLocalization {
                 fresh_camera_matrix(camera_matrix_cache, current_odometer.time)?;
             return Some(localization_transform_constrained_to_ground(
                 &anchor.robot_to_field,
-                &current_camera_matrix.inner.ground_to_robot,
+                &current_camera_matrix.ground_to_robot,
             ));
         }
 
         let current_camera_matrix =
             fresh_camera_matrix(camera_matrix_cache, current_odometer.time)?;
-        let current_robot_to_camera = robot_to_camera(&current_camera_matrix.inner).inner;
+        let current_robot_to_camera = robot_to_camera(&current_camera_matrix).inner;
         let current_camera_to_anchor_camera = anchor.left_camera_to_visual_odometer.inverse()
             * current_odometer.current_left_camera_to_visual_odometer;
         let current_robot_to_anchor_robot = anchor.robot_to_camera.inverse()
@@ -100,7 +100,7 @@ impl LiveVisualOdometryLocalization {
 
         Some(localization_transform_constrained_to_ground(
             &current_robot_to_field,
-            &current_camera_matrix.inner.ground_to_robot,
+            &current_camera_matrix.ground_to_robot,
         ))
     }
 }
@@ -108,7 +108,7 @@ impl LiveVisualOdometryLocalization {
 fn live_visual_odometry_anchor(
     result: &OptimizationResult,
     visual_odometer_cache: &VisualOdometerCache,
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
     time: Time,
 ) -> Option<LiveVisualOdometryAnchor> {
     let left_camera_to_visual_odometer = odometer_at(visual_odometer_cache, time)?;
@@ -119,7 +119,7 @@ fn live_visual_odometry_anchor(
         robot_to_field: result.transform,
         left_camera_to_visual_odometer: left_camera_to_visual_odometer
             .current_left_camera_to_visual_odometer,
-        robot_to_camera: robot_to_camera(&camera_matrix.inner).inner,
+        robot_to_camera: robot_to_camera(&camera_matrix).inner,
     })
 }
 

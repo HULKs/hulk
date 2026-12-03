@@ -131,11 +131,11 @@ fn extract_fixtures(path: &Path) -> Result<Vec<AssociationFixture>, Box<dyn Erro
         match message.channel.topic.as_str() {
             "camera_matrix" => {
                 stats.camera_messages += 1;
-                let camera_matrix = decode_recorded_camera_matrix(&message)?;
+                let (source_time, camera_matrix) = decode_recorded_camera_matrix(&message)?;
                 cameras.push(Timed {
                     log_time,
-                    source_time: camera_matrix.time.to_wallclock(),
-                    value: camera_matrix.inner,
+                    source_time,
+                    value: camera_matrix,
                 });
             }
             "detected_objects" => {

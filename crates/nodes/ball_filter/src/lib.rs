@@ -57,9 +57,8 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let camera_matrix_cache = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .subscriber::<CameraMatrix>("camera_matrix")
         .cache(200)
-        .with_stamp(|wrapper: &TimeWrapper<CameraMatrix>| wrapper.time)
         .build()
         .await?;
     let mut future_map = node
@@ -140,17 +139,13 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 }
 
                 if let Some(detected_objects) = detected_objects {
-                    let timed_camera_matrix = camera_matrix_cache.get_nearest(time);
+                    let timed_camera_matrix = camera_matrix_cache.get_nearest_with_stamp(time);
                     let camera_matrix = timed_camera_matrix
                         .as_ref()
-                        .filter(|camera| {
-                            camera_is_recent(
-                                time,
-                                camera.time,
-                                parameters.maximum_camera_matrix_age,
-                            )
+                        .filter(|(stamp, _)| {
+                            camera_is_recent(time, *stamp, parameters.maximum_camera_matrix_age)
                         })
-                        .map(|camera_matrix| &camera_matrix.inner);
+                        .map(|(_, camera)| camera.as_ref());
                     let Some(projected_balls) = project_detected_balls(
                         Some(&detected_objects.inner),
                         camera_matrix,
@@ -191,9 +186,11 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 .map(|hypothesis| hypothesis.position());
 
             let projection_camera = projection_time.and_then(|time| {
-                camera_matrix_cache.get_nearest(time).filter(|camera| {
-                    camera_is_recent(time, camera.time, parameters.maximum_camera_matrix_age)
-                })
+                camera_matrix_cache
+                    .get_nearest_with_stamp(time)
+                    .filter(|(stamp, _)| {
+                        camera_is_recent(time, *stamp, parameters.maximum_camera_matrix_age)
+                    })
             });
             let hypothetical_ball_positions =
                 hypothetical_ball_positions(&ball_filter, parameters.validity_output_threshold);
@@ -221,7 +218,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         filtered_balls_in_image_pub
             .publish_if_subscribed(node.clock().now(), || async {
                 block_in_place(|| {
-                    let Some(camera) = projection_camera else {
+                    let Some((_, camera)) = projection_camera else {
                         return vec![];
                     };
                     let output_balls: Vec<_> = ball_filter
@@ -232,7 +229,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                         })
                         .map(|hypothesis| hypothesis.position())
                         .collect();
-                    project_to_image(&output_balls, &camera.inner, field_dimensions.ball_radius)
+                    project_to_image(&output_balls, &camera, field_dimensions.ball_radius)
                 })
             })
             .await?;

@@ -36,7 +36,10 @@ type Detections = TimeWrapper<Vec<Object<RobocupObjectLabel>>>;
 
 impl ImageOverlay for ObjectDetectionOverlay {
     fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::new::<Detections>("detected_objects", Selection::Exact).prefer_frame()]
+        vec![
+            OverlayInput::wrapped::<Detections>("detected_objects", Selection::Exact)
+                .prefer_frame(),
+        ]
     }
 
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {

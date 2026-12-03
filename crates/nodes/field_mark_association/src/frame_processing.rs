@@ -32,7 +32,7 @@ type DetectedObjectsItem<'a> = FutureItem<'a, (Option<DetectedObjects>,)>;
 pub(crate) struct DetectionProcessingContext<'a> {
     pub(crate) clock: &'a Clock,
     pub(crate) parameters: &'a NodeParameters<FieldMarkAssociationParameters>,
-    pub(crate) camera_matrix_cache: &'a Cache<TimeWrapper<CameraMatrix>>,
+    pub(crate) camera_matrix_cache: &'a Cache<CameraMatrix>,
     pub(crate) field_dimensions_cache: &'a Cache<FieldDimensions>,
     pub(crate) localization_cache: &'a Cache<TimeWrapper<Option<AssociationPoseHint>>>,
     pub(crate) primary_state_cache: &'a Cache<PrimaryState>,
@@ -111,14 +111,14 @@ fn prepare_detection_frame(
     objects: Option<DetectedObjects>,
     ctx: &DetectionProcessingContext<'_>,
 ) -> Option<PreparedDetectionFrame> {
-    let camera_matrix = ctx.camera_matrix_cache.get_nearest(image_time)?;
-    if !camera_matrix_is_fresh(&camera_matrix, image_time) {
+    let (stamp, camera_matrix) = ctx.camera_matrix_cache.get_nearest_with_stamp(image_time)?;
+    if stamp.abs_diff(image_time) > MAX_CAMERA_MATRIX_TIME_DISTANCE {
         return None;
     }
     let field_dimensions = ctx.field_dimensions_cache.get_nearest(image_time)?;
 
     let parameters = ctx.parameters.snapshot().typed().clone();
-    let camera_matrix = camera_matrix.inner.clone();
+    let camera_matrix = camera_matrix.as_ref().clone();
     let pose_hint = pose_hint_at(image_time, &parameters, ctx.localization_cache);
 
     Some(PreparedDetectionFrame {
@@ -141,7 +141,7 @@ fn pose_hint_at(
     localization_cache
         .get_nearest_with_stamp(image_time)
         .and_then(|(stamp, localization)| {
-            if time_distance(stamp, image_time) > parameters.pose_hint.max_pose_age {
+            if stamp.abs_diff(image_time) > parameters.pose_hint.max_pose_age {
                 return None;
             }
             localization.inner.as_ref().map(|hint| hint.robot_to_field)
@@ -205,12 +205,4 @@ pub(crate) fn association_is_damping(primary_state_cache: &Cache<PrimaryState>) 
     primary_state_cache
         .get_latest()
         .is_none_or(|state| *state == PrimaryState::Damping)
-}
-
-fn camera_matrix_is_fresh(camera_matrix: &TimeWrapper<CameraMatrix>, time: Time) -> bool {
-    time_distance(camera_matrix.time, time) <= MAX_CAMERA_MATRIX_TIME_DISTANCE
-}
-
-fn time_distance(a: Time, b: Time) -> Duration {
-    Duration::from_nanos(a.as_nanos().abs_diff(b.as_nanos()))
 }

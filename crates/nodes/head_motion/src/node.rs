@@ -155,7 +155,7 @@ fn evaluate(
 struct InputCaches {
     joint_limits: Option<Arc<JointLimits>>,
     field_dimensions: Cache<FieldDimensions>,
-    camera_matrix: Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix: Cache<CameraMatrix>,
     ground_to_robot: Cache<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
     game_controller_state: Cache<FilteredGameControllerState>,
 }
@@ -173,9 +173,8 @@ impl InputCaches {
             .await?;
 
         let camera_matrix_cache = node
-            .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+            .subscriber::<CameraMatrix>("camera_matrix")
             .cache(1)
-            .with_stamp(|wrapper: &TimeWrapper<CameraMatrix>| wrapper.time)
             .build()
             .await?;
         let ground_to_robot_cache = node
@@ -222,7 +221,7 @@ impl InputCaches {
             .and_then(|ground| ground.inner)
             .zip(self.camera_matrix.get_latest())
             .map(|(ground_to_robot, camera)| LookAtGeometry {
-                camera_matrix: camera.inner.clone(),
+                camera_matrix: camera.as_ref().clone(),
                 ground_to_robot,
             });
         let global_field_side = self
