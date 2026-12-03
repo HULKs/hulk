@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
+pub use crate::session_config::isolated_config;
+
 /// A single configuration override with key, value, and documentation
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ConfigOverride {
@@ -62,7 +64,7 @@ fn common_overrides() -> &'static [ConfigOverride] {
             ConfigOverride {
                 key: "timestamping/enabled",
                 value: serde_json::json!({"router": true, "peer": true, "client": true}),
-                reason: "Enable timestamping for peers and clients (required for transient_local durability)",
+                reason: "Attach Zenoh transport timestamps to samples",
             },
             ConfigOverride {
                 key: "transport/unicast/open_timeout",

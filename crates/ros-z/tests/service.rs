@@ -342,8 +342,13 @@ async fn test_blocking_call_waits_for_service_response() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_blocking_call_with_timeout_can_exceed_old_builder_timeout() {
-    let context = ContextBuilder::isolated_for_test()
-        .with_json("queries_default_timeout", 15_000)
+    let mut config = ros_z::config::isolated_config();
+    config
+        .insert_json5("queries_default_timeout", "15000")
+        .unwrap();
+    let context = ContextBuilder::default()
+        .with_namespace("/")
+        .with_zenoh_config(config)
         .build()
         .await
         .expect("Failed to create context");
@@ -403,8 +408,13 @@ async fn test_blocking_call_with_timeout_can_exceed_old_builder_timeout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_async_call_with_timeout_can_exceed_old_builder_timeout() {
-    let context = ContextBuilder::isolated_for_test()
-        .with_json("queries_default_timeout", 15_000)
+    let mut config = ros_z::config::isolated_config();
+    config
+        .insert_json5("queries_default_timeout", "15000")
+        .unwrap();
+    let context = ContextBuilder::default()
+        .with_namespace("/")
+        .with_zenoh_config(config)
         .build()
         .await
         .expect("Failed to create context");
