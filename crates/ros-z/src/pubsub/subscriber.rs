@@ -639,10 +639,7 @@ where
     /// Receive and deserialize the next message together with metadata.
     pub async fn recv_with_metadata(&self) -> Result<Received<C::Output>> {
         let sample = self.queue.recv_async().await;
-        let payload = sample.payload().to_bytes();
-        let message = C::deserialize(&payload)
-            .map_err(|source| crate::Error::decode(std::any::type_name::<C::Output>(), source))?;
-        Received::try_from_sample(&sample, message)
+        Received::decode_sample::<C>(&sample)
     }
 }
 
