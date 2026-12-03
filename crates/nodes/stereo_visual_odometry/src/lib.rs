@@ -1,5 +1,6 @@
 mod feature_extractor;
 mod odometry;
+mod pairing;
 pub mod parameters;
 pub mod pipeline;
 mod pose_refinement;
@@ -24,11 +25,14 @@ use nalgebra as na;
 use ros_z::prelude::*;
 use ros_z::qos::{QosDurability, QosHistory};
 use types::{
+    nv12_image::Nv12Image,
+    side::Side,
     stereo_camera_info::StereoCameraInfo,
-    stereo_image_pair::StereoImagePair,
+    time_wrapper::TimeWrapper,
     visual_odometry::{VisualOdometer, VisualOdometryDelta},
 };
 
+use crate::pairing::StereoImagePairer;
 use crate::parameters::StereoVisualOdometryParameters;
 
 pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
@@ -51,8 +55,17 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
 
-    let stereo_image_pair_sub = node
-        .subscriber::<StereoImagePair>("inputs/stereo_image_pair")
+    let left_image_sub = node
+        .subscriber::<Nv12Image>("inputs/left_image")
+        .qos(QosProfile {
+            history: QosHistory::from_depth(1),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+
+    let right_image_sub = node
+        .subscriber::<Nv12Image>("inputs/right_image")
         .qos(QosProfile {
             history: QosHistory::from_depth(1),
             ..Default::default()
@@ -95,6 +108,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut pipeline =
         VisualOdometryPipeline::new(&parameters.typed().neural_network, stereo_camera_info)?;
     let mut previous_image_time: Option<ros_z::time::Time> = None;
+    let mut pairer = StereoImagePairer::default();
     let mut odometer_epoch = 0;
 
     loop {
@@ -102,8 +116,18 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             .wait_for(|parameters| parameters.typed().enable)
             .await?;
 
-        let stereo_image_pair = stereo_image_pair_sub.recv().await?;
-        let current_image_time = stereo_image_pair.left.header.stamp.into();
+        let (side, received) = tokio::select! {
+            left = left_image_sub.recv_with_metadata() => (Side::Left, left?),
+            right = right_image_sub.recv_with_metadata() => (Side::Right, right?),
+        };
+        let frame = TimeWrapper {
+            time: received.source_time,
+            inner: received.into_message(),
+        };
+        let Some((left, right)) = pairer.insert(side, frame) else {
+            continue;
+        };
+        let current_image_time = left.time;
         let parameters = node_parameters.snapshot();
         let parameters = parameters.typed();
 
@@ -111,7 +135,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let pose_estimation_parameters = parameters.pose_estimation_parameters.clone();
         let (odometry_result, duration) = tokio::task::block_in_place(|| {
             let start_time = Instant::now();
-            let odometry = pipeline.process(&stereo_image_pair, &pose_estimation_parameters);
+            let odometry = pipeline.process(&left.inner, &right.inner, &pose_estimation_parameters);
             (odometry, start_time.elapsed())
         });
 
