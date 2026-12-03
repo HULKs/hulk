@@ -41,3 +41,4 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 twix_visualization = { workspace = true }
 types = { workspace = true }
 uuid = { workspace = true }
+zenoh = { workspace = true }

@@ -36,7 +36,7 @@ pub enum Error {
         source: TopicNameError,
     },
 
-    /// Configuration override processing failed.
+    /// Invalid ros-z configuration.
     #[error(transparent)]
     Config(Box<ConfigError>),
 
@@ -112,37 +112,10 @@ impl fmt::Display for NameKind {
     }
 }
 
-/// Errors produced while loading or applying ros-z configuration overrides.
+/// Errors produced while configuring ros-z.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("cannot use config override '{key}': {reason}")]
-    InvalidOverride { key: String, reason: &'static str },
-
-    #[error("cannot read session config file {path:?}: {source}")]
-    ReadSessionFile {
-        path: std::path::PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("invalid session config file {path:?}: {reason}")]
-    InvalidSessionFile {
-        path: std::path::PathBuf,
-        reason: &'static str,
-    },
-
-    #[error("invalid merged Zenoh session configuration: {reason}")]
-    InvalidSession { reason: &'static str },
-
-    #[error(
-        "session overlays do not support plugin __config__ includes; load the file with zenoh::Config::from_file and pass it to with_zenoh_config instead"
-    )]
-    PluginInclude,
-
-    #[error("ROS_Z_GATEWAY must be a UTF-8 Zenoh endpoint")]
-    GatewayNotUnicode,
-
     #[error("ROS_Z_NAMESPACE must be a valid UTF-8 ROS-Z namespace")]
     InvalidNamespaceEnv,
 }

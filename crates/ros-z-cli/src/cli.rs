@@ -51,7 +51,7 @@ pub enum InfoTarget {
 #[command(name = "rosz")]
 #[command(about = "Scriptable command-line companion to ros-z")]
 pub struct Cli {
-    /// Zenoh session configuration overlay
+    /// Native Zenoh session configuration file (default: ZENOH_CONFIG, if set)
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<std::path::PathBuf>,
 
@@ -217,7 +217,6 @@ mod tests {
     fn parses_echo_command_with_defaults() {
         let cli = Cli::parse_from(["rosz", "echo", "/chatter", "--count", "1"]);
 
-        assert_eq!(cli.config, None);
         assert!(!cli.json);
 
         match cli.command {

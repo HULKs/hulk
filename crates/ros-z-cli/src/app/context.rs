@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use color_eyre::eyre::{Result, WrapErr};
+use color_eyre::eyre::{Result, WrapErr, eyre};
 use ros_z::{
     context::{Context, ContextBuilder},
     dynamic::{DynamicRawSubscriberDiscoveryBuilder, DynamicSubscriber},
@@ -25,8 +25,9 @@ pub struct AppContext {
 impl AppContext {
     pub async fn new(config: Option<PathBuf>) -> Result<Self> {
         let mut builder = ContextBuilder::default();
-        if let Some(path) = config {
-            builder = builder.with_config_file(path);
+        if let Some(path) = config.or_else(|| std::env::var_os("ZENOH_CONFIG").map(PathBuf::from)) {
+            builder = builder
+                .with_zenoh_config(zenoh::Config::from_file(path).map_err(|error| eyre!(error))?);
         }
         let context = builder
             .build()

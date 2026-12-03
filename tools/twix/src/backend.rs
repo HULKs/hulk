@@ -29,30 +29,22 @@ pub struct RobotBackend {
 }
 
 impl RobotBackend {
-    pub async fn new(runtime_handle: Handle, namespace: String) -> Result<Self> {
-        Self::with_builder(runtime_handle, namespace, ContextBuilder::default()).await
-    }
-
     #[cfg(test)]
     pub(crate) async fn isolated_for_test(
         runtime_handle: Handle,
         namespace: String,
     ) -> Result<Self> {
-        Self::with_builder(
-            runtime_handle,
-            namespace,
-            ContextBuilder::isolated_for_test(),
-        )
-        .await
+        Self::new(runtime_handle, namespace, ros_z::config::isolated_config()).await
     }
 
-    pub(crate) async fn with_builder(
+    pub(crate) async fn new(
         runtime_handle: Handle,
         namespace: String,
-        builder: ContextBuilder,
+        config: zenoh::Config,
     ) -> Result<Self> {
         let context = Arc::new(
-            builder
+            ContextBuilder::default()
+                .with_zenoh_config(config)
                 .with_namespace("/_twix")
                 .build()
                 .await
@@ -227,7 +219,7 @@ mod tests {
     async fn backend_keeps_its_namespace_separate_from_target_and_environment() {
         const CHILD: &str = "TWIX_NAMESPACE_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let backend = RobotBackend::new(Handle::current(), "/target".into())
+            let backend = RobotBackend::isolated_for_test(Handle::current(), "/target".into())
                 .await
                 .unwrap();
             assert_eq!(backend.node().namespace(), "/_twix");
@@ -235,12 +227,6 @@ mod tests {
             return;
         }
 
-        let router = ContextBuilder::isolated_for_test()
-            .with_mode("router")
-            .build()
-            .await
-            .unwrap();
-        let endpoint = router.session().info().locators().await[0].to_string();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -248,8 +234,6 @@ mod tests {
             ])
             .env(CHILD, "1")
             .env("ROS_Z_NAMESPACE", "/invalid/*")
-            .env("ROS_Z_GATEWAY", endpoint)
-            .env_remove("ZENOH_SESSION_CONFIG_URI")
             .output()
             .unwrap();
         assert!(

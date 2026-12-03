@@ -33,10 +33,15 @@ impl TestRouter {
 
 pub async fn create_context_with_router(router: &TestRouter) -> ros_z::Result<Context> {
     // With scouting disabled, clients rely on the router instead of needing direct peer links.
-    ContextBuilder::isolated_for_test()
-        .with_mode("client")
-        .with_listen_endpoints([] as [&str; 0])
-        .with_connect_endpoints([router.endpoint.as_str()])
+    let config = zenoh::Config::from_deserializer(json!({
+        "mode": "client",
+        "connect": { "endpoints": [&router.endpoint] },
+        "scouting": { "multicast": { "enabled": false }, "gossip": { "enabled": false } },
+    }))
+    .expect("test client config");
+    ContextBuilder::default()
+        .with_namespace("/")
+        .with_zenoh_config(config)
         .build()
         .await
 }
