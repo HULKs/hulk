@@ -213,7 +213,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 frontend.ingest_imu(imu.source_time.to_wallclock(), imu.message)
                     .wrap_err("failed to ingest imu measurement into frontend")?;
             }
-            visual_odometry = visual_odometry_subscriber.recv() => {
+            visual_odometry = visual_odometry_subscriber.recv_with_metadata() => {
                 let visual_odometry = visual_odometry?;
                 if should_drop_input_while_damping(&primary_state_cache) {
                     continue;

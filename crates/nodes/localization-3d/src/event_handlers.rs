@@ -3,7 +3,11 @@ use std::future::ready;
 use color_eyre::{Result, eyre::Context as _};
 use localization_factrs::VinsFrontend;
 use projection::{camera_matrix::CameraMatrix, intrinsic::Intrinsic};
-use ros_z::{cache::Cache, pubsub::Publisher, time::Time};
+use ros_z::{
+    cache::Cache,
+    pubsub::{Publisher, Received},
+    time::Time,
+};
 use types::{
     time_wrapper::TimeWrapper,
     visual_localization::AssociationPoseHintSource,
@@ -21,23 +25,24 @@ use crate::{
 
 pub(crate) fn handle_visual_odometry(
     frontend: &mut VinsFrontend,
-    visual_odometry: VisualOdometryDeltaMessage,
+    visual_odometry: Received<VisualOdometryDeltaMessage>,
     camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
 ) -> Result<()> {
     let Some(previous_camera_matrix) =
-        fresh_camera_matrix(camera_matrix_cache, visual_odometry.previous_time)
+        fresh_camera_matrix(camera_matrix_cache, visual_odometry.message.previous_time)
     else {
         return Ok(());
     };
     let Some(current_camera_matrix) =
-        fresh_camera_matrix(camera_matrix_cache, visual_odometry.current_time)
+        fresh_camera_matrix(camera_matrix_cache, visual_odometry.source_time)
     else {
         return Ok(());
     };
 
     ingest_visual_odometry(
         frontend,
-        visual_odometry,
+        visual_odometry.message,
+        visual_odometry.source_time,
         &previous_camera_matrix.inner,
         &current_camera_matrix.inner,
     )
