@@ -25,7 +25,6 @@ use kinematics::{
 };
 use linear_algebra::Isometry3;
 use ros_z::prelude::*;
-use types::time_wrapper::TimeWrapper;
 
 pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
     Box::pin(run(ctx))
@@ -38,7 +37,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let robot_kinematics_pub = node
-        .publisher::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .publisher::<RobotKinematics>("robot_kinematics")
         .build()
         .await?;
 
@@ -48,12 +47,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let measured_positions = serial_motor_states.positions();
         let robot_kinematics = compute_robot_kinematics(&measured_positions);
 
-        let message = TimeWrapper {
-            time: serial_motor_states.source_time,
-            inner: robot_kinematics,
-        };
         robot_kinematics_pub
-            .publish(node.clock().now(), &message)
+            .publish(serial_motor_states.source_time, &robot_kinematics)
             .await?;
     }
 }
@@ -159,5 +154,36 @@ fn compute_robot_kinematics(motor_positions: &Joints) -> RobotKinematics {
         right_arm,
         left_leg,
         right_leg,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ros_z::time::Time;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kinematics_preserves_motor_sample_source_time() -> Result<()> {
+        let context = Arc::new(ContextBuilder::isolated_for_test().build().await?);
+        let fixture = context.create_node("kinematics_test").build().await?;
+        let motors = fixture
+            .publisher::<Joints<MotorState>>("inputs/serial_motor_states")
+            .build()
+            .await?;
+        let kinematics = fixture
+            .subscriber::<RobotKinematics>("robot_kinematics")
+            .build()
+            .await?;
+        let timeout = Duration::from_secs(5);
+        let provider = tokio::spawn(run(context));
+        assert!(kinematics.wait_for_publishers(1, timeout).await);
+
+        let source_time = Time::from_nanos(123_456);
+        motors.publish(source_time, &Joints::default()).await?;
+        let received = tokio::time::timeout(timeout, kinematics.recv_with_metadata()).await??;
+        assert_eq!(received.source_time, source_time);
+        provider.abort();
+        Ok(())
     }
 }
