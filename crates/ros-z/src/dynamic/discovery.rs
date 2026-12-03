@@ -854,7 +854,6 @@ mod tests {
             },
             crate::time::Clock::default(),
             None,
-            None,
         );
         let discovery = SchemaDiscovery::new(context, Duration::ZERO);
 

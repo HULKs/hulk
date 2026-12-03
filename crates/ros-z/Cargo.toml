@@ -32,7 +32,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 toml = { workspace = true }
 tracing = { workspace = true }
-zenoh = { workspace = true, features = ["shared-memory", "unstable"] }
+zenoh = { workspace = true, features = ["unstable"] }
 zenoh-buffers = { workspace = true }
 zenoh-ext = { workspace = true }
 

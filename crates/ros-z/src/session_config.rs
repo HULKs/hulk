@@ -8,7 +8,6 @@ use crate::{Result, error::ConfigError};
 fn sdk_defaults() -> Value {
     json!({
         "timestamping": { "enabled": true },
-        "transport": { "shared_memory": { "enabled": false } },
     })
 }
 
@@ -259,7 +258,6 @@ mod tests {
             field(&config, "timestamping/enabled"),
             field(&Config::default(), "timestamping/enabled")
         );
-        assert_eq!(field(&config, "transport/shared_memory/enabled"), false);
         assert_eq!(
             config.plugin("demo").unwrap()["private"]["token"],
             "fixture"

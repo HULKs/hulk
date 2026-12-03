@@ -2,7 +2,7 @@
 
 Zenoh-native robotics middleware in Rust.
 
-`ros-z` provides typed publish/subscribe, services, graph discovery, parameters, runtime clocks, shared-memory payload support, and CDR serialization without ROS 2 C/C++ runtime dependencies.
+`ros-z` provides typed publish/subscribe, services, graph discovery, parameters, runtime clocks, and CDR serialization without ROS 2 C/C++ runtime dependencies.
 
 > [!NOTE]
 > This crate is part of the HULKs workspace.
@@ -10,7 +10,7 @@ Zenoh-native robotics middleware in Rust.
 
 ## What It Includes
 
-- `ros-z`: the main runtime crate for contexts, nodes, pub/sub, services, parameters, graph discovery, QoS, time, and shared memory.
+- `ros-z`: the main runtime crate for contexts, nodes, pub/sub, services, parameters, graph discovery, QoS, and time.
 - `ros-z-cdr`: CDR serialization primitives and Serde integration.
 - `ros-z-protocol`: Zenoh key-expression formats and protocol entities.
 - `ros-z-schema`: schema and type-shape support for generated and dynamic data.
@@ -83,7 +83,7 @@ Use the prelude for application code:
 use ros_z::prelude::*;
 ```
 
-Import lower-level types from their modules when you need narrower control, such as `ros_z::pubsub`, `ros_z::service`, `ros_z::parameter`, `ros_z::time`, or `ros_z::shm`.
+Import lower-level types from their modules when you need narrower control, such as `ros_z::pubsub`, `ros_z::service`, `ros_z::parameter`, or `ros_z::time`.
 
 ## Testing
 

@@ -29,7 +29,7 @@
 //! Runtime-resource builders (context, node, pub/sub, services, and
 //! caches) are async and must be `.build().await`ed inside a Tokio (or
 //! compatible) runtime. Local-only builders, such as configuration, schema,
-//! dynamic message, and SHM provider builders, remain synchronous.
+//! and dynamic message builders, remain synchronous.
 //!
 //! For example, [`Publisher::publish`](pubsub::Publisher::publish) yields to the
 //! async executor while Zenoh sends the message, and
@@ -87,8 +87,6 @@ pub mod schema;
 /// Service client and server.
 pub mod service;
 mod session_config;
-/// Shared-memory transport helpers.
-pub mod shm;
 /// Time and clock primitives for runtime and replay integration.
 pub mod time;
 /// Topic name validation and manipulation.

@@ -80,39 +80,6 @@ impl WireEncoder for DynamicCdrCodec {
         Self::serialize_to_zbuf(input)
     }
 
-    fn serialized_size_hint(input: &DynamicPayload) -> usize {
-        let _ = input;
-        256
-    }
-
-    fn serialize_to_shm(
-        input: &DynamicPayload,
-        _estimated_size: usize,
-        provider: &zenoh::shm::ShmProvider<zenoh::shm::PosixShmProviderBackend>,
-    ) -> crate::Result<(ZBuf, usize)> {
-        // DynamicPayload uses primitives-based serialization, not serde
-        // So we serialize to Vec first, then copy to SHM
-        let data = Self::try_serialize_payload(input)
-            .map_err(|source| crate::Error::encode("ros_z::dynamic::DynamicPayload", source))?;
-        let actual_size = data.len();
-
-        use zenoh::Wait;
-        use zenoh::shm::{BlockOn, GarbageCollect};
-
-        let mut shm_buf = provider
-            .alloc(actual_size)
-            .with_policy::<BlockOn<GarbageCollect>>()
-            .wait()
-            .map_err(|source| crate::error::ShmError::Allocation {
-                capacity: actual_size,
-                source: Box::new(source),
-            })?;
-
-        shm_buf[0..actual_size].copy_from_slice(&data);
-
-        Ok((ZBuf::from(shm_buf), actual_size))
-    }
-
     fn serialize(input: &DynamicPayload) -> Result<Vec<u8>, Self::Error> {
         Self::try_serialize_payload(input)
     }

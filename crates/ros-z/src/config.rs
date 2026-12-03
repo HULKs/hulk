@@ -5,7 +5,7 @@
 //! for zero-cost abstraction after first access.
 //!
 //! # Architecture
-//! - Common overrides: 10 settings shared between router and session
+//! - Common overrides: 9 settings shared between router and session
 //! - Router-specific: 5 settings unique to router mode
 //! - Session-specific: 6 settings unique to peer mode
 //!
@@ -45,7 +45,7 @@ pub struct ConfigOverride {
     pub reason: &'static str,
 }
 
-/// Common overrides shared between router and session configs (10 settings)
+/// Common overrides shared between router and session configs (9 settings)
 fn common_overrides() -> &'static [ConfigOverride] {
     static COMMON: LazyLock<Vec<ConfigOverride>> = LazyLock::new(|| {
         vec![
@@ -93,11 +93,6 @@ fn common_overrides() -> &'static [ConfigOverride] {
                 key: "transport/link/tx/keep_alive",
                 value: serde_json::json!(2),
                 reason: "Decreased from 4 to 2 for loopback where packet loss is minimal",
-            },
-            ConfigOverride {
-                key: "transport/shared_memory/enabled",
-                value: serde_json::json!(false),
-                reason: "Disabled by default until fully tested in production deployments",
             },
         ]
     });
