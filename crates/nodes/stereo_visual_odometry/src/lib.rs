@@ -162,7 +162,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             pipeline.reset_tracking();
             odometer_pub
                 .publish(
-                    node.clock().now(),
+                    current_image_time,
                     &VisualOdometer {
                         time: current_image_time,
                         epoch: odometer_epoch,
@@ -181,7 +181,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         {
             delta_odometry_pub
                 .publish(
-                    node.clock().now(),
+                    current_image_time,
                     &VisualOdometryDelta {
                         previous_time,
                         current_time: current_image_time,
@@ -194,7 +194,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         previous_image_time = Some(current_image_time);
         odometer_pub
             .publish(
-                node.clock().now(),
+                current_image_time,
                 &VisualOdometer {
                     time: current_image_time,
                     epoch: odometer_epoch,
