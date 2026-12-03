@@ -74,10 +74,10 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             }
             _ = camera_info_timer.tick() => {
                 camera_info_pub
-                    .publish(stereo_camera_info.left.header.stamp.into(), &stereo_camera_info.left)
+                    .publish(node.clock().now(), &stereo_camera_info.left)
                     .await?;
                 stereo_camera_info_pub
-                    .publish(stereo_camera_info.left.header.stamp.into(), &stereo_camera_info)
+                    .publish(node.clock().now(), &stereo_camera_info)
                     .await?;
                 continue
             }
@@ -92,7 +92,10 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             continue;
         };
         stereo_image_pair_pub
-            .publish(node.clock().now(), &stereo_image_pair)
+            .publish(
+                stereo_image_pair.left.header.stamp.into(),
+                &stereo_image_pair,
+            )
             .await?;
     }
 }
