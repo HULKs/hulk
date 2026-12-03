@@ -273,7 +273,10 @@ async fn spawn_all(
     );
     join_set.spawn_on(motion::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(motion_inference::run_boxed(ctx.clone()), &motion_handle);
-    join_set.spawn_on(primary_state_filter::run_boxed(ctx.clone()), &motion_handle);
+    join_set.spawn_on(
+        primary_state_filter::run_boxed(ctx.clone(), booster_session.clone()),
+        &motion_handle,
+    );
     join_set.spawn_on(safe_pose_checker::run_boxed(ctx.clone()), &motion_handle);
 
     // Behavior includes tactical decisions and Voronoi computation, so it stays
