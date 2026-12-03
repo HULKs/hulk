@@ -5,8 +5,8 @@ use eframe::egui::Context as EguiContext;
 use ros_z::prelude::ContextBuilder;
 use ros_z_debug::{TopicObserver, TopicObserverOptions};
 use ros_z_streams::{CreateFutureQueue, QueueEvent};
-use ros2::sensor_msgs::image::Image as RosImage;
 use tokio::runtime::Runtime;
+use types::nv12_image::Nv12Image;
 use types::object_detection::{Object, RobocupObjectLabel};
 
 use crate::{
@@ -71,7 +71,7 @@ async fn run(arguments: Arguments, state: SharedState, egui_context: EguiContext
     let mut debug_subscriptions = DebugSubscriptions::build(&debug_observer)?;
 
     let camera = node
-        .subscriber::<RosImage>(CAMERA_IMAGE_TOPIC)
+        .subscriber::<Nv12Image>(CAMERA_IMAGE_TOPIC)
         .build()
         .await?;
     let mut objects = node
@@ -100,7 +100,7 @@ async fn run(arguments: Arguments, state: SharedState, egui_context: EguiContext
             message = camera.recv_with_metadata() => match message {
                 Ok(image) => {
                     let time = image.source_time;
-                    match decode_camera_frame(image.message) {
+                    match decode_camera_frame(image.into_message()) {
                         Ok(frame) => update_state(&state, &egui_context, |state| {
                             state.camera_sequence += 1;
                             state.push_camera_frame(time, CameraFrame {

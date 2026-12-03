@@ -12,6 +12,5 @@ ndarray = { workspace = true }
 ort = { workspace = true, features = ["cuda", "tensorrt"] }
 ros-z = { workspace = true }
 ros-z-streams = { workspace = true }
-ros2 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 types = { workspace = true }

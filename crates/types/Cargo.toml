@@ -23,6 +23,7 @@ pyo3 = { workspace = true, optional = true }
 ros-z = { workspace = true }
 ros2 = { workspace = true }
 serde = { workspace = true }
+serde_bytes = { workspace = true }
 
 [dev-dependencies]
 ros-z-schema = { workspace = true }

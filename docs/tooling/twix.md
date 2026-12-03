@@ -69,7 +69,7 @@ Choose a panel from the **+** picker.
 | Panel | Purpose |
 | --- | --- |
 | Text | Display a topic's latest payload or a selected field as JSON. |
-| Image | Display the latest raw camera frame from a `ros2::sensor_msgs::image::Image` topic, defaulting to `inputs/left_image`. |
+| Image | Display the latest raw camera frame from a `Nv12Image` or ROS `Image` topic, defaulting to `inputs/left_image`. |
 | Map | Display field or ground views with selectable layers for robot pose, balls, obstacles, and paths. |
 | Parameter | Discover nodes with remote parameter services, display snapshots or selected paths as JSON, and write selected paths to active layers with revision checks. |
 | Audio | Display microphone spectra and a waterfall for the selected channel, defaulting to `audio_spectrums`. |
@@ -162,7 +162,7 @@ The Image panel defaults to `inputs/left_image`.
 If that topic is absent, it automatically observes `inputs/stereo_image_pair` and extracts its left image.
 The primary topic wins whenever it is present, regardless of whether data has arrived yet.
 Live discovery updates reselect the source; unrelated topics do not recreate its observation.
-The stereo fallback projects `.left.header.stamp` instead of `.header.stamp`.
+X5 NV12 topics use the capture time in the message metadata. ROS image topics use `.header.stamp`, and the stereo fallback uses `.left.header.stamp`.
 In Live mode, enabled object and pose detections contribute their latest available acquisition timestamps. The minimum available timestamp selects an exact image from retained history; if that image is absent, the panel selects the latest image. There is no fixed delay. A stalled detector can keep an older image selected while that image remains retained.
 The panel observes one query plan: select the exact preferred image or latest image, then attach independent overlay inputs. Live evaluates these operations against the same retained source views; there are no asynchronous per-frame lookups chasing the selected image. Only the selected image is decoded, and its texture is reused across unchanged results.
 Replay selects the newest image at or before the timeline cursor, independently of overlay availability. The same plan attaches inputs against that image's acquisition time, including results published or logged later than the cursor. Partial responses can display the image while optional overlay indexes are still building.
