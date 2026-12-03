@@ -4,9 +4,8 @@ use kinematics::robot_kinematics::RobotKinematics;
 use linear_algebra::Point3;
 use localization_factrs::{VinsFrontend, VinsFrontendError};
 use projection::camera_matrix::CameraMatrix;
-use types::{
-    time_wrapper::TimeWrapper, visual_odometry::VisualOdometryDelta as VisualOdometryDeltaMessage,
-};
+use ros_z::time::Time;
+use types::visual_odometry::VisualOdometryDelta as VisualOdometryDeltaMessage;
 
 use crate::camera::robot_to_camera;
 
@@ -35,12 +34,13 @@ pub fn ingest_visual_odometry(
 /// kinematics message time.
 pub fn ingest_foot_heights(
     frontend: &mut VinsFrontend,
-    robot_kinematics: TimeWrapper<RobotKinematics>,
+    source_time: Time,
+    robot_kinematics: &RobotKinematics,
 ) -> Result<(), VinsFrontendError> {
-    let (left_sole_in_robot, right_sole_in_robot) = foot_height_points(&robot_kinematics.inner);
+    let (left_sole_in_robot, right_sole_in_robot) = foot_height_points(robot_kinematics);
 
     frontend.ingest_foot_heights(
-        robot_kinematics.time.to_wallclock(),
+        source_time.to_wallclock(),
         left_sole_in_robot,
         right_sole_in_robot,
     )

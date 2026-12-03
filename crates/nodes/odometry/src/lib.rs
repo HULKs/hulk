@@ -8,7 +8,6 @@ use linear_algebra::Pose2;
 use ros_z::prelude::*;
 use ros_z_streams::CreateAnnouncingPublisher;
 use types::fall_detection::FallDetection;
-use types::time_wrapper::TimeWrapper;
 
 mod estimator;
 
@@ -27,9 +26,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let robot_kinematics_cache = node
-        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .subscriber::<RobotKinematics>("robot_kinematics")
         .cache(10)
-        .with_stamp(|wrapper| wrapper.time)
         .build()
         .await?;
     let fall_detection_cache = node
@@ -47,7 +45,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let parameters = parameters.snapshot().typed().clone();
         let imu_state = imu_state_sub.recv_with_metadata().await?;
         let imu_time = imu_state.source_time;
-        let maybe_robot_kinematics_wrapper = robot_kinematics_cache.get_nearest(imu_time);
+        let maybe_robot_kinematics = robot_kinematics_cache.get_nearest(imu_time);
         let maybe_fall_detection = fall_detection_cache.get_nearest(imu_time);
         let imu_state = imu_state.into_message();
 
@@ -55,9 +53,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             EstimatorInput {
                 time: imu_time,
                 imu_state: &imu_state,
-                robot_kinematics: maybe_robot_kinematics_wrapper
-                    .as_deref()
-                    .map(|wrapper| &wrapper.inner),
+                robot_kinematics: maybe_robot_kinematics.as_deref(),
                 fall_detection: maybe_fall_detection
                     .as_deref()
                     .filter(|fall_detection| fall_detection.is_valid(node.clock().now())),

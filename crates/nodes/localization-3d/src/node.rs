@@ -108,9 +108,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let robot_kinematics_subscriber = node
-        .subscriber::<TimeWrapper<kinematics::robot_kinematics::RobotKinematics>>(
-            "robot_kinematics",
-        )
+        .subscriber::<kinematics::robot_kinematics::RobotKinematics>("robot_kinematics")
         .build()
         .await?;
 
@@ -234,12 +232,12 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                     publishers,
                 ).await?;
             }
-            robot_kinematics = robot_kinematics_subscriber.recv() => {
+            robot_kinematics = robot_kinematics_subscriber.recv_with_metadata() => {
                 let robot_kinematics = robot_kinematics?;
                 if should_drop_input_while_damping(&primary_state_cache) {
                     continue;
                 }
-                ingest_foot_heights(&mut frontend, robot_kinematics)
+                ingest_foot_heights(&mut frontend, robot_kinematics.source_time, &robot_kinematics)
                     .wrap_err("failed to ingest foot height measurement into frontend")?;
             }
             result = &mut backend_handle => {

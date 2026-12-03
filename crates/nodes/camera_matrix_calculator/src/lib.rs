@@ -28,13 +28,12 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let parameters =
         node.bind_parameter_as::<CameraMatrixParameters>("camera_matrix_calculator")?;
     let robot_kinematics_sub = node
-        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .subscriber::<RobotKinematics>("robot_kinematics")
         .build()
         .await?;
     let robot_kinematics_cache = node
-        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .subscriber::<RobotKinematics>("robot_kinematics")
         .cache(10)
-        .with_stamp(|w: &TimeWrapper<RobotKinematics>| w.time)
         .build()
         .await?;
     let robot_to_ground_sub = node
@@ -57,7 +56,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     loop {
-        let kinematics = pin!(robot_kinematics_sub.recv());
+        let kinematics = pin!(robot_kinematics_sub.recv_with_metadata());
         let ground = pin!(robot_to_ground_sub.recv());
         let received = select(kinematics, ground).await;
 
@@ -71,13 +70,13 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     continue;
                 };
 
-                let geometry = compute_camera_geometry(parameters, &kinematics.inner, &camera_info);
+                let geometry = compute_camera_geometry(parameters, &kinematics, &camera_info);
 
                 camera_geometry_pub
                     .publish(
                         node.clock().now(),
                         &TimeWrapper {
-                            time: kinematics.time,
+                            time: kinematics.source_time,
                             inner: geometry,
                         },
                     )
@@ -95,12 +94,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     continue;
                 };
 
-                let matrix = compute_camera_matrix(
-                    parameters,
-                    &kinematics.inner,
-                    &robot_to_ground,
-                    &camera_info,
-                );
+                let matrix =
+                    compute_camera_matrix(parameters, &kinematics, &robot_to_ground, &camera_info);
 
                 camera_matrix_pub
                     .publish(
