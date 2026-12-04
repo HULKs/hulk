@@ -5,7 +5,7 @@ use color_eyre::Result;
 
 use hsl_network_messages::{HulkMessage, PlayerNumber, StateMessage};
 use ros_z::{prelude::*, qos::QosDurability};
-use types::{messages::IncomingMessage, time_wrapper::TimeWrapper};
+use types::messages::IncomingMessage;
 
 pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
     Box::pin(run(ctx))
@@ -23,11 +23,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let message_sub = node
-        .subscriber::<TimeWrapper<IncomingMessage>>("inputs/message")
+        .subscriber::<IncomingMessage>("inputs/message")
         .build()
         .await?;
     let filtered_message_pub = node
-        .publisher::<TimeWrapper<IncomingMessage>>("filtered_message")
+        .publisher::<IncomingMessage>("filtered_message")
         .build()
         .await?;
 
@@ -35,22 +35,16 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
     loop {
         tokio::select! {
-            received_time_wrapped_message = message_sub.recv() => {
+            received = message_sub.recv_with_metadata() => {
                 let Some(current_player_number) = player_number else {continue;};
-                let time_wrapped_message = received_time_wrapped_message?;
+                let received = received?;
 
-                let should_filter_message_out = matches!(time_wrapped_message.inner, IncomingMessage::Hsl(
+                let should_filter_message_out = matches!(received.message, IncomingMessage::Hsl(
                         HulkMessage::State(StateMessage { player_number, .. }),
                     ) if player_number == current_player_number);
 
                 if !should_filter_message_out {
-                    filtered_message_pub.publish(
-                        node.clock().now(),
-                        &TimeWrapper {
-                            time: time_wrapped_message.time,
-                            inner: time_wrapped_message.inner,
-                        },
-                    ).await?;
+                    filtered_message_pub.publish(received.source_time, &received.message).await?;
                 }
             }
             received_player_number = player_number_sub.recv() => {
