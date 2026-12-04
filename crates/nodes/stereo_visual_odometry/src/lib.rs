@@ -184,7 +184,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     current_image_time,
                     &VisualOdometryDelta {
                         previous_time,
-                        current_time: current_image_time,
                         current_left_camera_to_previous_left_camera:
                             previous_left_camera_to_current_left_camera.inverse(),
                     },
