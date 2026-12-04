@@ -34,75 +34,74 @@
           cudaForwardCompat = false;
         };
       };
-      robotBridge = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./nix/zenoh-bridge-dds/package.nix { };
+      robotBridge = robotPkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       robotOnnxruntime = robotPkgs.callPackage ./nix/onnxruntime-jetson/package.nix {
         nativeCuda = pkgs.cudaPackages_13_2;
       };
-      robotLibraries = robotPkgs.callPackage ./nix/robot-dependencies.nix { };
-      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.default;
+      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
       craneLibrary =
         (crane.mkLib pkgs).overrideToolchain rustToolchain;
       nativeStdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv;
-      nativeOrt = "${pkgs.lib.getLib pkgs.onnxruntime}/lib";
-
-      workspaceFiles = pkgs.lib.fileset.unions [
-        (craneLibrary.fileset.commonCargoSources ./.)
-        ./crates/hsl_network_messages/headers/RoboCupGameControlData.hpp
-        ./tools/pepsi/src/install-hulks-bundle.sh
-        ./tools/pepsi/src/gammaray
-      ];
+      nativeOrt = pkgs.onnxruntime.override {
+        pythonSupport = false;
+        openvinoSupport = false;
+      };
+      crateInputs = import ./nix/crate-inputs.nix {
+        inherit (pkgs) lib;
+        inherit craneLibrary workspace;
+      };
 
       guiLibraries = with pkgs; [ libGL libxkbcommon wayland libx11 vulkan-loader ];
+      guiRuntimeLibraries = guiLibraries ++ (with pkgs; [ libxcursor libxi fontconfig ]);
       workspaceVersion = workspace.workspace.package.version;
 
       mkCrate = {
         name,
         cargoToml,
-        package ? name,
         extraFiles ? [ ],
         nativeBuildInputs ? [ ],
-        libraries ? [ ],
+        runtimeLibraries ? [ ],
       }:
         let
-          packageVersion =
-            (fromTOML (builtins.readFile cargoToml)).package.version;
-          version = if builtins.isString packageVersion then packageVersion else workspaceVersion;
+          package = (fromTOML (builtins.readFile cargoToml)).package;
+          version = if builtins.isString package.version then package.version else workspaceVersion;
         in
-        craneLibrary.buildPackage {
+        craneLibrary.buildPackage (crateInputs { inherit cargoToml extraFiles; package = package.name; } // {
           inherit version;
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions ([ workspaceFiles ] ++ extraFiles);
-          };
           pname = name;
           strictDeps = true;
           nativeBuildInputs =
-            nativeBuildInputs ++ pkgs.lib.optional (libraries != [ ]) pkgs.makeWrapper;
-          buildInputs = libraries;
-          cargoExtraArgs = "--locked -p ${package} --bin ${name}";
+            nativeBuildInputs ++ pkgs.lib.optional (runtimeLibraries != [ ]) pkgs.makeWrapper;
+          cargoExtraArgs = "--locked -p ${package.name} --bin ${name}";
           doCheck = false;
-          postInstall = pkgs.lib.optionalString (libraries != [ ]) ''
+          postInstall = pkgs.lib.optionalString (runtimeLibraries != [ ]) ''
             wrapProgram "$out/bin/${name}" \
-              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath libraries}
+              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibraries}
           '';
-        };
+        });
 
       pepsi = mkCrate {
         name = "pepsi";
         cargoToml = ./tools/pepsi/Cargo.toml;
+        extraFiles = [
+          ./tools/pepsi/src/install-hulks-bundle.sh
+          ./tools/pepsi/src/gammaray
+        ];
       };
 
       twix = mkCrate {
         name = "twix";
         cargoToml = ./tools/twix/Cargo.toml;
-        extraFiles = [ ./tools/twix/presets ];
+        extraFiles = [
+          ./crates/hsl_network_messages/headers/RoboCupGameControlData.hpp
+          ./tools/twix/presets
+        ];
         nativeBuildInputs = with pkgs; [ pkg-config rustPlatform.bindgenHook ];
-        libraries = guiLibraries;
+        runtimeLibraries = guiRuntimeLibraries;
       };
 
       rosz = mkCrate {
         name = "rosz";
-        package = "ros-z-cli";
         cargoToml = ./crates/ros-z-cli/Cargo.toml;
       };
     in
@@ -118,7 +117,6 @@
 
       packages.aarch64-linux.hulk-runtime = pkgs.callPackage ./nix/hulk-runtime/package.nix {
         inherit robotPkgs robotBridge;
-        libraries = robotLibraries;
         onnxruntime = robotOnnxruntime;
         rootfsOverlay = ./tools/k1-setup/rootfs_overlay;
         version = (fromTOML (builtins.readFile ./hulk.toml)).runtime_version;
@@ -128,7 +126,7 @@
         default = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
-            rustToolchain
+            (rustToolchain.override { extensions = [ "clippy" "rustfmt" ]; })
             rust-analyzer
             cargo-nextest
             taplo
@@ -143,8 +141,7 @@
             alsa-lib
             fontconfig
             mesa
-            onnxruntime
-            openssl
+            nativeOrt
             systemdLibs
           ];
           env = {
@@ -153,9 +150,9 @@
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${nativeStdenv.cc}/bin/cc";
             # Use the wrapper's mold, not rustc's bundled LLD or a distro linker from Cargo config.
             CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=-fuse-ld=mold";
-            ORT_LIB_PATH = nativeOrt;
+            ORT_LIB_PATH = "${pkgs.lib.getLib nativeOrt}/lib";
             ORT_PREFER_DYNAMIC_LINK = "1";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibraries;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiRuntimeLibraries;
           };
         };
         android =
@@ -178,8 +175,7 @@
             };
           };
         robot-sdk = import ./nix/robot-sdk/package.nix {
-          inherit pkgs robotPkgs rustVersion;
-          libraries = robotLibraries;
+          inherit pkgs robotPkgs rustToolchain;
           onnxruntime = robotOnnxruntime;
         };
       };
