@@ -3,7 +3,7 @@
 ## Image acquisition and detection
 
 `image_receiver` publishes left and right images, camera calibration information, and frame-matched stereo pairs.
-The detector subscribes to `inputs/left_image` and publishes timestamped detections on `detected_objects`.
+The detector subscribes to `inputs/left_image` and announces its capture source time before inference, then publishes the object vector on `detected_objects` with that source time.
 The configured ONNX model supplies detections of balls, robots, goalposts, and field marks.
 The camera matrix provides the projection between the image and robot-relative geometry.  
 [Image receiver](https://github.com/HULKs/hulk/blob/main/crates/nodes/image_receiver/src/lib.rs) · [Detector](https://github.com/HULKs/hulk/blob/main/crates/nodes/detection/src/lib.rs) · [Detection parameters](https://github.com/HULKs/hulk/blob/main/etc/parameters/base/detection.json5) · [Camera matrix calculator](https://github.com/HULKs/hulk/blob/main/crates/nodes/camera_matrix_calculator/src/lib.rs)

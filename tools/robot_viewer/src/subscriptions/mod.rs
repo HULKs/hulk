@@ -7,10 +7,7 @@ use ros_z_debug::{TopicObserver, TopicObserverOptions};
 use ros_z_streams::{CreateFutureQueue, QueueEvent};
 use ros2::sensor_msgs::image::Image as RosImage;
 use tokio::runtime::Runtime;
-use types::{
-    object_detection::{Object, RobocupObjectLabel},
-    time_wrapper::TimeWrapper,
-};
+use types::object_detection::{Object, RobocupObjectLabel};
 
 use crate::{
     cli::Arguments,
@@ -78,7 +75,7 @@ async fn run(arguments: Arguments, state: SharedState, egui_context: EguiContext
         .build()
         .await?;
     let mut objects = node
-        .create_future_subscriber::<TimeWrapper<Vec<Object<RobocupObjectLabel>>>>(
+        .create_future_subscriber::<Vec<Object<RobocupObjectLabel>>>(
             DETECTED_OBJECTS_TOPIC,
             DETECTED_OBJECTS_SAFETY_LAG,
         )
@@ -100,10 +97,10 @@ async fn run(arguments: Arguments, state: SharedState, egui_context: EguiContext
                     update_publisher_count(&mut state.objects_status, objects.publisher_count());
                 });
             }
-            message = camera.recv() => match message {
+            message = camera.recv_with_metadata() => match message {
                 Ok(image) => {
-                    let time = image.header.stamp.into();
-                    match decode_camera_frame(image) {
+                    let time = image.source_time;
+                    match decode_camera_frame(image.message) {
                         Ok(frame) => update_state(&state, &egui_context, |state| {
                             state.camera_sequence += 1;
                             state.push_camera_frame(time, CameraFrame {
@@ -122,8 +119,8 @@ async fn run(arguments: Arguments, state: SharedState, egui_context: EguiContext
                 }),
             },
             message = objects.recv() => match message {
-                Ok(QueueEvent::Data(_, message)) => update_state(&state, &egui_context, |state| {
-                    state.push_detected_objects(message);
+                Ok(QueueEvent::Data(time, message)) => update_state(&state, &egui_context, |state| {
+                    state.push_detected_objects(time, message);
                     state.objects_status.mark_live(objects.publisher_count());
                 }),
                 Ok(QueueEvent::Announcement) => {}

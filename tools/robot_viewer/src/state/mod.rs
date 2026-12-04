@@ -101,9 +101,10 @@ impl ViewerState {
 
     pub(crate) fn push_detected_objects(
         &mut self,
-        value: TimeWrapper<Vec<Object<RobocupObjectLabel>>>,
+        time: Time,
+        value: Vec<Object<RobocupObjectLabel>>,
     ) {
-        self.detected_objects.insert(value.time, value.inner);
+        self.detected_objects.insert(time, value);
     }
 
     pub(crate) fn push_field_mark_associations(

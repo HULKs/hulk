@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn incompatible_overlay_schema_does_not_hold_back_live_images() {
+    async fn legacy_detection_schema_does_not_hold_back_live_images() {
         let namespace = format!("/wrong_overlay_{}", Uuid::new_v4().simple());
         let backend = Arc::new(
             RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
@@ -501,7 +501,9 @@ mod tests {
             .await
             .unwrap();
         let objects = node
-            .publisher::<TimeWrapper<u64>>(&format!("{namespace}/detected_objects"))
+            .publisher::<TimeWrapper<Vec<Object<RobocupObjectLabel>>>>(&format!(
+                "{namespace}/detected_objects"
+            ))
             .build()
             .await
             .unwrap();
@@ -531,7 +533,7 @@ mod tests {
                         node.clock().now(),
                         &TimeWrapper {
                             time: Time::from_nanos(10),
-                            inner: 0,
+                            inner: Vec::new(),
                         },
                     )
                     .await
@@ -577,9 +579,7 @@ mod tests {
             .await
             .unwrap();
         let objects = node
-            .publisher::<TimeWrapper<Vec<Object<RobocupObjectLabel>>>>(&format!(
-                "{namespace}/detected_objects"
-            ))
+            .publisher::<Vec<Object<RobocupObjectLabel>>>(&format!("{namespace}/detected_objects"))
             .build()
             .await
             .unwrap();
@@ -617,13 +617,10 @@ mod tests {
                     if time > 3 {
                         objects
                             .publish(
-                                node.clock().now(),
-                                &TimeWrapper {
-                                    time: Time::from_nanos((time - 3) as i64),
-                                    inner: vec![Object::<RobocupObjectLabel>::from([
-                                        0., 0., 1., 1., 0.9, 0.,
-                                    ])],
-                                },
+                                Time::from_nanos((time - 3) as i64),
+                                &vec![Object::<RobocupObjectLabel>::from([
+                                    0., 0., 1., 1., 0.9, 0.,
+                                ])],
                             )
                             .await
                             .unwrap();
@@ -645,7 +642,7 @@ mod tests {
                     if let State::Ready(records) = &frame.inputs[1]
                         && let Some(detection) = records.first()
                     {
-                        assert_eq!(detection.record.time, frame.primary.record.time);
+                        assert_eq!(detection.record.source_time, frame.primary.record.time);
                         assert_eq!(frame.primary.topic.type_info, StereoImagePair::type_info());
                         assert_eq!(
                             decode_color_image(&frame.primary).unwrap().pixels,
