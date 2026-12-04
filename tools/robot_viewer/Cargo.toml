@@ -21,7 +21,6 @@ projection = { workspace = true }
 ros-z = { workspace = true }
 ros-z-debug = { workspace = true }
 ros-z-streams = { workspace = true }
-ros2 = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 types = { workspace = true }

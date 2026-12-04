@@ -1,8 +1,6 @@
-use std::time::Duration;
-
 use ros2::{
     builtin_interfaces::time::Time,
-    sensor_msgs::{camera_info::CameraInfo, image::Image, region_of_interest::RegionOfInterest},
+    sensor_msgs::{camera_info::CameraInfo, region_of_interest::RegionOfInterest},
     std_msgs::header::Header,
 };
 
@@ -25,27 +23,6 @@ pub struct X5CameraFrameHeader {
 pub struct X5CameraFrame {
     pub header: X5CameraFrameHeader,
     pub nv12_data: Vec<u8>,
-}
-
-impl From<X5CameraFrame> for Image {
-    fn from(value: X5CameraFrame) -> Self {
-        let timestamp = Duration::from_nanos(value.header.timestamp_nanoseconds);
-        Image {
-            header: Header {
-                stamp: Time {
-                    sec: timestamp.as_secs().min(i32::MAX as u64) as i32,
-                    nanosec: timestamp.subsec_nanos(),
-                },
-                frame_id: "x5".to_owned(),
-            },
-            height: value.header.height.into(),
-            width: value.header.width.into(),
-            encoding: "nv12".to_owned(),
-            is_bigendian: 0,
-            step: value.header.width.into(),
-            data: value.nv12_data,
-        }
-    }
 }
 
 #[repr(C, packed)]

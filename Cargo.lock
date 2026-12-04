@@ -3118,7 +3118,6 @@ dependencies = [
  "ort",
  "ros-z",
  "ros-z-streams",
- "ros2",
  "tokio",
  "types",
 ]
@@ -8883,7 +8882,6 @@ dependencies = [
  "ros-z",
  "ros-z-debug",
  "ros-z-streams",
- "ros2",
  "tokio",
  "tracing-subscriber",
  "types",
@@ -10562,7 +10560,7 @@ dependencies = [
 
 [[package]]
 name = "twix"
-version = "0.19.2"
+version = "0.19.3"
 dependencies = [
  "ball_filter",
  "behavior_node",
@@ -10673,6 +10671,7 @@ dependencies = [
  "ros-z-schema",
  "ros2",
  "serde",
+ "serde_bytes",
 ]
 
 [[package]]

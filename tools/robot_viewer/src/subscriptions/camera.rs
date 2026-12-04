@@ -1,11 +1,12 @@
 use color_eyre::{Result, eyre::eyre};
 use image::RgbImage;
-use ros2::sensor_msgs::image::Image as RosImage;
+use types::nv12_image::Nv12Image;
 
 use crate::state::CameraFrame;
 
-pub(super) fn decode_camera_frame(image: RosImage) -> Result<CameraFrame> {
+pub(super) fn decode_camera_frame(image: Nv12Image) -> Result<CameraFrame> {
     let rgb_image: RgbImage = image
+        .into_ros_image(Default::default())
         .try_into()
         .map_err(|error| eyre!("failed to decode camera image: {error}"))?;
     let width = rgb_image.width();
