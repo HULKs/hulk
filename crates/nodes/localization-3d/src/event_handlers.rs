@@ -5,7 +5,6 @@ use localization_factrs::VinsFrontend;
 use projection::{camera_matrix::CameraMatrix, intrinsic::Intrinsic};
 use ros_z::{cache::Cache, pubsub::Publisher, time::Time};
 use types::{
-    time_wrapper::TimeWrapper,
     visual_localization::AssociationPoseHintSource,
     visual_odometry::{VisualOdometer, VisualOdometryDelta as VisualOdometryDeltaMessage},
 };
@@ -22,7 +21,7 @@ use crate::{
 pub(crate) fn handle_visual_odometry(
     frontend: &mut VinsFrontend,
     visual_odometry: VisualOdometryDeltaMessage,
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
 ) -> Result<()> {
     let Some(previous_camera_matrix) =
         fresh_camera_matrix(camera_matrix_cache, visual_odometry.previous_time)
@@ -38,8 +37,8 @@ pub(crate) fn handle_visual_odometry(
     ingest_visual_odometry(
         frontend,
         visual_odometry,
-        &previous_camera_matrix.inner,
-        &current_camera_matrix.inner,
+        &previous_camera_matrix,
+        &current_camera_matrix,
     )
     .wrap_err("failed to ingest visual odometry measurement into frontend")
 }
@@ -49,7 +48,7 @@ pub(crate) async fn handle_visual_odometer(
     global_visual_lock: GlobalVisualLock,
     visual_odometer: VisualOdometer,
     visual_odometer_cache: &Cache<VisualOdometer>,
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
     publishers: LocalizationPublishers<'_>,
 ) -> Result<()> {
     if !global_visual_lock.has_backend_result() {
@@ -77,7 +76,7 @@ pub(crate) async fn handle_optimization_result(
     live_localization: &mut LiveVisualOdometryLocalization,
     global_visual_lock: &mut GlobalVisualLock,
     visual_odometer_cache: &Cache<VisualOdometer>,
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
     publishers: LocalizationPublishers<'_>,
     calibrated_intrinsics_publisher: &Publisher<Intrinsic>,
 ) -> Result<()> {

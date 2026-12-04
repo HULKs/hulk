@@ -2,9 +2,7 @@ use color_eyre::Result;
 use localization_factrs::{InitialState, VinsFrontend, VinsFrontendError};
 use projection::camera_matrix::CameraMatrix;
 use ros_z::{cache::Cache, time::Time};
-use types::{
-    field_dimensions::FieldDimensions, primary_state::PrimaryState, time_wrapper::TimeWrapper,
-};
+use types::{field_dimensions::FieldDimensions, primary_state::PrimaryState};
 
 use crate::{
     live_odometry::LiveVisualOdometryLocalization, pose::initial_state_from_camera_matrix,
@@ -18,15 +16,13 @@ pub(crate) fn localization_is_damping(primary_state_cache: &Cache<PrimaryState>)
 }
 
 pub(crate) fn initial_state_for_reset(
-    camera_matrix_cache: &Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix_cache: &Cache<CameraMatrix>,
     field_dimensions: &FieldDimensions,
     fallback: &InitialState,
 ) -> InitialState {
     camera_matrix_cache
         .get_latest()
-        .map(|camera_matrix| {
-            initial_state_from_camera_matrix(&camera_matrix.inner, field_dimensions)
-        })
+        .map(|camera_matrix| initial_state_from_camera_matrix(&camera_matrix, field_dimensions))
         .unwrap_or_else(|| fallback.clone())
 }
 

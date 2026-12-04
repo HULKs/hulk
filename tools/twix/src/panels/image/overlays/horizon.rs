@@ -6,9 +6,8 @@ use eframe::egui::{Color32, Pos2, Stroke};
 use linear_algebra::point;
 use projection::camera_matrix::CameraMatrix;
 use ros_z::time::Time;
-use ros_z_debug::query::plan::Selection;
+use ros_z_debug::query::{TimeProjection, plan::Selection};
 use twix_visualization::twix_painter::TwixPainter;
-use types::time_wrapper::TimeWrapper;
 
 use super::{
     super::{
@@ -25,11 +24,12 @@ pub(in crate::panels::image) struct HorizonOverlay {
 
 impl ImageOverlay for HorizonOverlay {
     fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::new::<TimeWrapper<CameraMatrix>>(
+        vec![OverlayInput::new::<CameraMatrix>(
             "camera_matrix",
             Selection::Bracket {
                 max_gap: Duration::from_millis(100),
             },
+            TimeProjection::SourceTime,
         )]
     }
 

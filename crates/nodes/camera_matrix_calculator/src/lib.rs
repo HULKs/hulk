@@ -48,11 +48,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let camera_matrix_pub = node
-        .publisher::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .publisher::<CameraMatrix>("camera_matrix")
         .build()
         .await?;
     let camera_geometry_pub = node
-        .publisher::<TimeWrapper<CameraGeometry>>("camera_geometry")
+        .publisher::<CameraGeometry>("camera_geometry")
         .build()
         .await?;
 
@@ -74,13 +74,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 let geometry = compute_camera_geometry(parameters, &kinematics.inner, &camera_info);
 
                 camera_geometry_pub
-                    .publish(
-                        node.clock().now(),
-                        &TimeWrapper {
-                            time: kinematics.time,
-                            inner: geometry,
-                        },
-                    )
+                    .publish(kinematics.time, &geometry)
                     .await?;
             }
             Either::Right((ground, _)) => {
@@ -102,15 +96,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     &camera_info,
                 );
 
-                camera_matrix_pub
-                    .publish(
-                        node.clock().now(),
-                        &TimeWrapper {
-                            time: ground.time,
-                            inner: matrix,
-                        },
-                    )
-                    .await?;
+                camera_matrix_pub.publish(ground.time, &matrix).await?;
             }
         }
     }

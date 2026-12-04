@@ -33,10 +33,10 @@ pub(super) struct DebugSubscriptions {
     field_dimensions: TopicObservation<FieldDimensions>,
     localization: TopicObservation<Option<Isometry3<Field, Robot>>>,
     visual_odometer: TopicObservation<VisualOdometer>,
-    robot_kinematics: WindowedDebugStream<RobotKinematics>,
+    robot_kinematics: WindowedDebugStream<TimeWrapper<RobotKinematics>>,
     camera_matrix: WindowedDebugStream<CameraMatrix>,
     calibrated_intrinsics: TopicObservation<Intrinsic>,
-    field_mark_associations: WindowedDebugStream<FieldMarkAssociations>,
+    field_mark_associations: WindowedDebugStream<TimeWrapper<FieldMarkAssociations>>,
 }
 
 impl DebugSubscriptions {
@@ -68,7 +68,7 @@ impl DebugSubscriptions {
             ),
             camera_matrix: WindowedDebugStream::new(
                 observer
-                    .observe_typed::<TimeWrapper<CameraMatrix>>(CAMERA_MATRIX_TOPIC)?
+                    .observe_typed::<CameraMatrix>(CAMERA_MATRIX_TOPIC)?
                     .retention(high_rate_history)
                     .spawn(),
             ),
@@ -124,7 +124,7 @@ impl DebugSubscriptions {
         );
 
         for record in self.camera_matrix.drain_new() {
-            state.push_camera_matrix(record.value.time, record.value.inner.clone());
+            state.push_camera_matrix(record.source_time, record.value.clone());
         }
         update_debug_status(
             &mut state.camera_matrix_status,
@@ -153,27 +153,27 @@ impl DebugSubscriptions {
 }
 
 struct WindowedDebugStream<T> {
-    observation: TopicObservation<TimeWrapper<T>>,
+    observation: TopicObservation<T>,
     processed: ProcessedPublications,
 }
 
 impl<T> WindowedDebugStream<T> {
-    fn new(observation: TopicObservation<TimeWrapper<T>>) -> Self {
+    fn new(observation: TopicObservation<T>) -> Self {
         Self {
             observation,
             processed: ProcessedPublications::default(),
         }
     }
 
-    fn observation(&self) -> &TopicObservation<TimeWrapper<T>> {
+    fn observation(&self) -> &TopicObservation<T> {
         &self.observation
     }
 
-    fn latest(&self) -> Option<Arc<ros_z_debug::SampleRecord<TimeWrapper<T>>>> {
+    fn latest(&self) -> Option<Arc<ros_z_debug::SampleRecord<T>>> {
         self.observation.latest()
     }
 
-    fn drain_new(&mut self) -> Vec<Arc<ros_z_debug::SampleRecord<TimeWrapper<T>>>> {
+    fn drain_new(&mut self) -> Vec<Arc<ros_z_debug::SampleRecord<T>>> {
         self.observation
             .window(Time::zero(), Time::from_nanos(i64::MAX))
             .into_iter()

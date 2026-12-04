@@ -75,9 +75,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let camera_matrix_cache = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .subscriber::<CameraMatrix>("camera_matrix")
         .cache(10)
-        .with_stamp(|wrapper| wrapper.time)
         .build()
         .await?;
     let player_number_cache = node
@@ -164,7 +163,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             detection_time,
                             parameters,
                             &detected_objects,
-                            camera_matrix.as_ref().map(|wrapper| &wrapper.inner),
+                            camera_matrix.as_deref(),
                             current_odometry_to_last_odometry.as_ref().map(Arc::as_ref),
                         );
 
