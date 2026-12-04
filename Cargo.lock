@@ -10560,7 +10560,7 @@ dependencies = [
 
 [[package]]
 name = "twix"
-version = "0.19.1"
+version = "0.19.3"
 dependencies = [
  "ball_filter",
  "behavior_node",
