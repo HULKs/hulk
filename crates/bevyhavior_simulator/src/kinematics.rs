@@ -310,9 +310,7 @@ fn desired_head_yaw(
                 (elapsed * std::f32::consts::TAU / period).sin() * amplitude
             }
         }
-        Some(HeadMotion::Center { .. })
-        | Some(HeadMotion::Damping)
-        | None => 0.0,
+        Some(HeadMotion::Center { .. }) | Some(HeadMotion::Damping) | None => 0.0,
     }
 }
 
