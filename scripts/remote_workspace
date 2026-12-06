@@ -5,7 +5,7 @@ set -e
 
 # cd to repository base directory for better referencing
 INVOCATION_DIR=`pwd -P`
-BASEDIR=`cd $(dirname $0); pwd -P`
+BASEDIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 BASEDIR=${BASEDIR%/*}
 cd "$BASEDIR"
 
@@ -53,7 +53,7 @@ while true; do
             ;;
         --return-file)
             shift
-            files+=($1)
+            files+=("$1")
             ;;
         --cd)
             shift
@@ -69,11 +69,11 @@ echo Using remote $(tput setaf 6)$remoteWorkspace$(tput sgr 0)
 
 # extract login information and remote path from workspace
 # assumes workspace path of this format: `user@domain:path/to/hulk/repo`
-address="$(echo $remoteWorkspace | cut -d':' -f 1)"
-remotePath="$(echo $remoteWorkspace | cut -d':' -f 2-)"
+address="${remoteWorkspace%%:*}"
+remotePath="${remoteWorkspace#*:}"
 
-# send local state to remote
-rsync -rlpgoDhc --info progress2 --exclude='.git' --filter="dir-merge,- .gitignore" --delete . "$remoteWorkspace"
+# Keep a remote target directory or symlink out of the source sync.
+rsync -rlpgoDhc --info progress2 --exclude='.git' --exclude='/target' --filter="dir-merge,- .gitignore" --delete . "$remoteWorkspace"
 
 # if stdout is a tty/pty, make ssh behave as one as well
 SSH_FLAGS=""
@@ -81,15 +81,15 @@ if [ -t 1 ]; then
     SSH_FLAGS="-t"
 fi
 
-# invoke command remotely
-ssh \
-    $SSH_FLAGS \
-    $address \
-    "sh -c ' \
-    cd \"$remotePath\" \
-    && cd \"$path\" \
-    && $@
-'"
+# Quote each argument once for the remote login shell.
+quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+command="cd $(quote "$remotePath") && cd $(quote "$path") &&"
+for argument in "$@"; do
+    command+=" $(quote "$argument")"
+done
+ssh $SSH_FLAGS "$address" "$command"
 
 if [ ${#files[@]} -gt 0 ]; then
     # fetch results

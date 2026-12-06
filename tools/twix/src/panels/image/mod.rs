@@ -217,7 +217,7 @@ impl Panel for ImagePanel {
             };
             let response = ui.add(
                 CompletionEdit::new(
-                    ui.id().with("image_topic"),
+                    ui.scope_id().with("image_topic"),
                     &completions,
                     &mut self.topic_editor,
                 )
@@ -479,7 +479,7 @@ mod tests {
             height: 1,
             step: 3,
             encoding: "rgb8".into(),
-            data: pixel.to_vec().into(),
+            data: pixel.to_vec(),
             ..Default::default()
         };
         image.header.stamp = Time::from_nanos(time as i64).to_wallclock().into();
@@ -490,7 +490,7 @@ mod tests {
     async fn incompatible_overlay_schema_does_not_hold_back_live_images() {
         let namespace = format!("/wrong_overlay_{}", Uuid::new_v4().simple());
         let backend = Arc::new(
-            RobotBackend::new(Handle::current(), None, namespace.clone())
+            RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
                 .await
                 .unwrap(),
         );
@@ -518,13 +518,22 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                images.publish(&image(10, [255, 0, 0])).await.unwrap();
-                images.publish(&image(20, [0, 255, 0])).await.unwrap();
+                images
+                    .publish(node.clock().now(), &image(10, [255, 0, 0]))
+                    .await
+                    .unwrap();
+                images
+                    .publish(node.clock().now(), &image(20, [0, 255, 0]))
+                    .await
+                    .unwrap();
                 objects
-                    .publish(&TimeWrapper {
-                        time: Time::from_nanos(10),
-                        inner: 0,
-                    })
+                    .publish(
+                        node.clock().now(),
+                        &TimeWrapper {
+                            time: Time::from_nanos(10),
+                            inner: 0,
+                        },
+                    )
                     .await
                     .unwrap();
                 panel.refresh(&context);
@@ -557,7 +566,7 @@ mod tests {
     async fn sustained_live_plan_presents_matching_overlays_without_cursor_chasing() {
         let namespace = format!("/plan_image_{}", Uuid::new_v4().simple());
         let backend = Arc::new(
-            RobotBackend::new(Handle::current(), None, namespace.clone())
+            RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
                 .await
                 .unwrap(),
         );
@@ -595,21 +604,27 @@ mod tests {
             loop {
                 if !pause.load(Ordering::Relaxed) {
                     images
-                        .publish(&StereoImagePair {
-                            frame_identifier: time as u32,
-                            left: image(time, [255, 0, 0]),
-                            right: image(time + 1, [0, 255, 0]),
-                        })
+                        .publish(
+                            node.clock().now(),
+                            &StereoImagePair {
+                                frame_identifier: time as u32,
+                                left: image(time, [255, 0, 0]),
+                                right: image(time + 1, [0, 255, 0]),
+                            },
+                        )
                         .await
                         .unwrap();
                     if time > 3 {
                         objects
-                            .publish(&TimeWrapper {
-                                time: Time::from_nanos((time - 3) as i64),
-                                inner: vec![Object::<RobocupObjectLabel>::from([
-                                    0., 0., 1., 1., 0.9, 0.,
-                                ])],
-                            })
+                            .publish(
+                                node.clock().now(),
+                                &TimeWrapper {
+                                    time: Time::from_nanos((time - 3) as i64),
+                                    inner: vec![Object::<RobocupObjectLabel>::from([
+                                        0., 0., 1., 1., 0.9, 0.,
+                                    ])],
+                                },
+                            )
                             .await
                             .unwrap();
                     }

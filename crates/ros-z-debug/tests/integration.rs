@@ -29,9 +29,7 @@ fn string_message_schema() -> ros_z::dynamic::Schema {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_subscription_receives_latest_sample() {
-    let context = ContextBuilder::default()
-        .disable_multicast_scouting()
-        .with_json("connect/endpoints", serde_json::json!([]))
+    let context = ContextBuilder::isolated_for_test()
         .build()
         .await
         .expect("context should build");
@@ -61,7 +59,7 @@ async fn typed_subscription_receives_latest_sample() {
         .expect("subscription should build");
 
     publisher
-        .publish(&"hello".to_string())
+        .publish(publisher_node.clock().now(), &"hello".to_string())
         .await
         .expect("publish should work");
 
@@ -81,7 +79,7 @@ async fn typed_subscription_receives_latest_sample() {
     }
 
     publisher
-        .publish(&"goodbye".to_string())
+        .publish(publisher_node.clock().now(), &"goodbye".to_string())
         .await
         .expect("second publish should work");
 
@@ -104,9 +102,7 @@ async fn typed_subscription_receives_latest_sample() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_subscription_resolves_relative_topic_against_target_namespace() {
-    let context = ContextBuilder::default()
-        .disable_multicast_scouting()
-        .with_json("connect/endpoints", serde_json::json!([]))
+    let context = ContextBuilder::isolated_for_test()
         .build()
         .await
         .expect("context should build");
@@ -138,7 +134,7 @@ async fn typed_subscription_resolves_relative_topic_against_target_namespace() {
         .expect("subscription should build");
 
     publisher
-        .publish(&"hello target".to_string())
+        .publish(publisher_node.clock().now(), &"hello target".to_string())
         .await
         .expect("publish should work");
 
@@ -162,9 +158,7 @@ async fn typed_subscription_resolves_relative_topic_against_target_namespace() {
 async fn dynamic_subscription_renders_json_view() {
     use ros_z::dynamic::{DynamicPayload, DynamicStruct};
 
-    let context = ContextBuilder::default()
-        .disable_multicast_scouting()
-        .with_json("connect/endpoints", serde_json::json!([]))
+    let context = ContextBuilder::isolated_for_test()
         .build()
         .await
         .expect("context should build");
@@ -202,7 +196,7 @@ async fn dynamic_subscription_renders_json_view() {
     let payload = DynamicPayload::from_struct(message).expect("dynamic payload");
 
     publisher
-        .publish(&payload)
+        .publish(publisher_node.clock().now(), &payload)
         .await
         .expect("publish should work");
 

@@ -9,8 +9,11 @@ use kinematics::joints::Joints;
 use ros_z::{prelude::*, time::Time};
 use ros2::sensor_msgs::joint_state::JointState;
 
-pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
-    Box::pin(run(ctx))
+pub fn run_boxed(
+    ctx: Arc<Context>,
+    booster_session: zenoh::Session,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+    Box::pin(run(ctx, booster_session))
 }
 
 const SAMPLE_BUFFER_LIMIT: usize = 128;
@@ -228,32 +231,26 @@ async fn publish_matched_low_state(
     let serial_motor_states = low_state.serial_motor_states()?;
     let parallel_motor_states = low_state.parallel_motor_states().ok();
 
-    low_state_pub
-        .publish_with_source_time(&low_state, source_time)
-        .await?;
-    imu_state_pub
-        .publish_with_source_time(&imu_state, source_time)
-        .await?;
+    low_state_pub.publish(source_time, &low_state).await?;
+    imu_state_pub.publish(source_time, &imu_state).await?;
     serial_motor_states_pub
-        .publish_with_source_time(&serial_motor_states, source_time)
+        .publish(source_time, &serial_motor_states)
         .await?;
     parallel_motor_states_pub
-        .publish_with_source_time(&parallel_motor_states, source_time)
+        .publish(source_time, &parallel_motor_states)
         .await?;
 
     Ok(())
 }
 
-async fn run(ctx: Arc<Context>) -> Result<()> {
+async fn run(ctx: Arc<Context>, booster_session: zenoh::Session) -> Result<()> {
     let node = ctx.create_node("low_state_bridge").build().await?;
 
-    let zenoh_session = ctx.session();
-
-    let low_state_sub = zenoh_session
+    let low_state_sub = booster_session
         .declare_subscriber("rt/low_state")
         .await
         .map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
-    let joint_state_sub = zenoh_session
+    let joint_state_sub = booster_session
         .declare_subscriber("rt/joint_states")
         .await
         .map_err(|error| {

@@ -12,13 +12,11 @@ use std::ops::{Range, RangeInclusive};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use zenoh::shm::{PosixShmProviderBackend, ShmProvider};
 use zenoh_buffers::ZBuf;
 
 use crate::attachment::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId};
 use crate::entity::TypeInfo;
 use crate::schema::{MessageSchema, SchemaBuilder};
-use crate::shm::ShmWriter;
 
 pub mod report;
 
@@ -91,57 +89,6 @@ pub trait WireEncoder {
         input: Self::Input<'_>,
         capacity_hint: usize,
     ) -> Result<ZBuf, Self::Error>;
-
-    /// Return a conservative serialized-size estimate for buffer preallocation.
-    fn serialized_size_hint(_input: Self::Input<'_>) -> usize {
-        256
-    }
-
-    /// Serialize directly to shared memory for zero-copy publishing.
-    ///
-    /// This method serializes the message directly into a pre-allocated SHM buffer,
-    /// avoiding any intermediate copies.
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - The message to serialize
-    /// * `estimated_size` - Conservative upper bound on serialized size
-    /// * `provider` - SHM provider for buffer allocation
-    ///
-    /// # Returns
-    ///
-    /// A tuple of (ZBuf, actual_size) where:
-    /// - ZBuf is backed by SHM
-    /// - actual_size is the exact number of bytes written
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if encoding, SHM allocation, or ZBuf conversion fails.
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// use ros_z::message::{WireEncoder, SerdeCdrCodec};
-    /// use ros_z::shm::ShmProviderBuilder;
-    /// use serde::Serialize;
-    ///
-    /// # fn main() -> ros_z::Result<()> {
-    /// #[derive(Serialize)]
-    /// struct MyMsg { value: u32 }
-    ///
-    /// let message = MyMsg { value: 42 };
-    /// let provider = ShmProviderBuilder::new(1024 * 1024).build()?;
-    ///
-    /// let (zbuf, size) = SerdeCdrCodec::<MyMsg>::serialize_to_shm(&message, 128, &provider)?;
-    /// println!("Serialized {} bytes to SHM", size);
-    /// # Ok(())
-    /// # }
-    /// ```
-    fn serialize_to_shm(
-        input: Self::Input<'_>,
-        estimated_size: usize,
-        provider: &ShmProvider<PosixShmProviderBackend>,
-    ) -> crate::Result<(ZBuf, usize)>;
 
     /// Serialize to an existing buffer, returning the result as ZBuf.
     ///
@@ -716,26 +663,6 @@ where
         Ok(writer.into_zbuf())
     }
 
-    fn serialized_size_hint(_input: &T) -> usize {
-        std::mem::size_of::<T>() * 2 + 4
-    }
-
-    fn serialize_to_shm(
-        input: &T,
-        estimated_size: usize,
-        provider: &ShmProvider<PosixShmProviderBackend>,
-    ) -> crate::Result<(ZBuf, usize)> {
-        let mut writer = ShmWriter::new(provider, estimated_size)?;
-        writer.extend_from_slice(&CDR_HEADER_LE);
-        let mut serializer = SerdeCdrSerializer::<LittleEndian, ShmWriter>::new(&mut writer);
-        input.serialize(&mut serializer).map_err(|source| {
-            crate::Error::encode(std::any::type_name::<T>(), CdrEncodeError::from(source))
-        })?;
-        let actual_size = writer.position();
-        let zbuf = writer.into_zbuf()?;
-        Ok((zbuf, actual_size))
-    }
-
     fn serialize_to_buf(input: &T, buffer: &mut Vec<u8>) -> Result<(), Self::Error> {
         buffer.clear();
         buffer.extend_from_slice(&CDR_HEADER_LE);
@@ -867,18 +794,14 @@ mod tests {
     }
 
     #[test]
-    fn test_zmessage_serialize_to_zbuf() {
+    fn serialize_to_zbuf_can_exceed_capacity_hint() {
         let message = SimpleMessage {
             value: 777,
-            text: "trait test".to_string(),
+            text: "larger than the capacity hint".to_string(),
         };
 
-        // Codec provides serialize_to_zbuf with a size hint.
-        let zbuf = SerdeCdrCodec::<SimpleMessage>::serialize_to_zbuf_with_hint(
-            &message,
-            SerdeCdrCodec::<SimpleMessage>::serialized_size_hint(&message),
-        )
-        .unwrap();
+        let zbuf =
+            SerdeCdrCodec::<SimpleMessage>::serialize_to_zbuf_with_hint(&message, 4).unwrap();
         let bytes = zbuf.contiguous();
 
         assert_eq!(&bytes[0..4], &CDR_HEADER_LE);

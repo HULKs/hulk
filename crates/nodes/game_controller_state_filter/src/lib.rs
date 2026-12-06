@@ -113,10 +113,13 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             );
 
         whistle_in_set_ball_position_pub
-            .publish(&game_controller_state_filter.whistle_in_set_ball_position)
+            .publish(
+                node.clock().now(),
+                &game_controller_state_filter.whistle_in_set_ball_position,
+            )
             .await?;
         filtered_game_controller_state_pub
-            .publish(&filtered_game_controller_state)
+            .publish(node.clock().now(), &filtered_game_controller_state)
             .await?;
     }
 }
@@ -174,12 +177,8 @@ impl GameControllerStateFilter {
             let is_not_in_penalty_kick =
                 game_controller_state.sub_state != Some(SubState::PenaltyKick);
 
-            if is_not_in_penalty_kick
-                && now.duration_since(*ball_state_time) > parameters.duration_to_keep_observed_ball
-            {
-                return false;
-            }
-            true
+            !is_not_in_penalty_kick
+                || now.duration_since(*ball_state_time) <= parameters.duration_to_keep_observed_ball
         });
 
         let kicking_team = self.find_kicking_team(
@@ -400,11 +399,13 @@ impl GameControllerStateFilter {
                 game_state: GameState::Playing,
                 sub_state: None,
                 ..
-            } => match (filtered_whistle.is_detected, ball_is_in_opponent_half?) {
-                (true, false) => Some(Team::Opponent),
-                (true, true) => Some(Team::Hulks),
-                _ => None,
-            },
+            } if filtered_whistle.is_detected => {
+                if ball_is_in_opponent_half? {
+                    Some(Team::Opponent)
+                } else {
+                    Some(Team::Hulks)
+                }
+            }
             _ => None,
         }
     }

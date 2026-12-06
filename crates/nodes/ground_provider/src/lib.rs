@@ -79,10 +79,10 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         };
 
         robot_to_ground_pub
-            .publish(&robot_to_ground_message)
+            .publish(node.clock().now(), &robot_to_ground_message)
             .await?;
         ground_to_robot_pub
-            .publish(&ground_to_robot_message)
+            .publish(node.clock().now(), &ground_to_robot_message)
             .await?;
     }
 }
@@ -123,7 +123,7 @@ fn compute_ground_to_robot(
 
     let ground_to_robot_translation = center(left_sole_in_robot, right_sole_in_robot).coords();
 
-    let robot_to_horizontal = imu_orientation.rotation::<Ground>().inverse();
+    let robot_to_horizontal = imu_orientation.as_transform::<Ground>().inverse();
     let left_sole_to_right_sole = robot_to_horizontal * (right_sole_in_robot - left_sole_in_robot);
     let ground_to_left_sole = Isometry3::<Ground, LeftSoleHorizontal>::from(
         vector![

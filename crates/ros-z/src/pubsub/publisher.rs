@@ -20,8 +20,7 @@ use crate::message::WireEncoder;
 use crate::pubsub::metadata::PublicationId;
 use crate::pubsub::replay::{self, RetainedSample, TransientLocalCache};
 use crate::qos::QosProfile;
-use crate::shm::ShmConfig;
-use crate::time::{Clock, Time};
+use crate::time::Time;
 use crate::topic_name;
 use ros_z_protocol::qos::{QosDurability, QosHistory, QosReliability};
 use ros_z_schema::SchemaBundle;
@@ -49,8 +48,6 @@ pub struct Publisher<T, C: WireEncoder = <T as crate::Message>::Codec> {
     endpoint_global_id: EndpointGlobalId,
     inner: zenoh::pubsub::Publisher<'static>,
     _lv_token: LivelinessToken,
-    clock: Clock,
-    shm_config: Option<Arc<ShmConfig>>,
     /// Schema for dynamic message publishing.
     dyn_schema: Option<Schema>,
     /// Cached Zenoh CDR encoding for all published messages.
@@ -68,6 +65,7 @@ where
 {
     publisher: &'a Publisher<T, C>,
     publication_id: PublicationId,
+    source_time: Time,
 }
 
 struct ReplayTaskGuard(Option<JoinHandle<()>>);
@@ -93,8 +91,6 @@ impl Drop for ReplayTaskGuard {
 struct PreparedPublisherBuild {
     session: Session,
     graph: Arc<Graph>,
-    clock: Clock,
-    shm_config: Option<Arc<ShmConfig>>,
     entity: EndpointEntity,
     key_expr: zenoh::key_expr::KeyExpr<'static>,
     topic_key_expr: ros_z_protocol::entity::TopicKE,
@@ -176,16 +172,20 @@ where
         self.publication_id
     }
 
+    /// Publish with the ID and source time fixed by [`Publisher::prepare`].
+    #[tracing::instrument(name = "publish", level = "trace", skip_all, fields(
+        publication_id = %self.publication_id, topic = %self.publisher.entity.topic,
+        node_name = %self.publisher.entity.node.name, node_namespace = %self.publisher.entity.node.namespace,
+        source_time = ?self.source_time,
+    ), err(level = "trace"))]
     pub async fn publish(self, message: &T) -> Result<()> {
+        let (payload, attachment) =
+            self.publisher
+                .prepare_payload(message, self.publication_id, self.source_time)?;
+        // Retain before put so replay queries cannot miss a just-published sample.
         self.publisher
-            .publish_with_reserved_id(message, self.publication_id)
-            .await
-    }
-
-    pub async fn publish_with_source_time(self, message: &T, source_time: Time) -> Result<()> {
-        self.publisher
-            .publish_with_reserved_id_and_source_time(message, self.publication_id, source_time)
-            .await
+            .retain_transient_local_sample(&payload, &attachment);
+        self.publisher.put_payload(payload, attachment).await
     }
 }
 
@@ -203,7 +203,6 @@ pub struct PublisherBuilder<T, C = <T as crate::Message>::Codec> {
     pub(crate) topic: String,
     pub(crate) type_source: MessageEndpointType,
     pub(crate) qos: ros_z_protocol::qos::QosProfile,
-    pub(crate) shm_config: Option<Arc<ShmConfig>>,
     pub(crate) _phantom_data: PhantomData<(T, C)>,
 }
 
@@ -213,71 +212,17 @@ impl<T, C> PublisherBuilder<T, C> {
         topic: String,
         type_source: MessageEndpointType,
     ) -> Self {
-        let shm_config = context.shm_config.clone();
         Self {
             context,
             topic,
             type_source,
             qos: crate::endpoint_builder::default_protocol_qos(),
-            shm_config,
             _phantom_data: Default::default(),
         }
     }
 
     pub fn qos(mut self, qos: QosProfile) -> Self {
         self.qos = qos.to_protocol_qos();
-        self
-    }
-
-    /// Override SHM configuration for this publisher only.
-    ///
-    /// This overrides any SHM configuration inherited from the node or context.
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::shm::{ShmConfig, ShmProviderBuilder};
-    /// use std::sync::Arc;
-    ///
-    /// # #[tokio::main]
-    /// # async fn main() -> ros_z::Result<()> {
-    /// # let context = ros_z::context::ContextBuilder::default().build().await?;
-    /// # let node = context.create_node("test").build().await?;
-    /// let provider = Arc::new(ShmProviderBuilder::new(20 * 1024 * 1024).build()?);
-    /// let config = ShmConfig::new(provider).with_threshold(5_000);
-    ///
-    /// let publisher = node.publisher::<String>("topic")
-    ///     .shm_config(config)
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn shm_config(mut self, config: ShmConfig) -> Self {
-        self.shm_config = Some(Arc::new(config));
-        self
-    }
-
-    /// Disable SHM for this publisher.
-    ///
-    /// Even if SHM is enabled at the node or context level, this publisher
-    /// will not use shared memory.
-    ///
-    /// # Example
-    /// ```no_run
-    /// # #[tokio::main]
-    /// # async fn main() -> ros_z::Result<()> {
-    /// # let context = ros_z::context::ContextBuilder::default().with_shm_enabled()?.build().await?;
-    /// # let node = context.create_node("test").build().await?;
-    /// // Context has SHM enabled, but disable for this publisher
-    /// let publisher = node.publisher::<String>("small_messages")
-    ///     .without_shm()
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn without_shm(mut self) -> Self {
-        self.shm_config = None;
         self
     }
 }
@@ -340,8 +285,6 @@ where
         Ok(PreparedPublisherBuild {
             session: self.context.session.clone(),
             graph: self.context.graph.clone(),
-            clock: self.context.clock.clone(),
-            shm_config: self.shm_config,
             entity,
             key_expr,
             topic_key_expr,
@@ -402,14 +345,17 @@ where
             &prepared.entity,
         );
 
+        trace!(name: "publisher_created",
+            endpoint_id = %prepared.endpoint_global_id, topic = %prepared.entity.topic,
+            node_zid = %prepared.entity.node.z_id, node_id = prepared.entity.node.id,
+            node_name = %prepared.entity.node.name, node_namespace = %prepared.entity.node.namespace,
+        );
         Ok(Publisher {
             entity: prepared.entity,
             sequence_number: AtomicUsize::new(0),
             inner,
             _lv_token: lv_token,
             endpoint_global_id: prepared.endpoint_global_id,
-            clock: prepared.clock,
-            shm_config: prepared.shm_config,
             dyn_schema: prepared.dyn_schema,
             encoding,
             graph: prepared.graph,
@@ -438,19 +384,12 @@ where
 {
     /// Return the number of matched subscribers currently visible in the graph.
     pub fn subscriber_count(&self) -> usize {
-        self.graph
-            .lock()
-            .subscriptions_on(&self.entity.topic)
-            .count()
+        self.graph.lock().subscriber_count(&self.entity.topic)
     }
 
     /// Return whether at least one subscriber is currently matched.
     pub fn has_subscribers(&self) -> bool {
-        self.graph
-            .lock()
-            .subscriptions_on(&self.entity.topic)
-            .next()
-            .is_some()
+        self.subscriber_count() != 0
     }
 
     /// Wait until at least `count` subscribers are matched on this publisher's topic,
@@ -473,107 +412,45 @@ where
         let topic = self.entity.topic.as_str();
         let wait = self
             .graph
-            .wait_until(move |data| data.subscriptions_on(topic).count() >= count);
+            .wait_until(move |data| data.subscriber_count(topic) >= count);
 
         match tokio::time::timeout(timeout, wait).await {
             Ok(true) => true,
-            Ok(false) | Err(_) => {
-                self.graph
-                    .lock()
-                    .subscriptions_on(&self.entity.topic)
-                    .count()
-                    >= count
-            }
+            Ok(false) | Err(_) => self.subscriber_count() >= count,
         }
     }
 
-    /// Prepare a single publish operation with a reserved publisher-owned id.
-    pub fn prepare(&self) -> PreparedPublication<'_, T, C> {
+    /// Reserve a publication ID and fix the source time before the message is ready.
+    pub fn prepare(&self, source_time: Time) -> PreparedPublication<'_, T, C> {
         PreparedPublication {
             publisher: self,
-            publication_id: self.next_publication_id(),
+            publication_id: self.reserve_id(),
+            source_time,
         }
     }
 
-    /// Return the next unique publication id for this publisher.
-    fn next_publication_id(&self) -> PublicationId {
+    fn reserve_id(&self) -> PublicationId {
         let sequence_number = self.sequence_number.fetch_add(1, Ordering::Relaxed) as i64;
-        PublicationId::new(self.endpoint_global_id, sequence_number)
+        let id = PublicationId::new(self.endpoint_global_id, sequence_number);
+        trace!(name: "publication_id_reserved", publication_id = %id, topic = %self.entity.topic,
+            node_name = %self.entity.node.name, node_namespace = %self.entity.node.namespace);
+        id
     }
 
-    fn new_attachment_for_publication_with_source_time(
-        &self,
-        publication_id: PublicationId,
-        source_time: Time,
-    ) -> Attachment {
-        trace!(
-            "[PUB] Creating attachment: sequence_number={}, endpoint_global_id={:02x?}",
-            publication_id.sequence_number(),
-            &publication_id.endpoint_global_id().as_bytes()[..4]
-        );
-        Attachment::with_source_time(
-            publication_id.sequence_number(),
-            publication_id.endpoint_global_id(),
-            source_time,
-        )
+    /// Serialize and publish `message` with `source_time` in its metadata.
+    pub async fn publish(&self, source_time: Time, message: &T) -> Result<()> {
+        self.prepare(source_time).publish(message).await
     }
 
-    /// Serialize and publish `message` on the topic.
-    #[tracing::instrument(name = "publish", skip(self, message), fields(
-        topic = %self.entity.topic,
-        sequence_number = self.sequence_number.load(Ordering::Acquire),
-        endpoint_global_id = tracing::field::Empty,
-        payload_len = tracing::field::Empty,
-        used_shm = tracing::field::Empty
-    ))]
-    pub async fn publish(&self, message: &T) -> Result<()> {
-        self.prepare().publish(message).await
-    }
-
-    /// Serialize and publish `message` while using `source_time` in the ROS-Z attachment.
-    #[tracing::instrument(name = "publish_with_source_time", skip(self, message), fields(
-        topic = %self.entity.topic,
-        sequence_number = self.sequence_number.load(Ordering::Acquire),
-        endpoint_global_id = tracing::field::Empty,
-        payload_len = tracing::field::Empty,
-        used_shm = tracing::field::Empty
-    ))]
-    pub async fn publish_with_source_time(&self, message: &T, source_time: Time) -> Result<()> {
-        let publication_id = self.next_publication_id();
-        self.publish_with_reserved_id_and_source_time(message, publication_id, source_time)
-            .await
-    }
-
-    async fn publish_with_reserved_id(
-        &self,
-        message: &T,
-        publication_id: PublicationId,
-    ) -> Result<()> {
-        let (zbytes, attachment) = self.prepare_publish_payload(message, publication_id)?;
-        self.publish_payload(zbytes, attachment).await
-    }
-
-    async fn publish_with_reserved_id_and_source_time(
-        &self,
-        message: &T,
-        publication_id: PublicationId,
-        source_time: Time,
-    ) -> Result<()> {
-        let (zbytes, attachment) =
-            self.prepare_publish_payload_with_source_time(message, publication_id, source_time)?;
-        self.publish_payload(zbytes, attachment).await
-    }
-
-    async fn publish_payload(
+    #[tracing::instrument(level = "trace", skip_all, fields(
+        publication_id = %PublicationId::from(&attachment), topic = %self.entity.topic,
+        node_name = %self.entity.node.name, node_namespace = %self.entity.node.namespace,
+    ), err(level = "trace"))]
+    async fn put_payload(
         &self,
         zbytes: zenoh::bytes::ZBytes,
         attachment: Attachment,
     ) -> Result<()> {
-        // Keep cache-before-publish semantics so replay queries can observe the retained
-        // sample as soon as publish() returns, avoiding a race where a replay query arrives before
-        // the sample is cached.
-        self.retain_transient_local_sample(&zbytes, &attachment);
-
         let mut put_builder = self.inner.put(zbytes);
         put_builder = put_builder.encoding((*self.encoding).clone());
         put_builder = put_builder.attachment(attachment);
@@ -584,26 +461,20 @@ where
         Ok(())
     }
 
-    fn prepare_publish_payload(
-        &self,
-        message: &T,
-        publication_id: PublicationId,
-    ) -> Result<(zenoh::bytes::ZBytes, Attachment)> {
-        let source_time = self.clock.now();
-        self.prepare_publish_payload_with_source_time(message, publication_id, source_time)
-    }
-
-    fn prepare_publish_payload_with_source_time(
+    fn prepare_payload(
         &self,
         message: &T,
         publication_id: PublicationId,
         source_time: Time,
     ) -> Result<(zenoh::bytes::ZBytes, Attachment)> {
-        tracing::Span::current().record(
-            "endpoint_global_id",
-            format_args!("{:02x?}", publication_id.endpoint_global_id().as_bytes()),
-        );
         use zenoh_buffers::buffer::Buffer;
+
+        let span = tracing::trace_span!("prepare_payload",
+            publication_id = %publication_id, topic = %self.entity.topic,
+            node_name = %self.entity.node.name, node_namespace = %self.entity.node.namespace,
+            payload_len = tracing::field::Empty,
+        )
+        .entered();
 
         if let Some(schema) = self.dyn_schema.as_ref()
             && let Some(message) = (message as &dyn std::any::Any).downcast_ref::<DynamicPayload>()
@@ -611,45 +482,23 @@ where
             validate_dynamic_publish_schema(Some(schema), message)?;
         }
 
-        // Try direct SHM serialization if configured
-        let (zbuf, actual_size) = if let Some(ref shm_cfg) = self.shm_config {
-            let estimated_size = C::serialized_size_hint(message);
-
-            if estimated_size >= shm_cfg.threshold() {
-                match C::serialize_to_shm(message, estimated_size, shm_cfg.provider()) {
-                    Ok((zbuf, actual_size)) => {
-                        tracing::Span::current().record("used_shm", true);
-                        (zbuf, actual_size)
-                    }
-                    Err(error) => {
-                        warn!(error = %error, "SHM serialization failed; falling back to heap payload");
-                        tracing::Span::current().record("used_shm", false);
-                        let zbuf = C::serialize_to_zbuf(message).map_err(|source| {
-                            crate::Error::encode(std::any::type_name::<T>(), source)
-                        })?;
-                        let size = zbuf.len();
-                        (zbuf, size)
-                    }
-                }
-            } else {
-                tracing::Span::current().record("used_shm", false);
-                let zbuf = C::serialize_to_zbuf(message)
-                    .map_err(|source| crate::Error::encode(std::any::type_name::<T>(), source))?;
-                let size = zbuf.len();
-                (zbuf, size)
-            }
-        } else {
-            tracing::Span::current().record("used_shm", false);
-            let zbuf = C::serialize_to_zbuf(message)
-                .map_err(|source| crate::Error::encode(std::any::type_name::<T>(), source))?;
-            let size = zbuf.len();
-            (zbuf, size)
-        };
-        tracing::Span::current().record("payload_len", actual_size);
+        let zbuf = C::serialize_to_zbuf(message)
+            .map_err(|source| crate::Error::encode(std::any::type_name::<T>(), source))?;
+        if !span.is_disabled() {
+            span.record("payload_len", zbuf.len());
+        }
 
         let zbytes = zenoh::bytes::ZBytes::from(zbuf);
-        let attachment =
-            self.new_attachment_for_publication_with_source_time(publication_id, source_time);
+        trace!(
+            "[PUB] Creating attachment: sequence_number={}, endpoint_global_id={:02x?}",
+            publication_id.sequence_number(),
+            &publication_id.endpoint_global_id().as_bytes()[..4]
+        );
+        let attachment = Attachment::with_source_time(
+            publication_id.sequence_number(),
+            publication_id.endpoint_global_id(),
+            source_time,
+        );
 
         Ok((zbytes, attachment))
     }
@@ -660,6 +509,11 @@ where
         attachment: &Attachment,
     ) {
         if let Some(cache) = &self.transient_local_cache {
+            let _span = tracing::trace_span!("retain",
+                publication_id = %PublicationId::from(attachment), topic = %self.entity.topic,
+                node_name = %self.entity.node.name, node_namespace = %self.entity.node.namespace,
+            )
+            .entered();
             cache.retain(RetainedSample {
                 payload: payload.clone(),
                 encoding: Some((*self.encoding).clone()),
@@ -669,9 +523,13 @@ where
     }
 
     /// Publish when subscribed or when transient-local history must be retained.
-    /// Lazily builds an owned or borrowed message only when needed.
+    /// Skips reserving an ID and building the message if neither is needed.
     /// Returns whether a message was published.
-    pub async fn publish_if_subscribed<F, Fut, M>(&self, build: F) -> Result<bool>
+    pub async fn publish_if_subscribed<F, Fut, M>(
+        &self,
+        source_time: Time,
+        build: F,
+    ) -> Result<bool>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = M>,
@@ -682,7 +540,7 @@ where
         }
 
         let message = build().await;
-        self.publish(message.borrow()).await?;
+        self.publish(source_time, message.borrow()).await?;
         Ok(true)
     }
 }

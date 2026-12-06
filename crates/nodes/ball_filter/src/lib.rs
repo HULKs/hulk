@@ -1,6 +1,7 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use color_eyre::{Result, eyre::WrapErr};
+use filtering::multivariate_normal_distribution::MultivariateNormalDistribution;
 use linear_algebra::{IntoFramed, Isometry2, Pose2};
 use linear_sum_assignment::{AssignmentSolver, Objective};
 use nalgebra::{Matrix2, Matrix4};
@@ -17,7 +18,6 @@ use types::{
     ball_percept::BallPercept,
     ball_position::{BallPosition, HypotheticalBallPosition},
     field_dimensions::FieldDimensions,
-    multivariate_normal_distribution::MultivariateNormalDistribution,
     object_detection::{Object, RobocupObjectLabel},
     odometry,
     parameters::BallFilterParameters,
@@ -34,10 +34,8 @@ mod hypothesis;
 
 struct BallFilterOutput {
     ball_percepts: Vec<BallPercept>,
-    filter_state: BallFilter,
     best_hypothesis: Option<BallHypothesis>,
     filtered_ball: Option<BallPosition<Ground>>,
-    filtered_balls_in_image: Vec<Circle<Pixel>>,
     hypothetical_ball_positions: Vec<HypotheticalBallPosition<Ground>>,
 }
 
@@ -116,7 +114,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
             continue;
         };
 
-        let output = block_in_place(|| -> Result<BallFilterOutput> {
+        let (output, projection_camera) = block_in_place(|| -> Result<_> {
             let output_time = future_map_item
                 .persistent
                 .last_key_value()
@@ -185,7 +183,6 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 );
             }
 
-            let filter_state = ball_filter.clone();
             let best_hypothesis = ball_filter
                 .best_hypothesis(parameters.validity_output_threshold)
                 .cloned();
@@ -193,55 +190,58 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 .as_ref()
                 .map(|hypothesis| hypothesis.position());
 
-            let output_balls: Vec<_> = ball_filter
-                .hypotheses
-                .iter()
-                .filter_map(|hypothesis| {
-                    if hypothesis.validity >= parameters.validity_output_threshold {
-                        Some(hypothesis.position())
-                    } else {
-                        None
-                    }
+            let projection_camera = projection_time.and_then(|time| {
+                camera_matrix_cache.get_nearest(time).filter(|camera| {
+                    camera_is_recent(time, camera.time, parameters.maximum_camera_matrix_age)
                 })
-                .collect();
-
-            let ball_radius = field_dimensions.ball_radius;
-            let filtered_balls_in_image = if let Some(time) = projection_time
-                && let Some(timed_camera_matrix) = camera_matrix_cache.get_nearest(time)
-                && camera_is_recent(
-                    time,
-                    timed_camera_matrix.time,
-                    parameters.maximum_camera_matrix_age,
-                ) {
-                project_to_image(&output_balls, &timed_camera_matrix.inner, ball_radius)
-            } else {
-                vec![]
-            };
+            });
             let hypothetical_ball_positions =
                 hypothetical_ball_positions(&ball_filter, parameters.validity_output_threshold);
 
-            Ok(BallFilterOutput {
-                ball_percepts,
-                filter_state,
-                best_hypothesis,
-                filtered_ball,
-                filtered_balls_in_image,
-                hypothetical_ball_positions,
-            })
+            Ok((
+                BallFilterOutput {
+                    ball_percepts,
+                    best_hypothesis,
+                    filtered_ball,
+                    hypothetical_ball_positions,
+                },
+                projection_camera,
+            ))
         })?;
 
-        ball_percepts_pub.publish(&output.ball_percepts).await?;
-        filter_state_pub.publish(&output.filter_state).await?;
+        ball_percepts_pub
+            .publish(node.clock().now(), &output.ball_percepts)
+            .await?;
+        filter_state_pub
+            .publish_if_subscribed(node.clock().now(), || async { &ball_filter })
+            .await?;
         best_ball_hypothesis_pub
-            .publish(&output.best_hypothesis)
+            .publish_if_subscribed(node.clock().now(), || async { &output.best_hypothesis })
             .await?;
         filtered_balls_in_image_pub
-            .publish(&output.filtered_balls_in_image)
+            .publish_if_subscribed(node.clock().now(), || async {
+                block_in_place(|| {
+                    let Some(camera) = projection_camera else {
+                        return vec![];
+                    };
+                    let output_balls: Vec<_> = ball_filter
+                        .hypotheses
+                        .iter()
+                        .filter(|hypothesis| {
+                            hypothesis.validity >= parameters.validity_output_threshold
+                        })
+                        .map(|hypothesis| hypothesis.position())
+                        .collect();
+                    project_to_image(&output_balls, &camera.inner, field_dimensions.ball_radius)
+                })
+            })
             .await?;
 
-        ball_position_pub.publish(&output.filtered_ball).await?;
+        ball_position_pub
+            .publish(node.clock().now(), &output.filtered_ball)
+            .await?;
         hypothetical_ball_positions_pub
-            .publish(&output.hypothetical_ball_positions)
+            .publish(node.clock().now(), &output.hypothetical_ball_positions)
             .await?;
     }
 }
@@ -556,9 +556,9 @@ fn is_visible_to_camera(
 
 #[cfg(test)]
 mod tests {
+    use filtering::multivariate_normal_distribution::MultivariateNormalDistribution;
     use linear_algebra::point;
     use nalgebra::vector;
-    use types::multivariate_normal_distribution::MultivariateNormalDistribution;
 
     use super::*;
 
@@ -594,7 +594,7 @@ mod tests {
             linear_algebra::vector![640.0, 544.0],
             linear_algebra::Isometry3::identity(),
             linear_algebra::Isometry3::identity(),
-            linear_algebra::Isometry3::from_translation(0.0, 0.0, 1.0),
+            linear_algebra::Isometry3::from_translation(linear_algebra::vector![0.0, 0.0, 1.0]),
         );
         let position = camera
             .pixel_to_ground_with_z(point![320.0, 520.0], 0.105)

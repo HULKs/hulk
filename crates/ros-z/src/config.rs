@@ -5,7 +5,7 @@
 //! for zero-cost abstraction after first access.
 //!
 //! # Architecture
-//! - Common overrides: 10 settings shared between router and session
+//! - Common overrides: 9 settings shared between router and session
 //! - Router-specific: 5 settings unique to router mode
 //! - Session-specific: 6 settings unique to peer mode
 //!
@@ -45,7 +45,7 @@ pub struct ConfigOverride {
     pub reason: &'static str,
 }
 
-/// Common overrides shared between router and session configs (10 settings)
+/// Common overrides shared between router and session configs (9 settings)
 fn common_overrides() -> &'static [ConfigOverride] {
     static COMMON: LazyLock<Vec<ConfigOverride>> = LazyLock::new(|| {
         vec![
@@ -93,11 +93,6 @@ fn common_overrides() -> &'static [ConfigOverride] {
                 key: "transport/link/tx/keep_alive",
                 value: serde_json::json!(2),
                 reason: "Decreased from 4 to 2 for loopback where packet loss is minimal",
-            },
-            ConfigOverride {
-                key: "transport/shared_memory/enabled",
-                value: serde_json::json!(false),
-                reason: "Disabled by default until fully tested in production deployments",
             },
         ]
     });
@@ -570,7 +565,7 @@ mod tests {
     async fn test_router_config_creates_valid_session() {
         // Use port 0 to let OS assign an available port
         let config = RouterConfigBuilder::new()
-            .with_listen_endpoint("tcp/[::]:0")
+            .with_listen_endpoint("tcp/127.0.0.1:0")
             .build_config()
             .expect("Failed to build router config");
 
@@ -584,7 +579,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_session_config_creates_valid_session() {
-        let config = session_config().expect("Failed to build session config");
+        let config = SessionConfigBuilder::new()
+            .with_override("connect/endpoints", serde_json::json!([]), "test isolation")
+            .build_config()
+            .expect("Failed to build session config");
 
         let session = zenoh::open(config).await;
         assert!(

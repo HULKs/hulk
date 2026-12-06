@@ -21,9 +21,7 @@ async fn wait_until(check: impl Fn() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cached_and_observed_subscriptions_replay_retained_values_unless_overridden()
 -> ros_z_debug::Result<()> {
-    let context = ContextBuilder::default()
-        .disable_multicast_scouting()
-        .with_connect_endpoints(Vec::<String>::new())
+    let context = ContextBuilder::isolated_for_test()
         .with_listen_endpoints(Vec::<String>::new())
         .build()
         .await?;
@@ -45,7 +43,11 @@ async fn cached_and_observed_subscriptions_replay_retained_values_unless_overrid
         })
         .build()
         .await?;
-    assert!(publisher.publish_if_subscribed(|| async { 42 }).await?);
+    assert!(
+        publisher
+            .publish_if_subscribed(robot.clock().now(), || async { 42 })
+            .await?
+    );
     let cached = cached.await?;
 
     let observer = TopicObserver::new(twix, TopicObserverOptions::default());
@@ -76,16 +78,14 @@ async fn cached_and_observed_subscriptions_replay_retained_values_unless_overrid
     );
     assert!(volatile.latest().is_none());
 
-    publisher.publish(&43).await?;
+    publisher.publish(robot.clock().now(), &43).await?;
     wait_until(|| volatile.latest().is_some_and(|record| record.value == 43)).await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observations_adapt_durability_when_publishers_change() -> ros_z_debug::Result<()> {
-    let context = ContextBuilder::default()
-        .disable_multicast_scouting()
-        .with_connect_endpoints(Vec::<String>::new())
+    let context = ContextBuilder::isolated_for_test()
         .with_listen_endpoints(Vec::<String>::new())
         .build()
         .await?;
@@ -115,7 +115,7 @@ async fn observations_adapt_durability_when_publishers_change() -> ros_z_debug::
         .build()
         .await?;
     drop(volatile);
-    retained.publish(&2).await?;
+    retained.publish(robot.clock().now(), &2).await?;
     wait_until(|| {
         subscriptions_have_durability(QosDurability::TransientLocal)
             && typed.latest().is_some_and(|record| record.value == 2)
@@ -125,7 +125,7 @@ async fn observations_adapt_durability_when_publishers_change() -> ros_z_debug::
 
     let volatile = robot.publisher::<i32>("layout").build().await?;
     wait_until(|| subscriptions_have_durability(QosDurability::Volatile)).await;
-    volatile.publish(&3).await?;
+    volatile.publish(robot.clock().now(), &3).await?;
     wait_until(|| {
         typed.latest().is_some_and(|record| record.value == 3)
             && dynamic.latest_json() == Some(serde_json::json!(3))

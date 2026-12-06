@@ -11,7 +11,7 @@ struct AlignmentMessage {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn publisher_message_id_is_reserved_and_observable() {
-    let context = ContextBuilder::default()
+    let context = ContextBuilder::isolated_for_test()
         .build()
         .await
         .expect("Failed to create context");
@@ -40,7 +40,7 @@ async fn publisher_message_id_is_reserved_and_observable() {
     );
 
     let message = AlignmentMessage { value: 42 };
-    let publish = publisher.prepare();
+    let publish = publisher.prepare(node.clock().now());
     let publication_id = publish.id();
 
     publish
@@ -59,7 +59,7 @@ async fn publisher_message_id_is_reserved_and_observable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn publisher_direct_publish_attaches_publication_id() {
-    let context = ContextBuilder::default()
+    let context = ContextBuilder::isolated_for_test()
         .build()
         .await
         .expect("Failed to create context");
@@ -90,7 +90,7 @@ async fn publisher_direct_publish_attaches_publication_id() {
     let message = AlignmentMessage { value: 7 };
 
     publisher
-        .publish(&message)
+        .publish(node.clock().now(), &message)
         .await
         .expect("Failed to publish message");
 

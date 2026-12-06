@@ -17,7 +17,6 @@ use crate::{
         PublisherBuilder, RawPayload, RawPayloadCodec, RawSubscriberBuilder, SubscriberBuilder,
     },
     service::{ServiceClientBuilder, ServiceServerBuilder},
-    shm::ShmConfig,
     time::{Clock, Timer},
     topic_name::{validate_namespace, validate_node_name},
 };
@@ -42,7 +41,6 @@ pub struct Node {
     pub(crate) graph: Arc<Graph>,
     _lv_token: LivelinessToken,
     pub(crate) clock: Clock,
-    pub(crate) shm_config: Option<Arc<ShmConfig>>,
     runtime_parameter_inputs: RuntimeParameterInputs,
     parameter_binding_state: Arc<parking_lot::Mutex<bool>>,
     /// Optional schema service for this node.
@@ -66,7 +64,6 @@ pub struct NodeBuilder {
     pub(crate) counter: Arc<GlobalCounter>,
     pub(crate) graph: Arc<Graph>,
     pub(crate) clock: Clock,
-    pub(crate) shm_config: Option<Arc<ShmConfig>>,
     pub(crate) runtime_parameter_inputs: RuntimeParameterInputs,
     /// Whether this node should expose its default schema service.
     pub(crate) enable_schema_service: bool,
@@ -94,33 +91,6 @@ impl NodeBuilder {
     {
         self.runtime_parameter_inputs.parameter_layers =
             layers.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Override SHM configuration for this node (and its publishers).
-    ///
-    /// This overrides the context-level SHM configuration for all publishers
-    /// created from this node.
-    ///
-    /// # Example
-    /// ```no_run
-    /// use ros_z::shm::{ShmConfig, ShmProviderBuilder};
-    /// use std::sync::Arc;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// # let context = ros_z::context::ContextBuilder::default().build().await?;
-    /// let provider = Arc::new(ShmProviderBuilder::new(20 * 1024 * 1024).build()?);
-    /// let config = ShmConfig::new(provider).with_threshold(5_000);
-    ///
-    /// let node = context.create_node("my_node")
-    ///     .with_shm_config(config)
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_shm_config(mut self, config: ShmConfig) -> Self {
-        self.shm_config = Some(Arc::new(config));
         self
     }
 
@@ -190,7 +160,6 @@ impl NodeBuilder {
                 self.counter.clone(),
                 node.clone(),
                 self.clock.clone(),
-                self.shm_config.clone(),
                 None,
             );
             let service = SchemaService::new(schema_context).await?;
@@ -211,7 +180,6 @@ impl NodeBuilder {
             _lv_token: lv_token,
             graph: self.graph,
             clock: self.clock,
-            shm_config: self.shm_config,
             runtime_parameter_inputs: self.runtime_parameter_inputs,
             parameter_binding_state: Arc::new(parking_lot::Mutex::new(false)),
             schema_service,
@@ -412,7 +380,6 @@ impl Node {
             self.counter.clone(),
             self.entity.clone(),
             self.clock.clone(),
-            self.shm_config.clone(),
             self.schema_service().map(|service| service.registrar()),
         )
     }
@@ -457,7 +424,7 @@ impl Node {
     /// let mut message = DynamicStruct::default_for_schema(&schema)?;
     /// message.set("data", "Hello, world!")?;
     /// let payload = DynamicPayload::from_struct(message)?;
-    /// publisher.publish(&payload).await?;
+    /// publisher.publish(node.clock().now(), &payload).await?;
     /// ```
     pub fn dynamic_publisher(
         &self,

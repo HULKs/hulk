@@ -2,7 +2,9 @@ use std::{boxed::Box, future::Future, pin::Pin};
 use std::{sync::Arc, time::Duration};
 
 use color_eyre::Result;
-use filtering::kalman_filter::KalmanFilter;
+use filtering::{
+    kalman_filter::KalmanFilter, multivariate_normal_distribution::MultivariateNormalDistribution,
+};
 use geometry::rectangle::Rectangle;
 use hsl_network_messages::PlayerNumber;
 use itertools::{chain, iproduct};
@@ -19,7 +21,6 @@ use tokio::task::block_in_place;
 use types::fall_detection::{FallDetection, Posture};
 use types::{
     field_dimensions::FieldDimensions,
-    multivariate_normal_distribution::MultivariateNormalDistribution,
     object_detection::{Object, RobocupObjectLabel},
     obstacle_filter::Hypothesis,
     obstacles::{Obstacle, ObstacleKind},
@@ -191,9 +192,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
                 for output in outputs {
                     obstacle_filter_hypotheses_pub
-                        .publish(&output.hypotheses)
+                        .publish(node.clock().now(), &output.hypotheses)
                         .await?;
-                    obstacles_pub.publish(&output.obstacles).await?;
+                    obstacles_pub.publish(node.clock().now(), &output.obstacles).await?;
                 }
             }
             received_player_states = player_states_subscriber.recv() => {
@@ -257,9 +258,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
                 if let Some(output) = output {
                     obstacle_filter_hypotheses_pub
-                        .publish(&output.hypotheses)
+                        .publish(node.clock().now(), &output.hypotheses)
                         .await?;
-                    obstacles_pub.publish(&output.obstacles).await?;
+                    obstacles_pub.publish(node.clock().now(), &output.obstacles).await?;
                 }
             }
         }
