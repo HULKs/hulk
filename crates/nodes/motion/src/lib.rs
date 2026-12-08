@@ -583,8 +583,15 @@ impl MotionState {
                 head_motion,
                 command,
             } => {
-                self.infer_walk(head_motion, command, clock, parameters, do_inference)
-                    .await?
+                self.infer_walk(
+                    head_motion,
+                    command,
+                    clock,
+                    parameters,
+                    joint_limits,
+                    do_inference,
+                )
+                .await?
             }
             MotionPlan::Kick {
                 head_motion,
@@ -734,6 +741,7 @@ impl MotionState {
         command: WalkCommand,
         clock: &Clock,
         parameters: &Parameters,
+        joint_limits: &JointLimits,
         do_inference: bool,
     ) -> Result<RobotCommand> {
         let request = InferenceRequest::new(
@@ -742,29 +750,31 @@ impl MotionState {
             clock.now(),
             parameters.inference_timeout,
         );
-        let body_future = async {
-            if do_inference {
-                self.walk_inference_client
-                    .call_with_timeout_async(&request, parameters.inference_timeout)
-                    .await
-            } else {
-                Ok(Ok(BodyJoints::from(self.last_joints_command.clone())))
-            }
-        };
-        let head_future = self
-            .head_motion_client
-            .call_with_timeout_async(&head_motion, parameters.head_motion_timeout);
-        let (body_result, head_result) = tokio::join!(body_future, head_future);
-        let head = match head_result {
-            Ok(Ok(head)) => head,
-            Ok(Err(error)) => {
-                error!(%error, "Head motion failed, damping head joints");
-                HeadJoints::fill(MotorCommand::damping())
-            }
-            Err(error) => {
-                error!(%error, "Failed to call HeadMotion service, damping head joints");
-                HeadJoints::fill(MotorCommand::damping())
-            }
+        let head = self.head_motion.command(
+            &head_motion,
+            &parameters.head_motion,
+            joint_limits,
+            HeadMotionInputs {
+                ground_to_robot: self.ground_to_robot.get_latest().as_deref(),
+                camera_matrix: self
+                    .camera_matrix
+                    .get_latest()
+                    .as_deref()
+                    .map(|camera| &camera.inner),
+                field_width: self.field_dimensions.get_latest().map(|field| field.width),
+                global_field_side: self
+                    .game_controller_state
+                    .get_latest()
+                    .map(|game| game.global_field_side),
+            },
+            clock.now(),
+        );
+        let body_result = if do_inference {
+            self.walk_inference_client
+                .call_with_timeout_async(&request, parameters.inference_timeout)
+                .await
+        } else {
+            Ok(Ok(BodyJoints::from(self.last_joints_command.clone())))
         };
         Ok(match body_result {
             Ok(Ok(body)) => RobotCommand::Custom {
@@ -772,12 +782,12 @@ impl MotionState {
             },
             Ok(Err(error)) => {
                 error!(%error, "Walk inference failed, sending RobotCommand::Damping");
-                self.send_emergency_stop_signal().await?;
+                self.send_emergency_stop_signal(clock.now()).await?;
                 RobotCommand::Damping
             }
             Err(error) => {
                 error!(%error, "Failed to call walk inference, sending RobotCommand::Damping");
-                self.send_emergency_stop_signal().await?;
+                self.send_emergency_stop_signal(clock.now()).await?;
                 RobotCommand::Damping
             }
         })
