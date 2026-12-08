@@ -14,8 +14,6 @@ const FRAME_SIZE: usize = 73;
 pub(crate) const INPUT_SIZE: usize = HISTORY_LENGTH * FRAME_SIZE;
 pub(crate) const OUTPUT_SIZE: usize = 21;
 
-// Contract of k1_velocity_symmetric_muon/2026-11-01_11-57-38:
-// the 20 body joints retain the original serial pose/scales/gains; head is excluded.
 pub(crate) struct HulksWalk {
     parameters: Arc<Parameters>,
     history: VecDeque<[f32; FRAME_SIZE]>,
@@ -115,8 +113,6 @@ impl HulksWalk {
 
     pub(crate) fn decode(&mut self, actions: &[f32; OUTPUT_SIZE]) -> Joints<MotorCommand> {
         self.previous_action = *actions;
-        // Match GaitFrequencyAction.process_actions: replace the offset, then advance
-        // exactly once per policy action (not on sensor updates or cached reads).
         self.frequency = 1.5 + actions[20].clamp(-0.5, 0.5);
         self.phase = if self.has_velocity_command {
             (self.phase + 0.02 * self.frequency).rem_euclid(1.0)

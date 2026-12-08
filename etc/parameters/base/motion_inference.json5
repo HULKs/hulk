@@ -41,7 +41,6 @@
     progress_rate: 1.5,
   },
   walk: {
-    // 0.25 * effort_limit / stiffness from training, in serial joint order.
     action_scale: {
       head: { yaw: 0.15, pitch: 0.15 },
       left_arm: { shoulder_pitch: 0.35, shoulder_roll: 0.35, shoulder_yaw: 0.35, elbow: 0.35 },
@@ -55,7 +54,6 @@
     Walk: {
       model_file: "K1_HULKs_walk.onnx",
       action_limit: 2.0,
-      // Serial K1 HOME_KEYFRAME used by training.
       offset: {
         head: { yaw: 0.0, pitch: 0.0 },
         left_arm: { shoulder_pitch: 0.0, shoulder_roll: -1.4, shoulder_yaw: 0.0, elbow: -0.4 },
