@@ -2,10 +2,13 @@ mod player;
 
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
-use color_eyre::{Result, eyre::WrapErr};
+use color_eyre::{
+    Result,
+    eyre::{OptionExt, WrapErr, ensure},
+};
 use ros_z::{prelude::*, qos::QosHistory};
 use serde::{Deserialize, Serialize};
-use tokio::task::spawn_blocking;
+use tokio::{process::Command, task::spawn_blocking, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use types::audio::{SOUND_REQUEST_TOPIC, Sound, SpeakerRequest};
@@ -16,6 +19,8 @@ pub struct Parameters {
     pub enabled: bool,
     pub sounds_directory: PathBuf,
     pub hardware_device_name: String,
+    #[serde(default)]
+    pub usb_volume_percent: Option<u8>,
     pub playback_timeout: Duration,
 }
 
@@ -35,6 +40,16 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
 
+    let startup_parameters = parameters.snapshot();
+    let startup_parameters = startup_parameters.typed();
+    if startup_parameters.enabled
+        && let Some(volume) = startup_parameters.usb_volume_percent
+        && let Err(error) =
+            set_output_volume(&startup_parameters.hardware_device_name, volume).await
+    {
+        warn!(volume, "failed to set startup sound volume: {error:#}");
+    }
+
     loop {
         let SpeakerRequest::PlaySound { sound } = sound_sub.recv().await?;
         let snapshot = parameters.snapshot();
@@ -47,6 +62,35 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             warn!(%sound, "failed to play sound: {error:#}");
         }
     }
+}
+
+async fn set_output_volume(device: &str, volume: u8) -> Result<()> {
+    ensure!(
+        volume <= 100,
+        "USB output volume must be between 0 and 100 percent"
+    );
+    let sink = device
+        .strip_prefix("pulse:DEVICE=")
+        .filter(|sink| !sink.is_empty())
+        .ok_or_eyre("USB output volume requires a named PulseAudio sink (pulse:DEVICE=...)")?;
+    let volume = format!("{volume}%");
+    let output = timeout(
+        Duration::from_secs(3),
+        Command::new("/usr/bin/pactl")
+            .args(["--", "set-sink-volume", sink, &volume])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .wrap_err("timed out setting PulseAudio sink volume")?
+    .wrap_err("failed to run pactl")?;
+    ensure!(
+        output.status.success(),
+        "pactl exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 fn sound_path(parameters: &Parameters, sound: Sound) -> PathBuf {

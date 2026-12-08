@@ -1,6 +1,7 @@
 {
   enabled: true,
   sounds_directory: "etc/sounds",
-  hardware_device_name: "default",
+  hardware_device_name: "pulse:DEVICE=alsa_output.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.analog-stereo",
+  usb_volume_percent: 50,
   playback_timeout: { secs: 10, nanos: 0 },
 }
