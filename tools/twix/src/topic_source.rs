@@ -72,7 +72,7 @@ impl TopicSourceEditor {
             )
             .on_hover_text(concat!(
                 "Topic followed by a field path, for example ",
-                "detected_objects.inner[2].bounding_box.confidence. ",
+                "detected_objects[2].bounding_box.confidence. ",
                 "Enter only the topic for the whole message. ",
                 "Use arrow keys to choose a completion, Enter or click to apply, Escape to dismiss. ",
                 "Tab and Shift+Tab move between controls without applying.",
@@ -307,11 +307,7 @@ mod tests {
         let topics = ["detected_objects", "status", "status.v2"].map(String::from);
         for (input, topic, field_path) in [
             ("detected_objects", "detected_objects", ""),
-            (
-                "detected_objects.inner[2].x",
-                "detected_objects",
-                ".inner[2].x",
-            ),
+            ("detected_objects[2].x", "detected_objects", "[2].x"),
             ("detected_objects[2]", "detected_objects", "[2]"),
             ("status.v2::Walking", "status.v2", "::Walking"),
             ("undiscovered.pose", "undiscovered", ".pose"),

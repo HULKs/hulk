@@ -25,7 +25,7 @@ pub(in crate::panels::image) struct HorizonOverlay {
 
 impl ImageOverlay for HorizonOverlay {
     fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::new::<TimeWrapper<CameraMatrix>>(
+        vec![OverlayInput::wrapped::<TimeWrapper<CameraMatrix>>(
             "camera_matrix",
             Selection::Bracket {
                 max_gap: Duration::from_millis(100),

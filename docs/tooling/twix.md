@@ -96,8 +96,8 @@ Choose a panel from the **+** picker.
 The Text and Plot panels' **Topic** inputs accept both a topic and a nested field path.
 In Text, enter just the topic to display its whole message, or append a field path with a dot and press Enter:
 
-- `detected_objects.inner` selects the wrapped detections.
-- `detected_objects.inner[2].bounding_box.confidence` selects the third detected object's confidence.
+- `detected_objects` selects all detections.
+- `detected_objects[2].bounding_box.confidence` selects the third detected object's confidence.
   Arrays and sequences use zero-based indices, and paths can continue through nested structs and arrays.
 - `status.state::Walking.speed` selects a field in an enum variant's payload.
   The selected value is unavailable while another variant is active.
@@ -105,7 +105,7 @@ In Text, enter just the topic to display its whole message, or append a field pa
   Field and variant names can be JSON-quoted.
 
 Topics and fields autocomplete in the same input.
-Array completions include templates such as `detected_objects.inner[...]`.
+Array completions include templates such as `detected_objects[...]`.
 Selecting a template highlights `...` so you can replace it with an index, move past the closing bracket, and continue into the element's fields.
 Templates also work when the current array is empty.
 For a topic whose root is an array, use `topic[2]`.
@@ -134,7 +134,7 @@ For topic names containing dots, the longest matching discovered topic takes pre
 
 ## Plot panel
 
-Enter a numeric topic or field in the **Topic** input, for example `detected_objects.inner[2].bounding_box.confidence`.
+Enter a numeric topic or field in the **Topic** input, for example `detected_objects[2].bounding_box.confidence`.
 Use **Add item** to compare several sources on the same axes, and hover over a line to see its values.
 Each item's style button switches between a line and individual samples, and its info button shows the item's status and any selection problem.
 Gaps in a line mean the value was unavailable, for example an absent optional or a missing array element.

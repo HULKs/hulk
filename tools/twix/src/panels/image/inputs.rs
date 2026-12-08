@@ -56,11 +56,16 @@ pub(super) struct OverlayInput {
 }
 
 impl OverlayInput {
-    pub fn new<T: Message>(topic: &str, selection: Selection) -> Self {
-        let mut source = TopicSource::new(
+    pub fn wrapped<T: Message>(topic: &str, selection: Selection) -> Self {
+        Self::new::<T>(
             topic,
+            selection,
             TimeProjection::field(".time", TimeEncoding::RosZTime).expect("overlay timestamp"),
-        );
+        )
+    }
+
+    pub fn new<T: Message>(topic: &str, selection: Selection, projection: TimeProjection) -> Self {
+        let mut source = TopicSource::new(topic, projection);
         source.expected_type = Some(T::type_info());
         Self {
             source,

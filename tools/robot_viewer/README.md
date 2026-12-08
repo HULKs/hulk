@@ -4,7 +4,7 @@ Robot Viewer renders camera, perception, and robot-state streams using the displ
 
 ## Temporal Alignment
 
-- Camera images are buffered by their `TimeWrapper` timestamp.
+- Camera images are buffered by their capture source time.
 - The displayed image timestamp is chosen from the latest field-mark association timestamp if that exact image is still buffered, then the latest detection timestamp if that exact image is still buffered, then the newest camera image.
 - Association or detection frames more than 1 second older than the newest camera image are ignored as stale, so the viewer does not freeze on old processed output.
 - Field-mark associations and detections are rendered only when their timestamp exactly matches the displayed image.

@@ -4,12 +4,12 @@ use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{DragValue, Ui};
 use ros_z::time::Time;
-use ros_z_debug::{SampleRecord, query::plan::Selection};
-use twix_visualization::twix_painter::TwixPainter;
-use types::{
-    object_detection::{Object, RobocupObjectLabel},
-    time_wrapper::TimeWrapper,
+use ros_z_debug::{
+    SampleRecord,
+    query::{TimeProjection, plan::Selection},
 };
+use twix_visualization::twix_painter::TwixPainter;
+use types::object_detection::{Object, RobocupObjectLabel};
 
 use super::super::{
     image_overlay::ImageOverlay,
@@ -32,11 +32,18 @@ impl Default for ObjectDetectionOverlay {
     }
 }
 
-type Detections = TimeWrapper<Vec<Object<RobocupObjectLabel>>>;
+type Detections = Vec<Object<RobocupObjectLabel>>;
 
 impl ImageOverlay for ObjectDetectionOverlay {
     fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::new::<Detections>("detected_objects", Selection::Exact).prefer_frame()]
+        vec![
+            OverlayInput::new::<Detections>(
+                "detected_objects",
+                Selection::Exact,
+                TimeProjection::SourceTime,
+            )
+            .prefer_frame(),
+        ]
     }
 
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
@@ -67,11 +74,7 @@ impl ImageOverlay for ObjectDetectionOverlay {
         let Some(object_detections) = &self.sample else {
             return;
         };
-        paint_bounding_boxes(
-            painter,
-            &object_detections.value.inner,
-            self.confidence_threshold,
-        );
+        paint_bounding_boxes(painter, &object_detections.value, self.confidence_threshold);
     }
 }
 
