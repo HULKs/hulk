@@ -311,8 +311,6 @@ impl Execution {
                         walk.to_tensor().to_vec()
                     }
                     InferenceCommand::Kick(KickCommand { soft, request }) => {
-                        // No walking velocity is requested while kicking. Keep recent sensor
-                        // history and re-encode actual targets, not the kick policy's actions.
                         walk.set_previous_target(&sensor.last_commanded_position);
                         walk.set_gait(
                             kick.phase,

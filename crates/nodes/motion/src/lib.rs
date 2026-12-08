@@ -742,7 +742,7 @@ impl MotionState {
             clock.now(),
             parameters.inference_timeout,
         );
-        let body_fut = async {
+        let body_future = async {
             if do_inference {
                 self.walk_inference_client
                     .call_with_timeout_async(&request, parameters.inference_timeout)
@@ -751,10 +751,10 @@ impl MotionState {
                 Ok(Ok(BodyJoints::from(self.last_joints_command.clone())))
             }
         };
-        let head_fut = self
+        let head_future = self
             .head_motion_client
             .call_with_timeout_async(&head_motion, parameters.head_motion_timeout);
-        let (body_result, head_result) = tokio::join!(body_fut, head_fut);
+        let (body_result, head_result) = tokio::join!(body_future, head_future);
         let head = match head_result {
             Ok(Ok(head)) => head,
             Ok(Err(error)) => {
