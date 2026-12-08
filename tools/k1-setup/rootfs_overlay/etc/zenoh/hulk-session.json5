@@ -1,5 +1,6 @@
 {
   mode: "client",
+  timestamping: { enabled: true },
   connect: { endpoints: ["tcp/127.0.0.1:7447"] },
   listen: { endpoints: [] },
   scouting: {

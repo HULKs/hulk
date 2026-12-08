@@ -36,7 +36,7 @@ pub(crate) struct RobotViewerApp {
     widget: BevyWidget,
     state: SharedState,
     namespace: String,
-    router: String,
+    router: Option<String>,
     pose_source: PoseSource,
     camera_texture: Option<TextureHandle>,
     camera_texture_sequence: u64,
@@ -80,7 +80,7 @@ impl RobotViewerApp {
         creation_context.egui_ctx.set_visuals(egui::Visuals::dark());
 
         let namespace = arguments.namespace();
-        let router = arguments.router_display();
+        let router = arguments.router.clone();
         let state = Arc::new(Mutex::new(ViewerState::default()));
 
         let mut widget = BevyWidget::new(

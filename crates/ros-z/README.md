@@ -49,6 +49,12 @@ let server = node.service_server::<AddTwoInts>("add_two_ints").build().await?;
 let client = node.service_client::<AddTwoInts>("add_two_ints").build().await?;
 ```
 
+## Zenoh session configuration
+
+`ContextBuilder::default()` initializes a `zenoh::Config::default()`; `build()` opens the session. The builder does not read a transport configuration file or enable transport timestamps. To configure a session, prepare a `zenoh::Config` (for example with `from_file`, `from_env`, or `insert_json5`) and pass it to `with_zenoh_config`. The builder uses it unchanged. `ROS_Z_NAMESPACE` sets the default node namespace independently of transport configuration.
+
+For `rosz`, `twix`, `robot_viewer`, and `hulk_ros_z`, `--config PATH` selects a native Zenoh configuration file. Without the flag these applications use the file named by `ZENOH_CONFIG`, if set, or native defaults. They load only the selected file and report an error if it cannot be loaded. Use trusted configuration files: Zenoh can load referenced plugin configurations. `robot_viewer --router ENDPOINT` instead builds a standalone client configuration and ignores `ZENOH_CONFIG`; it cannot be combined with `--config`.
+
 ## Name Rules
 
 `ros-z` uses Zenoh-native concrete graph names.

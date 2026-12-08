@@ -58,6 +58,14 @@ struct Arguments {
     /// Target ROS-Z namespace, for example /42.
     namespace: Option<String>,
 
+    /// Native Zenoh session configuration file.
+    #[arg(long, env = "ZENOH_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Replace the Zenoh connection endpoints (repeatable).
+    #[arg(long, value_name = "ENDPOINT")]
+    connect: Vec<String>,
+
     /// Alternative repository root for local Twix version checks.
     #[arg(long)]
     repository_root: Option<PathBuf>,
@@ -65,6 +73,24 @@ struct Arguments {
     /// Start with one blank workspace, ignoring the saved session.
     #[arg(long)]
     clear: bool,
+}
+
+impl Arguments {
+    fn zenoh_config(&self) -> zenoh::Result<zenoh::Config> {
+        let mut config = self
+            .config
+            .as_deref()
+            .map(zenoh::Config::from_file)
+            .transpose()?
+            .unwrap_or_default();
+        if !self.connect.is_empty() {
+            config.insert_json5(
+                "connect/endpoints",
+                &serde_json::json!(self.connect).to_string(),
+            )?;
+        }
+        Ok(config)
+    }
 }
 
 struct TwixApp {
@@ -245,6 +271,9 @@ fn main() -> eframe::Result<()> {
     color_eyre::install().expect("failed to install color-eyre");
     setup_logger().expect("failed to setup logger");
     let arguments = Arguments::parse();
+    let zenoh_config = arguments
+        .zenoh_config()
+        .map_err(eframe::Error::AppCreation)?;
     let repository = arguments
         .repository_root
         .clone()
@@ -288,7 +317,11 @@ fn main() -> eframe::Result<()> {
                 .clone()
                 .or_else(|| creation_context.storage?.get_string("namespace"))
                 .unwrap_or_else(|| "/".to_string());
-            let backend = runtime.block_on(RobotBackend::new(runtime_handle.clone(), namespace))?;
+            let backend = runtime.block_on(RobotBackend::new(
+                runtime_handle.clone(),
+                namespace,
+                zenoh_config,
+            ))?;
             Ok(Box::new(TwixApp::create(
                 creation_context,
                 arguments.clone(),
@@ -298,4 +331,58 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs};
+
+    use super::*;
+
+    #[test]
+    fn connect_replaces_only_the_configured_endpoints() {
+        let base = r#"{
+            mode: "client",
+            connect: { endpoints: ["tcp/127.0.0.1:7447"], timeout_ms: 500 },
+            listen: { endpoints: ["tcp/127.0.0.1:0"] },
+            scouting: { multicast: { enabled: false } },
+        }"#;
+        let path = env::temp_dir().join(format!("twix-connect-{}.json5", uuid::Uuid::new_v4()));
+        fs::write(&path, base).unwrap();
+
+        let mut command = vec!["twix", "/42", "--config", path.to_str().unwrap()];
+        let without_connect = Arguments::parse_from(&command).zenoh_config();
+        command.extend([
+            "--connect",
+            "tcp/10.0.24.42:7447",
+            "--connect",
+            "tcp/10.0.24.43:7447",
+        ]);
+        let with_connect = Arguments::parse_from(&command).zenoh_config();
+        fs::remove_file(path).unwrap();
+
+        let mut expected = serde_json::to_value(zenoh::Config::from_json5(base).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(without_connect.unwrap()).unwrap(),
+            expected
+        );
+        expected["connect"]["endpoints"] =
+            serde_json::json!(["tcp/10.0.24.42:7447", "tcp/10.0.24.43:7447"]);
+        assert_eq!(
+            serde_json::to_value(with_connect.unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn invalid_endpoint_is_rejected_during_config_construction() {
+        let arguments = Arguments {
+            namespace: None,
+            config: None,
+            connect: vec!["not-an-endpoint".to_owned()],
+            repository_root: None,
+            clear: false,
+        };
+        assert!(arguments.zenoh_config().is_err());
+    }
 }

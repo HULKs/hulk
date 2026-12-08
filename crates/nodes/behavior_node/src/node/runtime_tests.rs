@@ -14,11 +14,7 @@ async fn real_search_and_behavior_nodes_start_and_share_live_cell_geometry() -> 
         include_str!("../../../../../etc/parameters/base/search_suggestor.json5"),
     )?;
     let context = Arc::new(
-        ContextBuilder::default()
-            .with_mode("peer")
-            .disable_multicast_scouting()
-            .with_connect_endpoints(std::iter::empty::<&str>())
-            .with_listen_endpoints(["tcp/127.0.0.1:0"])
+        ContextBuilder::isolated_for_test()
             .with_parameter_layers([layer.path().to_path_buf()])
             .build()
             .await?,
