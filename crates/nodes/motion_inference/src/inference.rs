@@ -166,10 +166,10 @@ impl Inference {
                 return;
             }
             if active.policy.is_locomotion() && policy.is_locomotion() {
-                if policy == Policy::Walk {
-                    if let State::Locomotion { walk, .. } = &mut active.state {
-                        walk.set_previous_action_from_target(&sensor.last_commanded_position);
-                    }
+                if policy == Policy::Walk
+                    && let State::Locomotion { walk, .. } = &mut active.state
+                {
+                    walk.set_previous_action_from_target(&sensor.last_commanded_position);
                 }
                 active.policy = policy;
                 return;
@@ -281,14 +281,14 @@ impl Execution {
     }
 
     fn advance(&mut self, seconds: f32, standing: bool) {
-        if let State::Locomotion { walk, kick } = &mut self.state {
-            if self.policy != Policy::Walk {
-                kick.advance(seconds, standing);
-                walk.set_gait(
-                    kick.phase,
-                    kick.parameters.locomotion.base_frequency + kick.frequency_offset,
-                );
-            }
+        if let State::Locomotion { walk, kick } = &mut self.state
+            && self.policy != Policy::Walk
+        {
+            kick.advance(seconds, standing);
+            walk.set_gait(
+                kick.phase,
+                kick.parameters.locomotion.base_frequency + kick.frequency_offset,
+            );
         }
     }
 
