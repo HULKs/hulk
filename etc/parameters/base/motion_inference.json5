@@ -40,27 +40,38 @@
     back_duration_seconds: 6.0,
     progress_rate: 1.5,
   },
+  walk: {
+    // 0.25 * effort_limit / stiffness from training, in serial joint order.
+    action_scale: {
+      head: { yaw: 0.15, pitch: 0.15 },
+      left_arm: { shoulder_pitch: 0.35, shoulder_roll: 0.35, shoulder_yaw: 0.35, elbow: 0.35 },
+      right_arm: { shoulder_pitch: 0.35, shoulder_roll: 0.35, shoulder_yaw: 0.35, elbow: 0.35 },
+      left_leg: { hip_pitch: 0.1875, hip_roll: 0.15625, hip_yaw: 0.1196875, knee: 0.21875, ankle_up: 0.1915, ankle_down: 0.1915 },
+      right_leg: { hip_pitch: 0.1875, hip_roll: 0.15625, hip_yaw: 0.1196875, knee: 0.21875, ankle_up: 0.1915, ankle_down: 0.1915 },
+    },
+  },
   // Offsets: radians. Position-PD gains: kp in Nm/rad, kd in Nm/(rad/s).
   policies: {
     Walk: {
       model_file: "K1_HULKs_walk.onnx",
       action_limit: 2.0,
+      // Serial K1 HOME_KEYFRAME used by training.
       offset: {
         head: { yaw: 0.0, pitch: 0.0 },
-        left_arm: { shoulder_pitch: 0.0, shoulder_roll: 0.0, shoulder_yaw: 0.0, elbow: 0.0 },
-        right_arm: { shoulder_pitch: 0.0, shoulder_roll: 0.0, shoulder_yaw: 0.0, elbow: 0.0 },
-        left_leg: { hip_pitch: -0.2, hip_roll: 0.0, hip_yaw: 0.0, knee: 0.4, ankle_up: -0.25, ankle_down: 0.0 },
-        right_leg: { hip_pitch: -0.2, hip_roll: 0.0, hip_yaw: 0.0, knee: 0.4, ankle_up: -0.25, ankle_down: 0.0 },
+        left_arm: { shoulder_pitch: 0.0, shoulder_roll: -1.4, shoulder_yaw: 0.0, elbow: -0.4 },
+        right_arm: { shoulder_pitch: 0.0, shoulder_roll: 1.4, shoulder_yaw: 0.0, elbow: 0.4 },
+        left_leg: { hip_pitch: -0.4, hip_roll: 0.0, hip_yaw: 0.0, knee: 0.8, ankle_up: -0.4, ankle_down: 0.0 },
+        right_leg: { hip_pitch: -0.4, hip_roll: 0.0, hip_yaw: 0.0, knee: 0.8, ankle_up: -0.4, ankle_down: 0.0 },
       },
       kp: {
         head: { yaw: 10.0, pitch: 10.0 },
-        left_arm: { shoulder_pitch: 40.0, shoulder_roll: 40.0, shoulder_yaw: 40.0, elbow: 40.0 },
-        right_arm: { shoulder_pitch: 40.0, shoulder_roll: 40.0, shoulder_yaw: 40.0, elbow: 40.0 },
-        left_leg: { hip_pitch: 80.0, hip_roll: 80.0, hip_yaw: 80.0, knee: 80.0, ankle_up: 50.0, ankle_down: 25.0 },
-        right_leg: { hip_pitch: 80.0, hip_roll: 80.0, hip_yaw: 80.0, knee: 80.0, ankle_up: 50.0, ankle_down: 25.0 },
+        left_arm: { shoulder_pitch: 10.0, shoulder_roll: 10.0, shoulder_yaw: 10.0, elbow: 10.0 },
+        right_arm: { shoulder_pitch: 10.0, shoulder_roll: 10.0, shoulder_yaw: 10.0, elbow: 10.0 },
+        left_leg: { hip_pitch: 80.0, hip_roll: 80.0, hip_yaw: 80.0, knee: 80.0, ankle_up: 50.0, ankle_down: 50.0 },
+        right_leg: { hip_pitch: 80.0, hip_roll: 80.0, hip_yaw: 80.0, knee: 80.0, ankle_up: 50.0, ankle_down: 50.0 },
       },
       kd: {
-        head: { yaw: 1.2, pitch: 1.2 },
+        head: { yaw: 1.0, pitch: 1.0 },
         left_arm: { shoulder_pitch: 1.0, shoulder_roll: 1.0, shoulder_yaw: 1.0, elbow: 1.0 },
         right_arm: { shoulder_pitch: 1.0, shoulder_roll: 1.0, shoulder_yaw: 1.0, elbow: 1.0 },
         left_leg: { hip_pitch: 4.0, hip_roll: 4.0, hip_yaw: 4.0, knee: 4.0, ankle_up: 2.0, ankle_down: 2.0 },

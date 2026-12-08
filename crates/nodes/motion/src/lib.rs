@@ -301,9 +301,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
         let policy = motion_plan.policy();
         let walking_transition = policy.is_some()
-            && policy != motion_state.inference.applied
+            && policy != motion_state.inference.last_policy
             && (policy == Some(Policy::Walk)
-                || motion_state.inference.applied == Some(Policy::Walk));
+                || motion_state.inference.last_policy == Some(Policy::Walk));
         let do_inference = motion_plan.should_run_inference(
             &mut cycles_since_last_inference,
             motion_state.inference.reset,
@@ -335,7 +335,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             &mut motion_state.inference.reset,
         );
         if matches!(robot_command, RobotCommand::Damping | RobotCommand::Prepare) {
-            motion_state.inference.finish(
+            motion_state.inference.update_after_command(
                 &robot_command,
                 None,
                 false,
@@ -363,20 +363,20 @@ fn prioritize_damping(
 
 struct InferenceState {
     reset: bool,
-    applied: Option<Policy>,
+    last_policy: Option<Policy>,
 }
 
 impl Default for InferenceState {
     fn default() -> Self {
         Self {
             reset: true,
-            applied: None,
+            last_policy: None,
         }
     }
 }
 
 impl InferenceState {
-    fn finish(
+    fn update_after_command(
         &mut self,
         command: &RobotCommand,
         policy: Option<Policy>,
@@ -385,14 +385,14 @@ impl InferenceState {
     ) {
         if !matches!(command, RobotCommand::Custom { .. }) {
             self.reset = true;
-            if self.applied == Some(Policy::Walk) {
+            if self.last_policy == Some(Policy::Walk) {
                 *last_command = Joints::fill(MotorCommand::damping());
             }
-            self.applied = None;
+            self.last_policy = None;
         } else if do_inference {
             // Cached 500 Hz commands must not consume a reset intended for the next inference.
             self.reset = false;
-            self.applied = policy;
+            self.last_policy = policy;
         }
     }
 }
@@ -622,7 +622,7 @@ impl MotionState {
         if is_get_up && matches!(robot_command, RobotCommand::Damping) {
             self.get_up_failed = true;
         }
-        self.inference.finish(
+        self.inference.update_after_command(
             &robot_command,
             policy,
             do_inference,

@@ -168,7 +168,7 @@ impl Inference {
             if active.policy.is_locomotion() && policy.is_locomotion() {
                 if policy == Policy::Walk {
                     if let State::Locomotion { walk, .. } = &mut active.state {
-                        walk.set_previous_target(&sensor.last_commanded_position);
+                        walk.set_previous_action_from_target(&sensor.last_commanded_position);
                     }
                 }
                 active.policy = policy;
@@ -268,7 +268,7 @@ impl Execution {
     ) -> Self {
         let state = match policy {
             Policy::Walk | Policy::Kick | Policy::SoftKick => State::Locomotion {
-                walk: HulksWalk::new(),
+                walk: HulksWalk::new(parameters.clone()),
                 kick: Locomotion::new(sensor, parameters, joints),
             },
             Policy::GetUp => State::GetUp(GetUp::new(sensor, now, parameters)),
@@ -311,7 +311,7 @@ impl Execution {
                         walk.to_tensor().to_vec()
                     }
                     InferenceCommand::Kick(KickCommand { soft, request }) => {
-                        walk.set_previous_target(&sensor.last_commanded_position);
+                        walk.set_previous_action_from_target(&sensor.last_commanded_position);
                         walk.set_gait(
                             kick.phase,
                             kick.parameters.locomotion.base_frequency + kick.frequency_offset,
