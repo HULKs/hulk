@@ -268,7 +268,11 @@ impl Execution {
     ) -> Self {
         let state = match policy {
             Policy::Walk | Policy::Kick | Policy::SoftKick => State::Locomotion {
-                walk: HulksWalk::new(parameters.clone()),
+                walk: {
+                    let mut walk = HulksWalk::new(parameters.clone());
+                    walk.set_previous_action_from_target(&sensor.position);
+                    walk
+                },
                 kick: Locomotion::new(sensor, parameters, joints),
             },
             Policy::GetUp => State::GetUp(GetUp::new(sensor, now, parameters)),
