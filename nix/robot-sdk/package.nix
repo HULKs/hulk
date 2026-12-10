@@ -1,9 +1,9 @@
-{ pkgs, robotPkgs, rustVersion, libraries, onnxruntime }:
+{ pkgs, robotPkgs, rustToolchain, onnxruntime }:
 let
   target = "aarch64-unknown-linux-gnu";
   compiler = robotPkgs.stdenv.cc;
-  rustToolchain =
-    (pkgs.rust-bin.stable.${rustVersion}.default.override { targets = [ target ]; }).overrideAttrs
+  crossRustToolchain =
+    (rustToolchain.override { targets = [ target ]; extensions = [ "clippy" ]; }).overrideAttrs
       (previous: {
         # The native compiler belongs in depsBuildBuild, not the toolchain's propagated host role.
         propagatedBuildInputs = pkgs.lib.remove pkgs.stdenv.cc (previous.propagatedBuildInputs or [ ]);
@@ -13,14 +13,14 @@ robotPkgs.mkShell {
   strictDeps = true;
   NIX_NO_SELF_RPATH = 1;
   nativeBuildInputs = [
-    rustToolchain
+    crossRustToolchain
     robotPkgs.buildPackages.pkg-config
     robotPkgs.rustPlatform.bindgenHook
     pkgs.util-linux
   ];
-  depsBuildBuild = [ pkgs.stdenv.cc pkgs.pkg-config pkgs.openssl ];
+  depsBuildBuild = [ pkgs.stdenv.cc ];
   # ort-sys uses pregenerated bindings and links the library shipped in the runtime bundle.
-  buildInputs = libraries ++ [ onnxruntime.out ];
+  buildInputs = with robotPkgs; [ alsa-lib systemdLibs onnxruntime.out ];
 
   CARGO_BUILD_TARGET = target;
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${compiler}/bin/${compiler.targetPrefix}cc";
@@ -38,8 +38,6 @@ robotPkgs.mkShell {
   CC_x86_64_unknown_linux_gnu = "${pkgs.stdenv.cc}/bin/cc";
   CXX_x86_64_unknown_linux_gnu = "${pkgs.stdenv.cc}/bin/c++";
   AR_x86_64_unknown_linux_gnu = "${pkgs.stdenv.cc.bintools}/bin/ar";
-  X86_64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR = "${pkgs.lib.getLib pkgs.openssl}/lib";
-  X86_64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR = "${pkgs.lib.getDev pkgs.openssl}/include";
 
   shellHook = ''
     # nix develop preserves inherited variables the SDK doesn't set itself.
