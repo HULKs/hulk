@@ -39,22 +39,24 @@
         nativeCuda = pkgs.cudaPackages_13_2;
       };
       robotLibraries = robotPkgs.callPackage ./nix/robot-dependencies.nix { };
-      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.default;
-      craneLibrary =
-        (crane.mkLib pkgs).overrideToolchain rustToolchain;
+      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
+      craneLibrary = (crane.mkLib pkgs).overrideToolchain rustToolchain;
       nativeStdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv;
-      nativeOrt = "${pkgs.lib.getLib pkgs.onnxruntime}/lib";
-
+      nativeOrt = pkgs.onnxruntime.override {
+        pythonSupport = false;
+        openvinoSupport = false;
+      };
       crateInputs = import ./nix/crate-inputs.nix {
         inherit pkgs craneLibrary rustToolchain;
       };
 
       guiLibraries = with pkgs; [ libGL libxkbcommon wayland libx11 vulkan-loader ];
+      guiRuntimeLibraries = guiLibraries ++ (with pkgs; [ libxcursor libxi fontconfig ]);
       mkCrate = {
         name,
         cargoToml,
         nativeBuildInputs ? [ ],
-        libraries ? [ ],
+        runtimeLibraries ? [ ],
       }:
         let
           package = (fromTOML (builtins.readFile cargoToml)).package;
@@ -65,7 +67,6 @@
             pname = name;
             strictDeps = true;
             inherit nativeBuildInputs;
-            buildInputs = libraries;
             cargoExtraArgs = "--locked -p ${package.name} --bin ${name}";
             doCheck = false;
           };
@@ -74,10 +75,10 @@
           inherit (inputs) src postPatch;
           cargoArtifacts = craneLibrary.buildDepsOnly (args // { inherit (inputs) dummySrc; });
           nativeBuildInputs =
-            nativeBuildInputs ++ pkgs.lib.optional (libraries != [ ]) pkgs.makeWrapper;
-          postInstall = pkgs.lib.optionalString (libraries != [ ]) ''
+            nativeBuildInputs ++ pkgs.lib.optional (runtimeLibraries != [ ]) pkgs.makeWrapper;
+          postInstall = pkgs.lib.optionalString (runtimeLibraries != [ ]) ''
             wrapProgram "$out/bin/${name}" \
-              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath libraries}
+              --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibraries}
           '';
         });
 
@@ -89,7 +90,7 @@
         name = "twix";
         cargoToml = ./tools/twix/Cargo.toml;
         nativeBuildInputs = with pkgs; [ pkg-config rustPlatform.bindgenHook ];
-        libraries = guiLibraries;
+        runtimeLibraries = guiRuntimeLibraries;
       };
       rosz = mkCrate {
         name = "rosz";
@@ -118,7 +119,7 @@
         default = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
-            rustToolchain
+            (rustToolchain.override { extensions = [ "clippy" "rustfmt" ]; })
             rust-analyzer
             cargo-nextest
             taplo
@@ -133,8 +134,7 @@
             alsa-lib
             fontconfig
             mesa
-            onnxruntime
-            openssl
+            nativeOrt
             systemdLibs
           ];
           env = {
@@ -143,9 +143,9 @@
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${nativeStdenv.cc}/bin/cc";
             # Use the wrapper's mold, not rustc's bundled LLD or a distro linker from Cargo config.
             CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=-fuse-ld=mold";
-            ORT_LIB_PATH = nativeOrt;
+            ORT_LIB_PATH = "${pkgs.lib.getLib nativeOrt}/lib";
             ORT_PREFER_DYNAMIC_LINK = "1";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibraries;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiRuntimeLibraries;
           };
         };
         android =
