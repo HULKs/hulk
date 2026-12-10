@@ -1,22 +1,23 @@
 name: Publish Nix cache
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
       - .github/workflows/nix-cache.yml
       - flake.nix
       - flake.lock
-      # Match the workspace sources and assets used by the published outputs.
+      - hulk.toml
+      # Assets declared in Cargo.toml can live anywhere inside their crate.
+      - crates/**
+      - tools/**
       - '**/*.rs'
-      - '**/*.toml'
+      - '**/Cargo.toml'
       - '**/Cargo.lock'
-      - crates/hsl_network_messages/headers/RoboCupGameControlData.hpp
-      - tools/pepsi/src/install-hulks-bundle.sh
-      - tools/pepsi/src/gammaray/**
-      - tools/twix/presets/**
+      - '**/.cargo/config'
+      - '**/.cargo/config.toml'
       - nix/**
-      - tools/k1-setup/rootfs_overlay/**
 
 permissions:
   contents: read

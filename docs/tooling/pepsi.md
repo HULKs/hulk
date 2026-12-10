@@ -54,6 +54,8 @@ Trusted developers can publish workstation and robot outputs from the locked fla
 
 This publishes the workstation tools, both Zenoh DDS bridge builds, Jetson ONNX Runtime, the robot runtime, and the `default`, `android`, and `robot-sdk` development environments with their dependencies. The cache includes NVIDIA and Android artifacts. Gammaray offline bundles are separate.
 
+Workstation Nix builds use Cargo's workspace dependency graph to select Rust sources. Declare any additional build assets under `[package.metadata.nix]` as `extra-sources = ["path/relative/to/crate"]` in the manifest of the crate that uses them.
+
 CI publishes on pushes to `main` that change the flake, inputs to these outputs, or the cache workflow. The command reads the token from `ATTIC_TOKEN` in CI and fetches Attic on demand from the locked nixpkgs.
 
 ### Build options

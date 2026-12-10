@@ -45,64 +45,54 @@
       nativeStdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv;
       nativeOrt = "${pkgs.lib.getLib pkgs.onnxruntime}/lib";
 
-      workspaceFiles = pkgs.lib.fileset.unions [
-        (craneLibrary.fileset.commonCargoSources ./.)
-        ./crates/hsl_network_messages/headers/RoboCupGameControlData.hpp
-        ./tools/pepsi/src/install-hulks-bundle.sh
-        ./tools/pepsi/src/gammaray
-      ];
+      crateInputs = import ./nix/crate-inputs.nix {
+        inherit pkgs craneLibrary rustToolchain;
+      };
 
       guiLibraries = with pkgs; [ libGL libxkbcommon wayland libx11 vulkan-loader ];
-      workspaceVersion = workspace.workspace.package.version;
-
       mkCrate = {
         name,
         cargoToml,
-        package ? name,
-        extraFiles ? [ ],
         nativeBuildInputs ? [ ],
         libraries ? [ ],
       }:
         let
-          packageVersion =
-            (fromTOML (builtins.readFile cargoToml)).package.version;
-          version = if builtins.isString packageVersion then packageVersion else workspaceVersion;
-        in
-        craneLibrary.buildPackage {
-          inherit version;
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions ([ workspaceFiles ] ++ extraFiles);
+          package = (fromTOML (builtins.readFile cargoToml)).package;
+          inputs = crateInputs cargoToml;
+          args = {
+            version = if builtins.isString package.version then package.version else workspace.workspace.package.version;
+            inherit (inputs) cargoVendorDir;
+            pname = name;
+            strictDeps = true;
+            inherit nativeBuildInputs;
+            buildInputs = libraries;
+            cargoExtraArgs = "--locked -p ${package.name} --bin ${name}";
+            doCheck = false;
           };
-          pname = name;
-          strictDeps = true;
+        in
+        craneLibrary.buildPackage (args // {
+          inherit (inputs) src postPatch;
+          cargoArtifacts = craneLibrary.buildDepsOnly (args // { inherit (inputs) dummySrc; });
           nativeBuildInputs =
             nativeBuildInputs ++ pkgs.lib.optional (libraries != [ ]) pkgs.makeWrapper;
-          buildInputs = libraries;
-          cargoExtraArgs = "--locked -p ${package} --bin ${name}";
-          doCheck = false;
           postInstall = pkgs.lib.optionalString (libraries != [ ]) ''
             wrapProgram "$out/bin/${name}" \
               --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath libraries}
           '';
-        };
+        });
 
       pepsi = mkCrate {
         name = "pepsi";
         cargoToml = ./tools/pepsi/Cargo.toml;
       };
-
       twix = mkCrate {
         name = "twix";
         cargoToml = ./tools/twix/Cargo.toml;
-        extraFiles = [ ./tools/twix/presets ];
         nativeBuildInputs = with pkgs; [ pkg-config rustPlatform.bindgenHook ];
         libraries = guiLibraries;
       };
-
       rosz = mkCrate {
         name = "rosz";
-        package = "ros-z-cli";
         cargoToml = ./crates/ros-z-cli/Cargo.toml;
       };
     in
