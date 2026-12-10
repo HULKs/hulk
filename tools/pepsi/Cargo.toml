@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 
+[package.metadata.nix]
+extra-sources = ["src/install-hulks-bundle.sh", "src/gammaray"]
+
 [dependencies]
 aliveness = { workspace = true }
 argument_parsers = { workspace = true }

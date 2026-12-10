@@ -1,8 +1,10 @@
-{ lib, buildEnv, robotPkgs, robotBridge, onnxruntime, version, libraries, rootfsOverlay }:
+{ lib, buildEnv, robotPkgs, robotBridge, onnxruntime, version, rootfsOverlay }:
 let
   # Match the Rust workspace's Zenoh without changing the rest of the robot package set.
   robotZenoh = robotPkgs.zenoh.overrideAttrs (final: previous: {
     version = "1.10.2";
+    cargoBuildFlags = [ "-p" "zenohd" "--bin" "zenohd" ];
+    preInstall = "";
     src = previous.src.override {
       hash = "sha256-frD8Iye0lLbZBuol1d0hsiH6OQW4crjwimmy2dC0s8Q=";
     };
@@ -36,7 +38,7 @@ buildEnv {
     cp -r ${rootfsOverlay} "$out/share/hulk-runtime/rootfs_overlay"
     # Retain the libraries referenced by uploaded ELF binaries in the offline closure.
     mkdir "$out/share/hulk-runtime/libraries"
-    ln -s ${lib.escapeShellArgs (map lib.getLib ([ onnxruntime onnxruntime.cudaCompat ] ++ libraries))} \
+    ln -s ${lib.escapeShellArgs (map lib.getLib (with robotPkgs; [ glibc stdenv.cc.cc.lib alsa-lib systemdLibs ]))} \
       "$out/share/hulk-runtime/libraries/"
     ln -s ${lib.getLib onnxruntime}/lib "$out/share/hulk-runtime/onnxruntime"
   '';

@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 
+[package.metadata.nix]
+extra-sources = ["presets"]
+
 [dependencies]
 ball_filter = { workspace = true }
 behavior_node = { workspace = true }
