@@ -34,11 +34,10 @@
           cudaForwardCompat = false;
         };
       };
-      robotBridge = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./nix/zenoh-bridge-dds/package.nix { };
+      robotBridge = robotPkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       robotOnnxruntime = robotPkgs.callPackage ./nix/onnxruntime-jetson/package.nix {
         nativeCuda = pkgs.cudaPackages_13_2;
       };
-      robotLibraries = robotPkgs.callPackage ./nix/robot-dependencies.nix { };
       rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
       craneLibrary = (crane.mkLib pkgs).overrideToolchain rustToolchain;
       nativeStdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv;
@@ -109,7 +108,6 @@
 
       packages.aarch64-linux.hulk-runtime = pkgs.callPackage ./nix/hulk-runtime/package.nix {
         inherit robotPkgs robotBridge;
-        libraries = robotLibraries;
         onnxruntime = robotOnnxruntime;
         rootfsOverlay = ./tools/k1-setup/rootfs_overlay;
         version = (fromTOML (builtins.readFile ./hulk.toml)).runtime_version;
@@ -168,8 +166,7 @@
             };
           };
         robot-sdk = import ./nix/robot-sdk/package.nix {
-          inherit pkgs robotPkgs rustVersion;
-          libraries = robotLibraries;
+          inherit pkgs robotPkgs rustToolchain;
           onnxruntime = robotOnnxruntime;
         };
       };
