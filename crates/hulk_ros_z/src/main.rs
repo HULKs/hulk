@@ -306,6 +306,7 @@ async fn spawn_all(
     join_set.spawn(image_receiver::run_boxed(ctx.clone()));
     join_set.spawn(kinematics_provider::run_boxed(ctx.clone()));
     join_set.spawn(led_handler::run_boxed(ctx.clone()));
+    join_set.spawn(debug_marker::run_boxed(ctx.clone()));
     join_set.spawn(localization_2d::run_boxed(ctx.clone()));
     join_set.spawn(localization_3d::run_boxed(ctx.clone()));
     let recorder = tokio::spawn(mcap_recorder::run_boxed(
