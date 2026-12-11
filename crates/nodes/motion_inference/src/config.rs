@@ -26,7 +26,10 @@ impl Policy {
 
     pub fn dimensions(self) -> (usize, usize) {
         match self {
-            Self::Walk => (344, 13),
+            Self::Walk => (
+                crate::hulks_walk::INPUT_SIZE,
+                crate::hulks_walk::OUTPUT_SIZE,
+            ),
             Self::Kick | Self::SoftKick => (59, 13),
             Self::GetUp => (73, 22),
         }
@@ -59,6 +62,7 @@ pub struct Parameters {
     pub timing: TimingParameters,
     pub observation: ObservationParameters,
     pub locomotion: LocomotionParameters,
+    pub walk: WalkParameters,
     pub kick: KickParameters,
     pub get_up: GetUpParameters,
 }
@@ -95,6 +99,12 @@ pub struct LocomotionParameters {
     pub base_frequency: f32,
     pub initial_frequency_offset: f32,
     pub frequency_offset_limit: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ros_z::Message)]
+#[serde(deny_unknown_fields)]
+pub struct WalkParameters {
+    pub action_scale: Joints<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ros_z::Message)]
@@ -154,6 +164,13 @@ impl Parameters {
                 "invalid action limit for {policy:?}"
             );
         }
+        ensure!(
+            self.walk
+                .action_scale
+                .into_iter()
+                .all(|value| value.is_finite() && value > 0.0),
+            "walking action scales must be finite and positive"
+        );
         let timing = &self.timing;
         ensure!(
             !timing.sensor_period.is_zero() && timing.sensor_period.as_secs_f32().is_finite(),

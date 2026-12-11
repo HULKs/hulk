@@ -147,7 +147,11 @@ impl InferenceReply {
     pub async fn respond(self, result: InferenceResult<Box<Joints<MotorCommand>>>) -> bool {
         let id = self.id().clone();
         let result = match self {
-            Self::Walk(reply) => reply.reply_async(&result.map(lower_body)).await,
+            Self::Walk(reply) => {
+                reply
+                    .reply_async(&result.map(|boxed| BodyJoints::from(*boxed)))
+                    .await
+            }
             Self::Kick(reply) => reply.reply_async(&result.map(lower_body)).await,
             Self::GetUp(reply) => reply.reply_async(&result.map(|boxed| *boxed)).await,
         };

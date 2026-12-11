@@ -44,7 +44,7 @@ impl KickRequest {
 pub struct Locomotion {
     pub(crate) parameters: std::sync::Arc<Parameters>,
     history: VecDeque<[f32; HISTORY_FRAME_SIZE]>,
-    previous_target: Joints<f32>,
+    pub(crate) previous_target: Joints<f32>,
     pub phase: f32,
     pub frequency_offset: f32,
     previous_ball: Option<Point2<Ground>>,
