@@ -1,7 +1,7 @@
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc};
 
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
-use color_eyre::Result;
+use color_eyre::{Result, eyre::eyre};
 use coordinate_systems::{Field, Robot};
 use eframe::egui::Ui;
 use egui_bevy::BevyWidget;
@@ -25,7 +25,7 @@ use types::{
 };
 
 use super::{
-    localized_image::{CAMERA_GAP, camera_at, live_image, localization_at},
+    localized_image::{CAMERA_GAP, POSE_WINDOW, camera_at, live_image, localization_at},
     map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, source},
 };
 use crate::{
@@ -123,13 +123,7 @@ impl Observations {
     fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
         let target = TargetIdentity::new(context.backend().namespace())?;
         let payload_time = TimeProjection::field(".time", TimeEncoding::RosZTime)?;
-        let (mut primary, mut inputs) = base_inputs(
-            &target,
-            &payload_time,
-            Selection::Bracket {
-                max_gap: Duration::from_secs(2),
-            },
-        )?;
+        let (mut primary, mut inputs) = base_inputs(&target, &payload_time, POSE_WINDOW)?;
         let live = Self::live(context);
         let kinematics = Source::from(source::<TimeWrapper<RobotKinematics>>(
             &target,
@@ -215,19 +209,15 @@ impl ViewerData {
         let time = frame.primary.record.time;
         let status = input::<LocalizationStatus>(frame, STATUS)?;
         let status = status.last().map(|record| &record.value);
-        let estimates = input::<types::localization::LocalizationEstimate>(frame, ESTIMATE)?;
-        let frame_id = status
-            .filter(|s| s.state == types::localization::LocalizationState::Tracking)
-            .map(|s| (s.epoch, s.generation));
-        let localization = localization_at(
-            estimates
-                .iter()
-                .filter(|e| e.value.state == types::localization::LocalizationState::Tracking)
-                .map(|e| &e.value),
-            time,
-            frame_id,
-        )
-        .map(|pose| pose.inverse());
+        let poses = match frame.inputs.get(ESTIMATE) {
+            Some(State::Ready(poses)) => poses,
+            Some(State::Failed(error)) => return Err(eyre!("{error}")),
+            _ => return Err(eyre!("localization estimates have not resolved")),
+        };
+        let localization = status
+            .map(|status| localization_at(poses, time, status))
+            .transpose()?
+            .flatten();
         let mut candidates = slots.kinematics.map(|slot| match frame.inputs.get(slot) {
             Some(State::Ready(samples)) => samples.first(),
             _ => None,

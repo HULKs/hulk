@@ -1,4 +1,5 @@
 use std::{slice::from_ref, time::Duration};
+pub(super) const LIVE_LOOKBACK: Duration = Duration::from_millis(500);
 
 use color_eyre::Result;
 use coordinate_systems::{Field, Robot};
@@ -6,17 +7,19 @@ use linear_algebra::Isometry3;
 use ros_z::time::Time;
 use ros_z_debug::query::{
     decode_record,
-    plan::{self, Expr, InputSpec, Sample, Source, State},
+    plan::{self, Expr, InputSpec, Sample, Selection, Source, State},
 };
 use types::{
     camera_geometry::{CameraGeometry, interpolate_camera_geometry},
-    localization::LocalizationEstimate,
+    localization::{LocalizationEstimate, LocalizationState, LocalizationStatus},
     time_wrapper::TimeWrapper,
 };
 
-// Image transport on Wi-Fi can itself take more than 200 ms.
-pub(super) const LIVE_LOOKBACK: Duration = Duration::from_millis(500);
 pub(super) const CAMERA_GAP: Duration = Duration::from_millis(200);
+pub(super) const POSE_WINDOW: Selection = Selection::Window {
+    before: Duration::from_millis(100),
+    after: Duration::from_millis(100),
+};
 
 pub(super) fn camera_at(
     state: Option<&State<Vec<Sample>>>,
@@ -74,33 +77,69 @@ pub(super) fn live_image(
     primary
 }
 
-pub(super) fn localization_at<'a>(
-    estimates: impl Iterator<Item = &'a LocalizationEstimate> + Clone,
+pub(super) fn localization_at(
+    poses: &[Sample],
     anchor: Time,
-    frame_id: Option<(u64, u64)>,
-) -> Option<Isometry3<Field, Robot>> {
-    let estimates =
-        estimates.filter(|estimate| frame_id == Some((estimate.epoch, estimate.generation)));
-    let before = estimates
-        .clone()
-        .filter(|estimate| estimate.time <= anchor)
-        .max_by_key(|estimate| estimate.time)?;
-    let after = estimates
-        .filter(|estimate| estimate.time >= anchor)
-        .min_by_key(|estimate| estimate.time)?;
-    let gap = after.time.duration_since(before.time);
-    if gap > Duration::from_secs(2) {
-        return None;
+    status: &LocalizationStatus,
+) -> Result<Option<Isometry3<Robot, Field>>> {
+    if status.state != LocalizationState::Tracking {
+        return Ok(None);
     }
-    let fraction = if gap.is_zero() {
-        0.0
-    } else {
-        anchor.duration_since(before.time).as_secs_f64() / gap.as_secs_f64()
-    };
-    let pose = before
-        .robot_to_field?
-        .pose
-        .inner
-        .lerp_slerp(&after.robot_to_field?.pose.inner, fraction);
-    Some(Isometry3::wrap(pose.cast::<f32>().inverse()))
+    let mut before = None;
+    for sample in poses {
+        let estimate = decode_record::<LocalizationEstimate>(&sample.record, &sample.topic)?;
+        let estimate = &estimate.value;
+        if estimate.state != LocalizationState::Tracking
+            || estimate.epoch != status.epoch
+            || estimate.generation != status.generation
+        {
+            continue;
+        }
+        let Some(pose) = estimate.robot_to_field else {
+            continue;
+        };
+        let robot_to_field = Isometry3::wrap(pose.pose.inner.cast::<f32>());
+        // The window is ordered. Prefer the earliest valid estimate at or after exposure.
+        if estimate.time >= anchor {
+            return Ok(Some(robot_to_field));
+        }
+        before = Some(robot_to_field);
+    }
+    Ok(before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::{sample, tracking_estimate, tracking_status};
+
+    #[test]
+    fn exposure_prefers_a_matching_pose_at_or_after_the_image() -> Result<()> {
+        let pose = |time| tracking_estimate(time, time as f64);
+        let mut wrong_generation = pose(30);
+        wrong_generation.generation += 1;
+        let mut wrong_epoch = pose(30);
+        wrong_epoch.epoch += 1;
+        let mut missing = pose(30);
+        missing.robot_to_field = None;
+
+        let anchor = Time::from_nanos(20);
+        let status = tracking_status(0);
+        let record = |estimate: LocalizationEstimate| {
+            let time = estimate.time.as_nanos();
+            sample("/localization/estimate", time as u64, time, &estimate)
+        };
+        let tracked = |time| record(pose(time));
+        for (poses, expected) in [
+            (vec![tracked(10), tracked(30)], Some(30.0)),
+            (vec![tracked(20), tracked(30)], Some(20.0)),
+            (vec![tracked(10), record(wrong_generation)], Some(10.0)),
+            (vec![record(wrong_epoch)], None),
+            (vec![record(missing)], None),
+        ] {
+            let selected = localization_at(&poses, anchor, &status)?;
+            assert_eq!(selected.map(|pose| pose.inner.translation.x), expected);
+        }
+        Ok(())
+    }
 }
