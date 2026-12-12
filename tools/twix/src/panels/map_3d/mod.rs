@@ -1,4 +1,4 @@
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
 use color_eyre::{Result, eyre::eyre};
@@ -96,7 +96,7 @@ fn camera_anchor(
         TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?,
     )?);
     Ok(if live {
-        live_image(&images, required, &[], fallback)
+        live_image(&images, required, Duration::from_millis(500), fallback)
     } else {
         images.latest(plan::cursor()).or_else(fallback)
     })

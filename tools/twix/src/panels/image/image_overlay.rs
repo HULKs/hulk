@@ -1,10 +1,7 @@
-use super::{
-    inputs::{OverlayInput, OverlayInputs},
-    overlays::{
-        HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay, ProjectedFieldLinesOverlay,
-    },
+use super::overlays::{
+    HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay, ProjectedFieldLinesOverlay,
 };
-use crate::panels::localized_image::LIVE_LOOKBACK;
+use crate::{panel::PanelUiContext, repaint::ObservationContext};
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{
@@ -12,17 +9,27 @@ use eframe::egui::{
     containers::menu::{MenuButton, MenuConfig},
 };
 use ros_z::time::Time;
-use ros_z_debug::query::plan::{Frame, InputSpec};
+use ros_z_debug::query::Cursor;
 use serde_json::{Value, json};
-use std::ops::Range;
 use twix_visualization::twix_painter::TwixPainter;
 
 pub(super) trait ImageOverlay {
     fn dropdown_ui(&mut self, _ui: &mut Ui) {}
     fn reset_settings(&mut self) {}
-    fn inputs(&self) -> Vec<OverlayInput>;
-    fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report>;
-    fn image_overlay(&self, painter: &TwixPainter<Pixel>);
+    fn bind(&mut self, context: Option<&PanelUiContext<'_>>) -> Result<(), Report>;
+    fn watermark(&self) -> Option<Time> {
+        None
+    }
+    fn ready(&mut self, _time: Time) -> bool {
+        true
+    }
+    fn paint(&mut self, painter: &TwixPainter<Pixel>, time: Time) -> Result<(), Report>;
+}
+
+enum Binding {
+    Inactive,
+    Active { live: bool },
+    Failed(String),
 }
 
 struct OverlayEntry {
@@ -30,11 +37,8 @@ struct OverlayEntry {
     name: &'static str,
     enabled: bool,
     overlay: Box<dyn ImageOverlay>,
-    slots: Range<usize>,
-    requires_recent_frame: bool,
-    frame: Option<Time>,
+    binding: Binding,
     error: Option<String>,
-    inputs: OverlayInputs,
 }
 
 impl OverlayEntry {
@@ -44,32 +48,15 @@ impl OverlayEntry {
             name,
             enabled: false,
             overlay: Box::new(overlay),
-            slots: 0..0,
-            requires_recent_frame: false,
-            frame: None,
+            binding: Binding::Inactive,
             error: None,
-            inputs: OverlayInputs::default(),
         }
-    }
-
-    fn clear(&mut self) {
-        self.frame = None;
-        self.error = None;
-        self.inputs.clear();
-        let _ = self.overlay.prepare(Time::zero(), &mut self.inputs);
     }
 }
 
 pub(super) struct ImageOverlays {
     entries: Vec<OverlayEntry>,
-    pub revision: u64,
-}
-
-#[derive(Default)]
-pub(super) struct Declarations {
-    pub inputs: Vec<InputSpec>,
-    pub preferences: Vec<InputSpec>,
-    pub required: Vec<InputSpec>,
+    binding: Option<(String, u64)>,
 }
 
 impl ImageOverlays {
@@ -101,102 +88,95 @@ impl ImageOverlays {
         }
         Self {
             entries,
-            revision: 0,
+            binding: None,
         }
     }
 
-    pub(super) fn declarations(
-        &mut self,
-        namespace: &str,
-        supported: bool,
-        _live: bool,
-    ) -> Result<Declarations, Report> {
-        let mut declarations = Declarations::default();
+    pub(super) fn sync(&mut self, context: &impl ObservationContext, supported: bool) {
+        let backend = context.backend();
+        let binding = supported.then(|| (backend.namespace(), backend.presentation_identity().0));
+        let changed = self.binding != binding;
+        self.binding = binding;
+        let live = backend.query_connection().cursor.position().cursor == Cursor::Live;
         for entry in &mut self.entries {
-            entry.clear();
-            entry.requires_recent_frame = false;
-            let start = declarations.inputs.len();
-            if supported && entry.enabled {
-                for input in entry.overlay.inputs() {
-                    let prefer_frame = input.prefer_frame;
-                    let require_frame = input.require_frame;
-                    let spec = input.into_spec(namespace)?;
-                    if require_frame {
-                        entry.requires_recent_frame = true;
-                        declarations.required.push(spec.clone());
-                    }
-                    if prefer_frame {
-                        declarations.preferences.push(spec.clone());
-                    }
-                    declarations.inputs.push(spec);
-                }
-            }
-            entry.slots = start..declarations.inputs.len();
-        }
-        Ok(declarations)
-    }
-
-    pub(super) fn clear(&mut self) {
-        for entry in &mut self.entries {
-            entry.clear();
-        }
-    }
-
-    pub(super) fn prepare(&mut self, frame: &Frame, live_cursor: Option<Time>) {
-        let time = frame.primary.record.time;
-        for entry in &mut self.entries {
-            if !entry.enabled || entry.slots.is_empty() {
-                continue;
-            }
-            if entry.requires_recent_frame
-                && live_cursor.is_some_and(|cursor| cursor.abs_diff(time) > LIVE_LOOKBACK)
-            {
-                entry.clear();
-                continue;
-            }
-            let Some(inputs) = frame.inputs.get(entry.slots.clone()) else {
-                entry.clear();
-                continue;
+            let active = supported && entry.enabled;
+            // Keep live history on pause; detectors first enabled while paused need a watermark on resume.
+            let needs_binding = match entry.binding {
+                Binding::Inactive => active,
+                Binding::Active { live: false } if live => true,
+                _ => !active || changed,
             };
-            let changed = entry.inputs.update(inputs);
-            if changed || entry.frame != Some(time) {
-                entry.frame = Some(time);
-                entry.inputs.begin_prepare();
+            if !needs_binding {
+                continue;
+            }
+            let context = PanelUiContext {
+                backend,
+                egui_context: &context.egui_context(),
+            };
+            let _runtime = backend.runtime_handle().enter();
+            let result = entry.overlay.bind(active.then_some(&context));
+            entry.binding = match result {
+                Ok(()) if active => Binding::Active { live },
+                Ok(()) => Binding::Inactive,
+                Err(error) => Binding::Failed(format!("{error:#}")),
+            };
+            entry.error = None;
+        }
+    }
+
+    pub(super) fn watermark(&self) -> Option<Time> {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.binding, Binding::Active { .. }))
+            .filter_map(|entry| entry.overlay.watermark())
+            .min()
+    }
+
+    pub(super) fn ready(&mut self, time: Time) -> bool {
+        let mut ready = true;
+        for entry in &mut self.entries {
+            if matches!(entry.binding, Binding::Active { .. }) {
+                // Start every overlay's query even if another is still pending.
+                ready &= entry.overlay.ready(time);
+            }
+        }
+        ready
+    }
+
+    pub(super) fn paint(&mut self, painter: &TwixPainter<Pixel>, time: Time) {
+        for entry in &mut self.entries {
+            if matches!(entry.binding, Binding::Active { .. }) {
                 entry.error = entry
                     .overlay
-                    .prepare(time, &mut entry.inputs)
+                    .paint(painter, time)
                     .err()
-                    .map(|e| format!("{e:#}"))
-                    .or_else(|| entry.inputs.errors().next().map(str::to_owned));
+                    .map(|error| format!("{error:#}"));
             }
         }
     }
 
-    pub(super) fn paint(&self, painter: &TwixPainter<Pixel>, time: Time) {
-        for entry in &self.entries {
-            if entry.enabled && entry.frame == Some(time) {
-                entry.overlay.image_overlay(painter);
-            }
-        }
-    }
-
-    pub(super) fn ui(&mut self, ui: &mut Ui) {
+    pub(super) fn ui(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
         MenuButton::new("Overlays")
             .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
             .ui(ui, |ui| {
                 for entry in &mut self.entries {
                     if ui.checkbox(&mut entry.enabled, entry.name).changed() {
+                        changed = true;
                         entry.overlay.reset_settings();
-                        self.revision = self.revision.wrapping_add(1);
+                        entry.error = None;
                     }
                     if entry.enabled {
                         ui.indent(entry.id, |ui| entry.overlay.dropdown_ui(ui));
                     }
-                    if let Some(error) = &entry.error {
+                    if let Binding::Failed(error) = &entry.binding {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    } else if let Some(error) = &entry.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                 }
             });
+        changed
     }
 
     pub(super) fn save(&self) -> Value {

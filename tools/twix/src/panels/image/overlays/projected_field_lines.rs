@@ -10,7 +10,7 @@ use ros_z_debug::{
     SampleRecord,
     query::{
         TimeProjection,
-        plan::{Selection, State},
+        plan::{Sample, Selection, State},
     },
 };
 use types::{
@@ -23,8 +23,9 @@ use types::{
 
 use super::super::{
     image_overlay::ImageOverlay,
-    inputs::{OverlayInput, OverlayInputs},
+    inputs::{Display, Input, topic, wrapped},
 };
+use crate::panel::PanelUiContext;
 use crate::panels::{
     field_markings,
     localized_image::{CAMERA_GAP, POSE_WINDOW, camera_at, localization_at},
@@ -44,112 +45,144 @@ const RESIDUAL_STROKE: Stroke = Stroke {
 
 #[derive(Default)]
 pub(in crate::panels::image) struct ProjectedFieldLinesOverlay {
-    sample: Option<ProjectedFieldSample>,
+    inputs: Option<FieldInputs>,
+    display: Display<FieldSample>,
+}
+
+struct FieldInputs {
+    camera: Input,
+    estimates: Input,
+    status: Input,
+    dimensions: Input,
+    associations: Input,
 }
 
 impl ImageOverlay for ProjectedFieldLinesOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        let mut dimensions = OverlayInput::new::<FieldDimensions>(
-            "field_dimensions",
-            Selection::latest(),
-            TimeProjection::SourceTime,
-        );
-        let mut status =
-            OverlayInput::wrapped::<LocalizationStatus>("localization/status", Selection::latest());
-        dimensions.source.live_policy = latched_policy();
-        status.source.live_policy = latched_policy();
-        vec![
-            OverlayInput::wrapped::<TimeWrapper<CameraGeometry>>(
+    fn bind(&mut self, context: Option<&PanelUiContext<'_>>) -> Result<(), Report> {
+        *self = Self::default();
+        let Some(context) = context else {
+            return Ok(());
+        };
+        let mut dimensions =
+            topic::<FieldDimensions>(context, "field_dimensions", TimeProjection::SourceTime)?;
+        let mut status = topic::<LocalizationStatus>(context, "localization/status", wrapped()?)?;
+        let latched = latched_policy();
+        dimensions.live_policy = latched;
+        status.live_policy = latched;
+        self.inputs = Some(FieldInputs {
+            camera: Input::tracked::<TimeWrapper<CameraGeometry>>(
+                context,
                 "camera_geometry",
+                wrapped()?,
                 Selection::Bracket {
                     max_gap: CAMERA_GAP,
                 },
-            )
-            .require_frame(),
-            OverlayInput::wrapped::<LocalizationEstimate>("localization/estimate", POSE_WINDOW)
-                .require_frame(),
-            status,
-            dimensions,
-            OverlayInput::wrapped::<TimeWrapper<VisualLocalizationFrame>>(
-                "field_mark_association/visual_localization",
+            )?,
+            estimates: Input::tracked::<LocalizationEstimate>(
+                context,
+                "localization/estimate",
+                wrapped()?,
+                POSE_WINDOW,
+            )?,
+            status: Input::new(context, status, Selection::latest())?,
+            dimensions: Input::new(context, dimensions, Selection::latest())?,
+            associations: Input::new(
+                context,
+                topic::<TimeWrapper<VisualLocalizationFrame>>(
+                    context,
+                    "field_mark_association/visual_localization",
+                    wrapped()?,
+                )?,
                 Selection::Exact,
-            ),
-        ]
-    }
-
-    fn prepare(&mut self, image_time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
-        self.sample = None;
-        let Some(status) = inputs.decode::<LocalizationStatus>(2, image_time)? else {
-            return Ok(());
-        };
-        let status = &status.last().value;
-        let Some(State::Ready(poses)) = inputs.state(1) else {
-            return Ok(());
-        };
-        let Some(robot_to_field) = localization_at(poses, image_time, status)? else {
-            return Ok(());
-        };
-        let Some(camera) = camera_at(inputs.state(0), image_time)? else {
-            return Ok(());
-        };
-        let field_to_camera = camera.robot_to_camera * robot_to_field.inverse();
-        if !field_to_camera
-            .inner
-            .to_homogeneous()
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            return Ok(());
-        }
-
-        let dimensions = inputs
-            .decode::<FieldDimensions>(3, image_time)
-            .ok()
-            .flatten()
-            .map_or(FieldDimensions::SPL_2025, |samples| samples.last().value);
-        let associations = inputs
-            .decode::<TimeWrapper<VisualLocalizationFrame>>(4, image_time)
-            .ok()
-            .flatten()
-            .map(|samples| samples.last().clone())
-            .filter(|frame| {
-                frame.value.inner.epoch == status.epoch
-                    && frame.value.inner.generation == status.generation
-            });
-        self.sample = Some(ProjectedFieldSample {
-            projection: FieldProjection {
-                field_to_camera,
-                intrinsics: camera.intrinsics,
-            },
-            dimensions,
-            associations,
+            )?,
         });
         Ok(())
     }
 
-    fn image_overlay(&self, painter: &TwixPainter<Pixel>) {
-        let Some(sample) = &self.sample else {
-            return;
+    fn watermark(&self) -> Option<Time> {
+        let inputs = self.inputs.as_ref()?;
+        [inputs.camera.watermark(), inputs.estimates.watermark()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn ready(&mut self, time: Time) -> bool {
+        let Some(inputs) = &mut self.inputs else {
+            return true;
         };
-        sample.projection.draw_field(painter, &sample.dimensions);
-        if let Some(frame) = &sample.associations {
-            for association in &frame.value.inner.associations {
-                if !association.detection.inner.iter().all(|v| v.is_finite()) {
-                    continue;
-                }
-                if let Some(projected) = sample.projection.project(association.field_point) {
-                    painter.line_segment(association.detection, projected, RESIDUAL_STROKE);
-                    painter.circle_filled(projected, 3.5, RESIDUAL_STROKE.color);
-                }
-            }
+        self.display.ready(
+            time,
+            [
+                inputs.camera.request(time),
+                inputs.estimates.request(time),
+                inputs.status.request(time),
+                inputs.dimensions.request(time),
+                inputs.associations.request(time),
+            ],
+        )
+    }
+
+    fn paint(&mut self, painter: &TwixPainter<Pixel>, time: Time) -> Result<(), Report> {
+        let Some(inputs) = &self.inputs else {
+            return Ok(());
+        };
+        let Some(sample) = self.display.get(time, || inputs.decode(time))? else {
+            return Ok(());
+        };
+        sample.projection.draw(
+            painter,
+            sample.dimensions.as_ref(),
+            sample.associations.as_ref().map(|frame| &frame.value.inner),
+        );
+        if let Some(error) = &sample.error {
+            color_eyre::eyre::bail!("{error}");
         }
+        Ok(())
     }
 }
 
-struct ProjectedFieldSample {
+struct FieldSample {
     projection: FieldProjection,
-    dimensions: FieldDimensions,
+    dimensions: Option<FieldDimensions>,
     associations: Option<Arc<SampleRecord<TimeWrapper<VisualLocalizationFrame>>>>,
+    error: Option<String>,
+}
+
+impl FieldInputs {
+    fn decode(&self, time: Time) -> Result<Option<FieldSample>, Report> {
+        let Some(status) = self.status.single::<LocalizationStatus>()? else {
+            return Ok(None);
+        };
+        let status = &status.value;
+        let Some(projection) = FieldProjection::at(
+            self.camera.samples()?.to_vec(),
+            self.estimates.samples()?,
+            status,
+            time,
+        )?
+        else {
+            return Ok(None);
+        };
+        let dimensions = self.dimensions.single::<FieldDimensions>();
+        let associations = self
+            .associations
+            .single::<TimeWrapper<VisualLocalizationFrame>>();
+        let error = dimensions
+            .as_ref()
+            .err()
+            .or_else(|| associations.as_ref().err())
+            .map(|error| format!("{error:#}"));
+        Ok(Some(FieldSample {
+            projection,
+            dimensions: dimensions.ok().flatten().map(|record| record.value),
+            associations: associations.ok().flatten().filter(|record| {
+                let frame = &record.value.inner;
+                frame.epoch == status.epoch && frame.generation == status.generation
+            }),
+            error,
+        }))
+    }
 }
 
 struct FieldProjection {
@@ -158,6 +191,53 @@ struct FieldProjection {
 }
 
 impl FieldProjection {
+    fn at(
+        camera: Vec<Sample>,
+        estimates: &[Sample],
+        status: &LocalizationStatus,
+        time: Time,
+    ) -> Result<Option<Self>, Report> {
+        let Some(camera) = camera_at(Some(&State::Ready(camera)), time)? else {
+            return Ok(None);
+        };
+        let Some(robot_to_field) = localization_at(estimates, time, status)? else {
+            return Ok(None);
+        };
+        let field_to_camera = camera.robot_to_camera * robot_to_field.inverse();
+        if !field_to_camera
+            .inner
+            .to_homogeneous()
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            field_to_camera,
+            intrinsics: camera.intrinsics,
+        }))
+    }
+
+    fn draw(
+        &self,
+        painter: &TwixPainter<Pixel>,
+        dimensions: Option<&FieldDimensions>,
+        associations: Option<&VisualLocalizationFrame>,
+    ) {
+        self.draw_field(painter, dimensions.unwrap_or(&FieldDimensions::SPL_2025));
+        if let Some(frame) = associations {
+            for association in &frame.associations {
+                if !association.detection.inner.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                if let Some(projected) = self.project(association.field_point) {
+                    painter.line_segment(association.detection, projected, RESIDUAL_STROKE);
+                    painter.circle_filled(projected, 3.5, RESIDUAL_STROKE.color);
+                }
+            }
+        }
+    }
+
     fn project(&self, point: Point3<Field>) -> Option<Point2<Pixel>> {
         self.project_camera(self.field_to_camera * point)
     }
@@ -239,15 +319,11 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
 
     use super::*;
-    use crate::panels::{
-        image::image_overlay::ImageOverlays,
-        tests::{sample, tracking_estimate, tracking_status},
-    };
+    use crate::panels::tests::{sample, tracking_estimate, tracking_status};
+    use color_eyre::eyre::eyre;
     use linear_algebra::vector;
-    use ros_z_debug::query::plan::Frame;
-    use serde_json::json;
 
-    fn renders_field_lines(overlays: &ImageOverlays, time: Time) -> bool {
+    fn renders_field_lines(paint: impl Fn(&TwixPainter<Pixel>)) -> bool {
         use eframe::egui::{Context, Shape};
         use twix_visualization::twix_painter::Orientation;
 
@@ -258,7 +334,7 @@ mod tests {
                 point![0.0, 0.0],
                 Orientation::LeftHanded,
             );
-            overlays.paint(&painter, time);
+            paint(&painter);
         });
         output
             .shapes
@@ -268,10 +344,6 @@ mod tests {
 
     #[test]
     fn field_lines_render_without_associations() -> Result<(), Report> {
-        let mut overlays = ImageOverlays::new(Some(&json!({
-            "projected_field_lines": {"active": true},
-        })));
-        overlays.declarations("/robot", true, true)?;
         let time = Time::from_nanos(20);
         let camera = sample(
             "/robot/camera_geometry",
@@ -294,23 +366,12 @@ mod tests {
             20,
             &tracking_estimate(20, 0.0),
         );
-        let status = sample("/robot/localization/status", 1, 20, &tracking_status(20));
-        let mut frame = Frame {
-            primary: sample("/robot/inputs/left_image", 1, 20, &0u64),
-            inputs: vec![
-                State::Ready(vec![camera]),
-                State::Ready(vec![estimate]),
-                State::Ready(vec![status]),
-                State::Ready(vec![]),
-                State::Failed("missing topic".into()),
-            ],
-        };
-        overlays.prepare(&frame, Some(time));
-        assert!(renders_field_lines(&overlays, time));
-
-        frame.inputs[1] = State::Pending;
-        overlays.prepare(&frame, Some(time));
-        assert!(!renders_field_lines(&overlays, time));
+        let status = tracking_status(20);
+        let projection = FieldProjection::at(vec![camera], &[estimate], &status, time)?
+            .ok_or_else(|| eyre!("missing projection"))?;
+        assert!(renders_field_lines(
+            |painter| projection.draw(painter, None, None)
+        ));
         Ok(())
     }
 

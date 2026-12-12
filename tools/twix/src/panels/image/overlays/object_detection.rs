@@ -1,33 +1,27 @@
-use std::sync::Arc;
+use crate::panel::PanelUiContext;
 
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{DragValue, Ui};
 use ros_z::time::Time;
-use ros_z_debug::{
-    SampleRecord,
-    query::{TimeProjection, plan::Selection},
-};
+use ros_z_debug::query::TimeProjection;
 use twix_visualization::twix_painter::TwixPainter;
 use types::object_detection::{Object, RobocupObjectLabel};
 
-use super::super::{
-    image_overlay::ImageOverlay,
-    inputs::{OverlayInput, OverlayInputs},
-};
+use super::super::{image_overlay::ImageOverlay, inputs::Detector};
 
 use super::prediction_colors;
 
 pub(in crate::panels::image) struct ObjectDetectionOverlay {
     confidence_threshold: f32,
-    sample: Option<Arc<SampleRecord<Detections>>>,
+    detector: Option<Detector<Detections>>,
 }
 
 impl Default for ObjectDetectionOverlay {
     fn default() -> Self {
         Self {
             confidence_threshold: 0.5,
-            sample: None,
+            detector: None,
         }
     }
 }
@@ -35,23 +29,20 @@ impl Default for ObjectDetectionOverlay {
 type Detections = Vec<Object<RobocupObjectLabel>>;
 
 impl ImageOverlay for ObjectDetectionOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        vec![
-            OverlayInput::new::<Detections>(
+    fn bind(&mut self, context: Option<&PanelUiContext<'_>>) -> Result<(), Report> {
+        self.detector = None;
+        if let Some(context) = context {
+            self.detector = Some(Detector::new(
+                context,
                 "detected_objects",
-                Selection::Exact,
                 TimeProjection::SourceTime,
-            )
-            .prefer_frame(),
-        ]
+            )?);
+        }
+        Ok(())
     }
 
-    fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
-        self.sample = None;
-        self.sample = inputs
-            .decode(0, time)?
-            .map(|records| Arc::clone(records.last()));
-        Ok(())
+    fn watermark(&self) -> Option<Time> {
+        self.detector.as_ref()?.watermark()
     }
 
     fn dropdown_ui(&mut self, ui: &mut Ui) {
@@ -70,11 +61,21 @@ impl ImageOverlay for ObjectDetectionOverlay {
         *self = Self::default();
     }
 
-    fn image_overlay(&self, painter: &TwixPainter<Pixel>) {
-        let Some(object_detections) = &self.sample else {
-            return;
+    fn ready(&mut self, time: Time) -> bool {
+        self.detector
+            .as_mut()
+            .is_none_or(|detector| detector.ready(time))
+    }
+
+    fn paint(&mut self, painter: &TwixPainter<Pixel>, time: Time) -> Result<(), Report> {
+        let Some(detector) = &mut self.detector else {
+            return Ok(());
         };
-        paint_bounding_boxes(painter, &object_detections.value, self.confidence_threshold);
+        let Some(object_detections) = detector.get(time)? else {
+            return Ok(());
+        };
+        paint_bounding_boxes(painter, object_detections, self.confidence_threshold);
+        Ok(())
     }
 }
 

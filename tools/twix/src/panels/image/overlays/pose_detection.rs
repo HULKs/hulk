@@ -1,10 +1,9 @@
-use std::sync::Arc;
+use crate::panel::PanelUiContext;
 
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{Align2, Color32, DragValue, FontId, Stroke, Ui};
 use ros_z::time::Time;
-use ros_z_debug::{SampleRecord, query::plan::Selection};
 use twix_visualization::twix_painter::TwixPainter;
 use types::{
     object_detection::YOLOObjectLabel,
@@ -14,7 +13,7 @@ use types::{
 
 use super::super::{
     image_overlay::ImageOverlay,
-    inputs::{OverlayInput, OverlayInputs},
+    inputs::{Detector, wrapped},
 };
 
 const POSE_SKELETON_KEYPOINT_LINE_MAPPING: [(usize, usize); 16] = [
@@ -41,7 +40,7 @@ use super::prediction_colors;
 pub(in crate::panels::image) struct PoseDetectionOverlay {
     bounding_box_confidence_threshold: f32,
     keypoint_confidence_threshold: f32,
-    sample: Option<Arc<SampleRecord<Detections>>>,
+    detector: Option<Detector<Detections>>,
 }
 
 impl Default for PoseDetectionOverlay {
@@ -49,7 +48,7 @@ impl Default for PoseDetectionOverlay {
         Self {
             bounding_box_confidence_threshold: 0.5,
             keypoint_confidence_threshold: 0.8,
-            sample: None,
+            detector: None,
         }
     }
 }
@@ -57,16 +56,16 @@ impl Default for PoseDetectionOverlay {
 type Detections = TimeWrapper<Vec<Pose<YOLOObjectLabel>>>;
 
 impl ImageOverlay for PoseDetectionOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::wrapped::<Detections>("detected_poses", Selection::Exact).prefer_frame()]
+    fn bind(&mut self, context: Option<&PanelUiContext<'_>>) -> Result<(), Report> {
+        self.detector = None;
+        if let Some(context) = context {
+            self.detector = Some(Detector::new(context, "detected_poses", wrapped()?)?);
+        }
+        Ok(())
     }
 
-    fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
-        self.sample = None;
-        self.sample = inputs
-            .decode(0, time)?
-            .map(|records| Arc::clone(records.last()));
-        Ok(())
+    fn watermark(&self) -> Option<Time> {
+        self.detector.as_ref()?.watermark()
     }
 
     fn dropdown_ui(&mut self, ui: &mut Ui) {
@@ -94,16 +93,26 @@ impl ImageOverlay for PoseDetectionOverlay {
         *self = Self::default();
     }
 
-    fn image_overlay(&self, painter: &TwixPainter<Pixel>) {
-        let Some(poses) = &self.sample else {
-            return;
+    fn ready(&mut self, time: Time) -> bool {
+        self.detector
+            .as_mut()
+            .is_none_or(|detector| detector.ready(time))
+    }
+
+    fn paint(&mut self, painter: &TwixPainter<Pixel>, time: Time) -> Result<(), Report> {
+        let Some(detector) = &mut self.detector else {
+            return Ok(());
+        };
+        let Some(poses) = detector.get(time)? else {
+            return Ok(());
         };
         paint_poses(
             painter,
-            &poses.value.inner,
+            &poses.inner,
             self.bounding_box_confidence_threshold,
             self.keypoint_confidence_threshold,
         );
+        Ok(())
     }
 }
 
