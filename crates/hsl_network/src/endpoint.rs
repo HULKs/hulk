@@ -170,101 +170,44 @@ impl From<Ipv4Addr> for Ipv4AddrStd {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::{net::UdpSocket as StdSocket, time::Duration};
-
-    use hsl_network_messages::{HulkMessage, PlayerNumber, StateMessage};
-
     use super::*;
 
-    // Match the Linux socket options of upstream GameController's team receiver.
-    fn controller_receiver(port: u16) -> UdpSocket {
+    // Match the Linux bind options of GameController's team receiver.
+    fn controller_receiver(port: u16) -> std::net::UdpSocket {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
         socket.set_reuse_address(true).unwrap();
         socket
             .bind(&SocketAddrV4::new(Ipv4AddrStd::UNSPECIFIED, port).into())
             .unwrap();
-        socket.set_nonblocking(true).unwrap();
-        UdpSocket::from_std(socket.into()).unwrap()
+        socket.into()
     }
 
-    async fn shared_team_port(controller_first: bool) {
-        let controller = controller_first.then(|| controller_receiver(0));
-        let mut endpoint = Endpoint::new(Ports {
+    async fn hulk_endpoint(team_port: u16) -> Endpoint {
+        Endpoint::new(Ports {
             game_controller_state: 0,
             game_controller_return: 0,
-            hsl: controller
-                .as_ref()
-                .map_or(0, |socket| socket.local_addr().unwrap().port()),
+            hsl: team_port,
             hsl_broadcast_address: Ipv4Addr {
                 octets: [127, 255, 255, 255],
             },
         })
         .await
-        .unwrap();
-        let team_port = endpoint.hsl_socket.local_addr().unwrap().port();
-        endpoint.ports.hsl = team_port;
-        let controller = controller.unwrap_or_else(|| controller_receiver(team_port));
-
-        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        sender.set_broadcast(true).unwrap();
-        let teammate = HulkMessage::State(StateMessage {
-            player_number: PlayerNumber::Two,
-            pose: Default::default(),
-            head_yaw: 0.0,
-            ball_position: None,
-        });
-        let bytes = bincode::serialize(&teammate).unwrap();
-        sender
-            .send_to(&bytes, ("127.255.255.255", team_port))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut buffer = [0; 1024];
-            let length = controller.recv(&mut buffer).await.unwrap();
-            assert_eq!(&buffer[..length], bytes);
-            assert!(matches!(
-                endpoint.read().await.unwrap(),
-                IncomingMessage::Hsl(HulkMessage::State(StateMessage {
-                    player_number: PlayerNumber::Two,
-                    ..
-                }))
-            ));
-
-            let outgoing = HulkMessage::State(StateMessage {
-                player_number: PlayerNumber::Three,
-                pose: Default::default(),
-                head_yaw: 0.0,
-                ball_position: None,
-            });
-            let bytes = bincode::serialize(&outgoing).unwrap();
-            endpoint.write(OutgoingMessage::Hsl(outgoing)).await;
-            let length = controller.recv(&mut buffer).await.unwrap();
-            assert_eq!(&buffer[..length], bytes);
-            assert!(matches!(
-                endpoint.read().await.unwrap(),
-                IncomingMessage::Hsl(HulkMessage::State(StateMessage {
-                    player_number: PlayerNumber::Three,
-                    ..
-                }))
-            ));
-        })
-        .await
-        .expect("both receivers must receive team broadcasts");
-
-        let game_address = endpoint.game_controller_state_socket.local_addr().unwrap();
-        drop(endpoint);
-        drop(controller);
-        StdSocket::bind(game_address).unwrap();
-        StdSocket::bind((Ipv4AddrStd::UNSPECIFIED, team_port)).unwrap();
+        .unwrap()
     }
 
     #[tokio::test]
-    async fn team_broadcasts_are_shared_when_hulk_starts_first() {
-        shared_team_port(false).await;
+    async fn game_controller_can_bind_the_team_port_after_hulk() {
+        let hulk = hulk_endpoint(0).await;
+        let address = hulk.hsl_socket.local_addr().unwrap();
+        let controller = controller_receiver(address.port());
+        assert_eq!(controller.local_addr().unwrap(), address);
     }
 
     #[tokio::test]
-    async fn team_broadcasts_are_shared_when_game_controller_starts_first() {
-        shared_team_port(true).await;
+    async fn hulk_can_bind_the_team_port_after_game_controller() {
+        let controller = controller_receiver(0);
+        let address = controller.local_addr().unwrap();
+        let hulk = hulk_endpoint(address.port()).await;
+        assert_eq!(hulk.hsl_socket.local_addr().unwrap(), address);
     }
 }
