@@ -5,7 +5,7 @@ use ros_z_debug::query::TopicInfo;
 pub struct TopicCompletionQuery<'a> {
     active_namespace: &'a str,
     input: &'a str,
-    type_name: Option<String>,
+    type_names: Vec<String>,
 }
 
 impl<'a> TopicCompletionQuery<'a> {
@@ -13,12 +13,12 @@ impl<'a> TopicCompletionQuery<'a> {
         Self {
             active_namespace,
             input,
-            type_name: None,
+            type_names: Vec::new(),
         }
     }
 
     pub fn type_name(mut self, type_name: impl Into<String>) -> Self {
-        self.type_name = Some(type_name.into());
+        self.type_names.push(type_name.into());
         self
     }
 
@@ -29,9 +29,7 @@ impl<'a> TopicCompletionQuery<'a> {
         topics
             .iter()
             .filter(|topic| {
-                self.type_name
-                    .as_ref()
-                    .is_none_or(|type_name| topic.type_info.name == *type_name)
+                self.type_names.is_empty() || self.type_names.contains(&topic.type_info.name)
             })
             .filter_map(|topic| {
                 if absolute {

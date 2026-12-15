@@ -25,7 +25,7 @@ use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
 };
-use types::stereo_image_pair::StereoImagePair;
+use types::{nv12_image::Nv12Image, stereo_image_pair::StereoImagePair};
 use uuid::Uuid;
 
 mod image_overlay;
@@ -51,6 +51,7 @@ struct Binding {
     topic: String,
     generation: u64,
     follow: bool,
+    nv12: bool,
     overlays: u64,
 }
 
@@ -63,8 +64,21 @@ struct ObservedImage {
 
 impl ImagePanel {
     fn binding(&self, context: &impl ObservationContext) -> Binding {
+        let namespace = context.backend().namespace();
+        let topic = TargetIdentity::new(&namespace)
+            .and_then(|identity| TopicReference::new(&self.topic)?.resolve(&identity));
+        let nv12 = topic.is_ok_and(|name| {
+            context
+                .backend()
+                .topics()
+                .snapshot()
+                .topics
+                .iter()
+                .any(|topic| topic.name == name && topic.type_info.name == Nv12Image::type_name())
+        });
         Binding {
-            namespace: context.backend().namespace(),
+            namespace,
+            nv12,
             topic: self.topic.clone(),
             generation: context.backend().presentation_identity().0,
             follow: context
@@ -91,7 +105,11 @@ impl ImagePanel {
                 topic == TopicReference::new(DEFAULT_IMAGE_TOPIC)?.resolve(&identity)?;
             let mut sources = vec![TopicSource::new(
                 topic,
-                TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?,
+                if binding.nv12 {
+                    TimeProjection::SourceTime
+                } else {
+                    TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?
+                },
             )];
             if supported {
                 sources.push(TopicSource::new(
@@ -212,6 +230,7 @@ impl Panel for ImagePanel {
             let completions = {
                 let topics = context.backend.topics().snapshot();
                 TopicCompletionQuery::new(&namespace, &self.topic_editor)
+                    .type_name(Nv12Image::type_name())
                     .type_name(RosImage::type_name())
                     .complete_topics(&topics.topics)
             };
@@ -236,11 +255,10 @@ impl Panel for ImagePanel {
                 .and_then(|observed| observed.render_cache.sample.as_ref());
             if let Some(sample) = sample {
                 ui.label(format_image_time(sample.time))
-                    .on_hover_text("Timestamp from the displayed image's header");
+                    .on_hover_text("Capture time of the displayed image");
+                ui.label(sample.type_name())
+                    .on_hover_text("Subscribed image type");
             }
-            let image_type =
-                sample.map_or_else(RosImage::type_name, |sample| sample.type_name().to_owned());
-            ui.label(image_type).on_hover_text("Subscribed image type");
         });
     }
 
@@ -307,7 +325,10 @@ impl Panel for ImagePanel {
 }
 
 fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
-    let image = if sample.topic.type_info == RosImage::type_info() {
+    let image = if sample.topic.type_info == Nv12Image::type_info() {
+        <Nv12Image as Message>::Codec::deserialize(&sample.record.data)?
+            .into_ros_image(Default::default())
+    } else if sample.topic.type_info == RosImage::type_info() {
         <RosImage as Message>::Codec::deserialize(&sample.record.data)?
     } else if sample.topic.type_info == StereoImagePair::type_info() {
         <StereoImagePair as Message>::Codec::deserialize(&sample.record.data)?.left
@@ -437,6 +458,57 @@ mod tests {
                 data: T::Codec::serialize(value).unwrap().into(),
             }),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nv12_image_uses_publication_source_time() {
+        let namespace = format!("/nv12_{}", Uuid::new_v4().simple());
+        let backend = Arc::new(
+            RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
+                .await
+                .unwrap(),
+        );
+        let images = backend
+            .node()
+            .publisher::<Nv12Image>(&format!("{namespace}/{DEFAULT_IMAGE_TOPIC}"))
+            .build()
+            .await
+            .unwrap();
+        let context = PanelCreationContext {
+            backend,
+            value: None,
+            egui_context: Context::default(),
+        };
+        let mut panel = ImagePanel::new(PanelCreationContext {
+            backend: context.backend.clone(),
+            value: None,
+            egui_context: context.egui_context.clone(),
+        });
+        let image = Nv12Image {
+            width: 2,
+            height: 2,
+            frame_identifier: 42,
+            data: vec![16, 16, 16, 16, 128, 128],
+        };
+        let capture_time = Time::from_nanos(10);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                images.publish(capture_time, &image).await.unwrap();
+                panel.refresh(&context);
+                let observed = panel.observation.as_ref().unwrap().as_ref().unwrap();
+                if let State::Ready(Some(frame)) = observed.observation.snapshot().state {
+                    assert_eq!(frame.primary.record.time, capture_time);
+                    assert_eq!(
+                        decode_color_image(&frame.primary).unwrap().pixels,
+                        [Color32::BLACK; 4]
+                    );
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

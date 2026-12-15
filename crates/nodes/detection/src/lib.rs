@@ -9,12 +9,12 @@ use ort::{
     value::TensorRef,
 };
 use ros_z_streams::CreateAnnouncingPublisher;
-use ros2::sensor_msgs::image::Image;
 
 use ros_z::{prelude::*, qos::QosHistory};
 use tokio::{task::block_in_place, time::Instant};
 use types::{
     bounding_box::BoundingBox,
+    nv12_image::Nv12Image,
     object_detection::{LabelIndex, NUMBER_OF_VALUES_PER_OBJECT, Object, RobocupObjectLabel},
     parameters::DetectionParameters,
 };
@@ -69,7 +69,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut parameter_receiver = node_parameters.subscribe();
 
     let image_sub = node
-        .subscriber::<Image>("inputs/left_image")
+        .subscriber::<Nv12Image>("inputs/left_image")
         .qos(QosProfile {
             history: QosHistory::from_depth(1),
             ..Default::default()
@@ -188,11 +188,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     }
 }
 
-fn check_image(image: &Image) -> Result<()> {
-    if image.encoding != "nv12" {
-        bail!("unsupported image encoding: {}", image.encoding);
-    }
-
+fn check_image(image: &Nv12Image) -> Result<()> {
     if !image.width.is_multiple_of(32) || !image.height.is_multiple_of(32) {
         bail!(
             "image dimensions must be multiples of 32 (got {}x{})",

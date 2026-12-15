@@ -180,7 +180,13 @@ impl X5ReceiverTask {
                 "payload size exceeds maximum allocation size",
             ));
         }
-        header.timestamp_nanoseconds += EXPOSURE_TIME.as_nanos() as u64 / 2;
+        validate_nv12_layout(header.width, header.height, header.payload_size)?;
+        header.timestamp_nanoseconds = header
+            .timestamp_nanoseconds
+            .checked_add(EXPOSURE_TIME.as_nanos() as u64 / 2)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "capture timestamp overflow")
+            })?;
 
         let mut nv12_data = vec![0; header.payload_size as usize];
         self.connection.read_exact(&mut nv12_data).await?;
@@ -210,6 +216,21 @@ impl X5ReceiverTask {
     }
 }
 
+fn validate_nv12_layout(width: u16, height: u16, payload_size: u32) -> io::Result<()> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || pixels + pixels / 2 != u64::from(payload_size)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid tight NV12 frame: {width}x{height}, {payload_size} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::pin::pin;
@@ -218,6 +239,14 @@ mod tests {
     use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
     use super::*;
+
+    #[test]
+    fn nv12_layout_requires_even_dimensions_and_exact_plane_lengths() {
+        assert!(validate_nv12_layout(4, 2, 12).is_ok());
+        for (width, height, size) in [(0, 2, 0), (3, 2, 9), (2, 3, 9), (4, 2, 11), (4, 2, 13)] {
+            assert!(validate_nv12_layout(width, height, size).is_err());
+        }
+    }
 
     async fn send_frame(connection: &mut TcpStream, channel: u8, frame_identifier: u32) {
         connection
