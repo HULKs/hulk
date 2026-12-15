@@ -34,7 +34,7 @@ The search suggestor uses it when assessing teammate freshness.
 
 ## Receiving state reports
 
-The receiver stamps reports with its local reception time.
+On `inputs/message` and `filtered_message`, the payload is an `IncomingMessage`. The ROS-Z source time is the local time at which `message_handler` received the packet.
 It estimates the ball observation time by subtracting the transmitted age from that timestamp. Packet delay makes this estimate later than the original observation time.
 The receiver rejects non-finite reports and removes states for penalized players.
 

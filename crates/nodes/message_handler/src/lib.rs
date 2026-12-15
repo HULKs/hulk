@@ -4,10 +4,7 @@ use color_eyre::Result;
 use hsl_network::endpoint::{Endpoint, Ports};
 use ros_z::prelude::*;
 use serde::{Deserialize, Serialize};
-use types::{
-    messages::{IncomingMessage, OutgoingMessage},
-    time_wrapper::TimeWrapper,
-};
+use types::messages::{IncomingMessage, OutgoingMessage};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Message)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +21,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
     let parameters = node.bind_parameter_as::<Parameters>("message_receiver")?;
     let incoming_message_pub = node
-        .publisher::<TimeWrapper<IncomingMessage>>("inputs/message")
+        .publisher::<IncomingMessage>("inputs/message")
         .build()
         .await?;
     let outgoing_message_sub = node
@@ -38,10 +35,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     loop {
         tokio::select! {
             message = endpoint.read() => {
-                let message = TimeWrapper {
-                    time: ctx.clock().now(),
-                    inner: message?,
-                };
+                let message = message?;
                 incoming_message_pub.publish(node.clock().now(), &message).await?;
             }
             message = outgoing_message_sub.recv() => {

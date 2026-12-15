@@ -29,7 +29,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let filtered_message_sub = node
-        .subscriber::<TimeWrapper<IncomingMessage>>("filtered_message")
+        .subscriber::<IncomingMessage>("filtered_message")
         .build()
         .await?;
     let player_states_pub = node
@@ -76,8 +76,9 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 player_states_pub.publish(node.clock().now(), &player_states).await?;
                 last_received_player_states_pub.publish(node.clock().now(), &last_received_player_states).await?;
             }
-            received_message = filtered_message_sub.recv() => {
-                apply_message(&mut last_received_player_states, received_message?);
+            received_message = filtered_message_sub.recv_with_metadata() => {
+                let received = received_message?;
+                apply_message(&mut last_received_player_states, received.source_time, received.message);
                 if let Some(game_controller_state) = &last_game_controller_state {
                     clear_penalized_players(&mut last_received_player_states, game_controller_state);
                 }
@@ -106,13 +107,10 @@ fn age_limited_player_states(
 
 fn apply_message(
     player_states: &mut Players<Option<TimeWrapper<PlayerState>>>,
-    message: TimeWrapper<IncomingMessage>,
+    time: Time,
+    message: IncomingMessage,
 ) {
-    let TimeWrapper {
-        time,
-        inner: IncomingMessage::Hsl(HulkMessage::State(state_message)),
-    } = message
-    else {
+    let IncomingMessage::Hsl(HulkMessage::State(state_message)) = message else {
         return;
     };
 
@@ -188,19 +186,24 @@ mod tests {
 
         apply_message(
             &mut states,
-            TimeWrapper {
-                time,
-                inner: IncomingMessage::Hsl(HulkMessage::State(StateMessage {
-                    player_number: PlayerNumber::Two,
-                    pose,
-                    head_yaw: 0.0,
-                    ball_position: None,
-                })),
-            },
+            time,
+            IncomingMessage::Hsl(HulkMessage::State(StateMessage {
+                player_number: PlayerNumber::Two,
+                pose,
+                head_yaw: 0.0,
+                ball_position: Some(hsl_network_messages::BallPosition {
+                    position: point![1.0, 0.0],
+                    age: Duration::from_nanos(10),
+                }),
+            })),
         );
 
         let player = states[PlayerNumber::Two].as_ref().unwrap();
         assert_eq!(player.time, time);
+        assert_eq!(
+            player.inner.ball_position.unwrap().last_seen,
+            Time::from_nanos(32)
+        );
         assert_eq!(player.inner.pose, pose);
         assert_eq!(player.inner.head_yaw, 0.0);
     }
@@ -208,18 +211,18 @@ mod tests {
     #[test]
     fn invalid_state_message_does_not_replace_last_valid_player_state() {
         let mut states = Players::new(None);
-        let valid = |head_yaw| TimeWrapper {
-            time: Time::from_nanos(42),
-            inner: IncomingMessage::Hsl(HulkMessage::State(StateMessage {
+        let time = Time::from_nanos(42);
+        let valid = |head_yaw| {
+            IncomingMessage::Hsl(HulkMessage::State(StateMessage {
                 player_number: PlayerNumber::Two,
                 pose: Pose2::default(),
                 head_yaw,
                 ball_position: None,
-            })),
+            }))
         };
 
-        apply_message(&mut states, valid(0.25));
-        apply_message(&mut states, valid(f32::NAN));
+        apply_message(&mut states, time, valid(0.25));
+        apply_message(&mut states, time, valid(f32::NAN));
         for state in [
             StateMessage {
                 player_number: PlayerNumber::Two,
@@ -239,10 +242,8 @@ mod tests {
         ] {
             apply_message(
                 &mut states,
-                TimeWrapper {
-                    time: Time::from_nanos(43),
-                    inner: IncomingMessage::Hsl(HulkMessage::State(state)),
-                },
+                Time::from_nanos(43),
+                IncomingMessage::Hsl(HulkMessage::State(state)),
             );
         }
 
