@@ -8850,7 +8850,6 @@ dependencies = [
  "coordinate_systems",
  "eframe",
  "egui_bevy",
- "image",
  "kinematics",
  "linear_algebra",
  "nalgebra 0.34.2",
@@ -10648,6 +10647,7 @@ dependencies = [
  "ros2",
  "serde",
  "serde_bytes",
+ "yuv",
 ]
 
 [[package]]

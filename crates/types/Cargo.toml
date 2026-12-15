@@ -24,6 +24,7 @@ ros-z = { workspace = true }
 ros2 = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
+yuv = { workspace = true }
 
 [dev-dependencies]
 ros-z-schema = { workspace = true }

@@ -13,7 +13,6 @@ color-eyre = { workspace = true }
 coordinate_systems = { workspace = true }
 eframe = { workspace = true }
 egui_bevy = { workspace = true }
-image = { workspace = true }
 kinematics = { workspace = true }
 linear_algebra = { workspace = true }
 nalgebra = { workspace = true }
