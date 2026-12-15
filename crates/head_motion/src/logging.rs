@@ -1,4 +1,4 @@
-//! Throttled service failures and look-at holds.
+//! Throttled head motion failures and look-at holds.
 
 use std::time::Duration;
 
@@ -12,22 +12,18 @@ use crate::head::{HeadOutput, HoldReason};
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum FailureKind {
     Observation,
-    Request,
-    Response,
-    JointLimits,
+    Command,
 }
 
 #[derive(Default)]
-pub(crate) struct NodeLogger {
+pub(crate) struct HeadMotionLogger {
     hold_reason: Option<HoldReason>,
     hold: WarningThrottle,
     observation: WarningThrottle,
-    request: WarningThrottle,
-    response: WarningThrottle,
-    joint_limits: WarningThrottle,
+    command: WarningThrottle,
 }
 
-impl NodeLogger {
+impl HeadMotionLogger {
     pub(crate) fn log_output(
         &mut self,
         request: &HeadMotion,
@@ -62,13 +58,11 @@ impl NodeLogger {
     ) {
         let throttle = match kind {
             FailureKind::Observation => &mut self.observation,
-            FailureKind::Request => &mut self.request,
-            FailureKind::Response => &mut self.response,
-            FailureKind::JointLimits => &mut self.joint_limits,
+            FailureKind::Command => &mut self.command,
         };
         if throttle.ready(warning_interval, now) {
             warn!(?kind, ?request, error = %format_args!("{error:#}"),
-                "head motion service failure");
+                "head motion failure");
         }
     }
 }

@@ -6,10 +6,10 @@ Open an indexed ROS-Z recording:
 cargo run -p mcap-replay -- recording.mcap
 ```
 
-The server starts a Zenoh router and prints a Twix connection command:
+The server starts a Zenoh router and prints a client configuration containing its reachable endpoint. Save that configuration as `replay-client.json5` on the machine running Twix, then run the printed command:
 
 ```sh
-./twix /replay --router tcp/127.0.0.1:7447
+./twix /replay --config replay-client.json5
 ```
 
 Recordings need a summary and chunk indexes. Recover/reindex incomplete recordings first.

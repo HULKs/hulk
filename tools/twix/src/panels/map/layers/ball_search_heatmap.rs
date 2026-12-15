@@ -83,24 +83,14 @@ impl Layer<Field> for BallSearchHeatmap {
 mod tests {
     use super::*;
     use eframe::egui::{self, Rect, pos2};
-    use ros_z::context::ContextBuilder;
     use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_heatmap_message_reaches_map_and_preserves_cell_coordinates() {
-        let router = ContextBuilder::isolated_for_test()
-            .with_mode("router")
-            .build()
-            .await
-            .unwrap();
-        let endpoint = router.session().info().locators().await[0].to_string();
         let backend = Arc::new(
-            RobotBackend::with_builder(
+            RobotBackend::isolated_for_test(
                 tokio::runtime::Handle::current(),
                 "/heatmap_test".into(),
-                ContextBuilder::isolated_for_test()
-                    .with_router_endpoint(endpoint)
-                    .unwrap(),
             )
             .await
             .unwrap(),
@@ -181,6 +171,5 @@ mod tests {
                 .all(|pair| pair[0].fill.a() < pair[1].fill.a())
         );
         assert_eq!(cells[5].fill, Color32::BLUE);
-        router.shutdown().unwrap();
     }
 }

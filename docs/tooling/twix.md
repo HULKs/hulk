@@ -12,10 +12,25 @@ The positional namespace is optional.
 If provided, it must be an absolute ROS-Z namespace such as `/42`; bare values such as `42` are invalid.
 If omitted, Twix uses the last stored namespace and then falls back to `/`.
 
-To connect through a specific Zenoh router endpoint at startup, pass `--router`:
+To specify Zenoh connection endpoints, pass `--connect` once per endpoint:
 
 ```bash
-./twix /42 --router tcp/127.0.0.1:7447
+./twix /42 --connect tcp/10.0.24.42:7447 --connect tcp/10.0.24.43:7447
+```
+
+Twix uses the file passed to `--config` or, if that option is absent, the file named by `ZENOH_CONFIG`.
+If neither is set, Twix uses Zenoh's native defaults.
+`--connect` replaces the configured `connect.endpoints` list without changing other settings.
+With the default peer mode, Zenoh tries to connect to every listed endpoint. In client mode, the endpoints are alternatives.
+
+To select client mode, save a native Zenoh configuration, for example `robot-client.json5`:
+
+```json5
+{ mode: "client", connect: { endpoints: ["tcp/127.0.0.1:7447"] } }
+```
+
+```bash
+./twix /42 --config robot-client.json5
 ```
 
 To start with one blank workspace instead of restoring the saved session, run Twix with `--clear`.
@@ -131,7 +146,7 @@ The X axis shows the seconds before the newest sample, and **History** sets the 
 ## MCAP Timeline
 
 Start a recording with `cargo run -p mcap-replay -- recovered.mcap`. The tool starts
-an embedded Zenoh router and prints its router URI and a Twix connection command.
+an embedded Zenoh router. Save the printed client configuration as `replay-client.json5`, then run the printed Twix command.
 Use `--router <URI>` to connect the replay tool to an existing router instead, or
 `--listen tcp/127.0.0.1:0` to allocate an available embedded-router port.
 

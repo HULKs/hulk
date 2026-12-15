@@ -7,12 +7,12 @@ use types::parameters::ImageRegionParameters;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Message)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Parameters {
+pub struct Parameters {
     pub(crate) joint_control: JointControlParameters,
 
     /// Desired travel speeds in rad/s for direct position and look-at requests.
     pub(crate) direct_travel_speed: HeadJoints<f32>,
-    /// Maximum age of the latest head measurement when answering a request.
+    /// Maximum age of the latest head measurement when generating a command.
     pub(crate) maximum_observation_age: Duration,
     /// Maximum age of the ground-to-robot pose used for look-at requests.
     pub(crate) maximum_ground_pose_age: Duration,
@@ -29,7 +29,7 @@ pub(crate) struct Parameters {
 }
 
 impl Parameters {
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         self.joint_control.validate()?;
         if !self
             .direct_travel_speed

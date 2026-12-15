@@ -184,10 +184,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publish_if_subscribed_keeps_volatile_messages_lazy() -> Result<()> {
-        let context = ContextBuilder::isolated_for_test()
-            .with_listen_endpoints(Vec::<String>::new())
-            .build()
-            .await?;
+        let context = ContextBuilder::isolated_for_test().build().await?;
         let node = context.create_node("conditional_publish").build().await?;
         let publisher = node.publisher::<i32>("lazy").build().await?;
         assert!(
@@ -220,10 +217,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publish_if_subscribed_borrows_lazily_and_delivers() -> Result<()> {
-        let context = ContextBuilder::isolated_for_test()
-            .with_listen_endpoints(Vec::<String>::new())
-            .build()
-            .await?;
+        let context = ContextBuilder::isolated_for_test().build().await?;
         let node = context.create_node("borrowed_publish").build().await?;
         let publisher = node.publisher::<String>("borrowed").build().await?;
         let source = String::from("unchanged");

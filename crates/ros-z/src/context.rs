@@ -4,7 +4,6 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
 };
 
-use serde_json::json;
 use tracing::debug;
 use zenoh::{Session, Wait};
 
@@ -35,15 +34,14 @@ pub struct RuntimeParameterInputs {
 #[derive(Default)]
 pub struct ContextBuilder {
     namespace: Option<String>,
-    zenoh_config: Option<zenoh::Config>,
-    config_file: Option<PathBuf>,
-    config_overrides: Vec<(String, serde_json::Value)>,
+    zenoh_config: zenoh::Config,
     enable_logging: bool,
     clock: Option<Clock>,
     runtime_parameter_inputs: RuntimeParameterInputs,
 }
 
 impl ContextBuilder {
+    /// A loopback-only session in the root namespace, independent of discovery and environment.
     pub fn isolated_for_test() -> Self {
         Self::default()
             .with_zenoh_config(session_config::isolated_config())
@@ -56,118 +54,16 @@ impl ContextBuilder {
         self
     }
 
-    /// Set the explicit session configuration file.
-    pub fn with_config_file<P: Into<PathBuf>>(mut self, path: P) -> Self {
-        self.config_file = Some(path.into());
-        self
-    }
-
-    /// Add a JSON configuration override
-    ///
-    /// # Example
-    /// ```
-    /// use serde_json::json;
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_json("scouting/multicast/enabled", json!(false))
-    ///     .with_json("connect/endpoints", json!(["tcp/127.0.0.1:7447"]))
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_json<K: Into<String>, V: serde::Serialize>(self, key: K, value: V) -> Self {
-        self.try_with_json(key, value)
-            .expect("Failed to serialize value for config override")
-    }
-
-    pub fn try_with_json<K, V>(mut self, key: K, value: V) -> Result<Self>
-    where
-        K: Into<String>,
-        V: serde::Serialize,
-    {
-        let key = key.into();
-        let value_json = session_config::serialize_override(value).map_err(|reason| {
-            ConfigError::InvalidOverride {
-                key: key.clone(),
-                reason,
-            }
-        })?;
-        self.config_overrides.push((key, value_json));
-        Ok(self)
-    }
-
-    /// Convenience method: disable multicast scouting
-    pub fn disable_multicast_scouting(self) -> Self {
-        self.with_json("scouting/multicast/enabled", json!(false))
-    }
-
-    /// Convenience method: connect to specific endpoints
+    /// Replace the native default with the complete configuration to pass to `zenoh::open`.
+    /// The builder neither loads transport configuration from the environment nor merges settings.
     ///
     /// # Example
     /// ```
     /// use ros_z::context::ContextBuilder;
     ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_connect_endpoints(["tcp/127.0.0.1:7447"])
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_connect_endpoints<I, S>(self, endpoints: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let endpoints: Vec<String> = endpoints.into_iter().map(|s| s.into()).collect();
-        self.with_json("connect/endpoints", json!(endpoints))
-    }
-
-    /// Convenience method: listen on specific endpoints
-    ///
-    /// # Example
-    /// ```
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_listen_endpoints(["tcp/[::]:0"])
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_listen_endpoints<I, S>(self, endpoints: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let endpoints: Vec<String> = endpoints.into_iter().map(|s| s.into()).collect();
-        self.with_json("listen/endpoints", json!(endpoints))
-    }
-
-    /// Convenience method: connect to localhost zenohd
-    pub fn connect_to_local_zenohd(self) -> Self {
-        self.with_connect_endpoints(["tcp/127.0.0.1:7447"])
-    }
-
-    /// Convenience method: set mode (peer, client, router)
-    pub fn with_mode<S: Into<String>>(self, mode: S) -> Self {
-        self.with_json("mode", json!(mode.into()))
-    }
-
-    /// Override the default Zenoh session config with a custom Zenoh configuration.
-    ///
-    /// # Example
-    /// ```
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let custom_config = zenoh::Config::default();
+    /// # async fn example() -> zenoh::Result<()> {
+    /// let mut custom_config = zenoh::Config::default();
+    /// custom_config.insert_json5("scouting/multicast/enabled", "false")?;
     /// let context = ContextBuilder::default()
     ///     .with_zenoh_config(custom_config)
     ///     .build()
@@ -176,33 +72,8 @@ impl ContextBuilder {
     /// # }
     /// ```
     pub fn with_zenoh_config(mut self, config: zenoh::Config) -> Self {
-        self.zenoh_config = Some(config);
+        self.zenoh_config = config;
         self
-    }
-
-    /// Customize the default Zenoh session config to connect to a specific router endpoint.
-    ///
-    /// # Example
-    /// ```
-    /// use ros_z::context::ContextBuilder;
-    ///
-    /// # async fn example() -> ros_z::Result<()> {
-    /// let context = ContextBuilder::default()
-    ///     .with_router_endpoint("tcp/192.168.1.1:7447")?
-    ///     .build()
-    ///     .await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn with_router_endpoint<S: Into<String>>(self, endpoint: S) -> Result<Self> {
-        let endpoint = endpoint.into();
-        endpoint
-            .parse::<zenoh::config::EndPoint>()
-            .map_err(|_| ConfigError::InvalidOverride {
-                key: "connect/endpoints".into(),
-                reason: "expected a Zenoh endpoint",
-            })?;
-        Ok(self.with_connect_endpoints([endpoint]))
     }
 
     /// Enable Zenoh logging initialization with default level "error"
@@ -239,16 +110,11 @@ impl ContextBuilder {
     #[tracing::instrument(name = "ctx_build", skip(self))]
     pub async fn build(self) -> Result<Context> {
         let namespace = resolve_namespace(self.namespace, env::var("ROS_Z_NAMESPACE"))?;
-        let config = session_config::resolve(
-            self.zenoh_config,
-            self.config_file.as_deref(),
-            self.config_overrides,
-        )?;
         if self.enable_logging {
             zenoh::init_log_from_env_or("error");
         }
 
-        let session = zenoh::open(config).await.map_err(|_| {
+        let session = zenoh::open(self.zenoh_config).await.map_err(|_| {
             crate::Error::zenoh(
                 "open Zenoh session",
                 "check the configured endpoints, credentials and transport settings".into(),
@@ -415,92 +281,31 @@ mod tests {
         context.shutdown().unwrap();
     }
 
-    #[test]
-    fn router_endpoint_override_preserves_the_native_base() {
-        let builder = ContextBuilder::isolated_for_test()
-            .with_router_endpoint("tcp/127.0.0.1:7447")
-            .unwrap();
-        let config =
-            session_config::resolve(builder.zenoh_config, None, builder.config_overrides).unwrap();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn native_config_reaches_the_session_including_private_plugin_fields() {
+        let builder = ContextBuilder::default();
         assert_eq!(
-            config.get_json("connect/endpoints").unwrap(),
-            r#"["tcp/127.0.0.1:7447"]"#
+            builder.zenoh_config.to_string(),
+            zenoh::Config::default().to_string()
         );
-        assert_eq!(
-            config.get_json("listen/endpoints").unwrap(),
-            r#"["tcp/127.0.0.1:0"]"#
-        );
-        assert_eq!(config.get_json("scouting/gossip/enabled").unwrap(), "false");
-    }
 
-    #[test]
-    fn try_with_json_rejects_nested_non_finite_values_but_accepts_explicit_null() {
-        #[derive(serde::Serialize)]
-        enum Value {
-            Nested(Vec<Option<f64>>),
-        }
-        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let error = ContextBuilder::default()
-                .try_with_json("plugins/demo/value", Value::Nested(vec![Some(non_finite)]))
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains("non-finite"));
-        }
-        let builder = ContextBuilder::default()
-            .try_with_json("plugins/demo/value", Value::Nested(vec![None, Some(1.5)]))
-            .unwrap()
-            .try_with_json("plugins/demo/delete", None::<f64>)
+        let mut config = session_config::isolated_config();
+        config
+            .insert_json5("timestamping/enabled", "false")
             .unwrap();
-        assert_eq!(
-            builder.config_overrides[0].1,
-            json!({"Nested": [null, 1.5]})
-        );
-        assert!(builder.config_overrides[1].1.is_null());
-    }
-
-    #[test]
-    fn try_with_json_preserves_json_enum_names_and_number_range() {
-        #[derive(serde::Serialize)]
-        enum Value {
-            #[serde(rename = "!arm")]
-            Arm(u8),
-        }
-
-        let builder = ContextBuilder::default()
-            .try_with_json("plugins/demo/value", Value::Arm(7))
+        config
+            .insert_json5("plugins/demo", "{private: {token: 'fixture'}}")
             .unwrap();
-        assert_eq!(builder.config_overrides[0].1, json!({"!arm": 7}));
-
-        let error = ContextBuilder::default()
-            .try_with_json("plugins/demo/value", u128::MAX)
-            .err()
+        let context = builder
+            .with_namespace("/")
+            .with_zenoh_config(config)
+            .build()
+            .await
             .unwrap();
-        assert!(error.to_string().contains("cannot be represented as JSON"));
-        assert!(!format!("{error:?}").contains(&u128::MAX.to_string()));
-    }
-
-    #[test]
-    fn try_with_json_reports_serialization_error() {
-        use serde::ser::{Serialize, Serializer};
-
-        struct Fails;
-
-        impl Serialize for Fails {
-            fn serialize<S>(&self, _serializer: S) -> std::result::Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                Err(serde::ser::Error::custom("boom"))
-            }
-        }
-
-        let error = match ContextBuilder::default().try_with_json("bad/key", Fails) {
-            Ok(_) => panic!("serialization failure should be returned"),
-            Err(error) => error,
-        };
-
-        assert!(error.to_string().contains("bad/key"));
-        assert!(!format!("{error:?}").contains("boom"));
+        let config = context.session().config();
+        assert!(!config.get_typed::<bool>("timestamping/enabled").unwrap());
+        let plugin = config.get_plugin_config("demo").unwrap();
+        assert_eq!(plugin["private"]["token"], "fixture");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

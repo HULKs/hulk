@@ -11,6 +11,7 @@ members = [
   "crates/egui_bevy",
   "crates/filtering",
   "crates/geometry",
+  "crates/head_motion",
   "crates/hsl_network",
   "crates/hsl_network_messages",
   "crates/hula_types",
@@ -38,7 +39,6 @@ members = [
   "crates/nodes/global_parameter_provider",
   "crates/nodes/ground_provider",
   "crates/nodes/hardware_interface",
-  "crates/nodes/head_motion",
   "crates/nodes/image_receiver",
   "crates/nodes/kinematics_provider",
   "crates/nodes/led_handler",
@@ -88,7 +88,6 @@ members = [
   "crates/types",
   "crates/voronoi",
   "crates/x5_receiver",
-  "crates/zed",
   "tools/depp",
   "tools/hydra-bench",
   "tools/mcap-replay",
@@ -168,7 +167,7 @@ gilrs = "0.11.2"
 global_parameter_provider = { path = "crates/nodes/global_parameter_provider" }
 ground_provider = { path = "crates/nodes/ground_provider" }
 hardware_interface = { path = "crates/nodes/hardware_interface" }
-head_motion = { path = "crates/nodes/head_motion" }
+head_motion = { path = "crates/head_motion" }
 hex = "0.4"
 hsl_network = { path = "crates/hsl_network" }
 hsl_network_messages = { path = "crates/hsl_network_messages" }
@@ -179,7 +178,6 @@ image = { version = "0.25.5", default-features = false, features = ["jpeg"] }
 image_receiver = { path = "crates/nodes/image_receiver" }
 indicatif = "0.18.4"
 itertools = "0.14.0"
-json-patch = "4"
 json5 = "0.4.1"
 kinematics = { path = "crates/kinematics" }
 kinematics_provider = { path = "crates/nodes/kinematics_provider" }
@@ -267,7 +265,6 @@ semver = "1.0.25"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.138"
-serde_yaml = "0.9.34"
 serial_test = "3.0"
 sha2 = "0.10.8"
 simba = "0.9.0"

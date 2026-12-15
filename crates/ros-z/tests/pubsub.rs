@@ -535,7 +535,11 @@ async fn dynamic_publisher_advertises_explicit_schema_hash() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn recv_with_metadata_includes_transport_and_source_timestamps() {
-    let context = ContextBuilder::isolated_for_test()
+    let mut config = ros_z::config::isolated_config();
+    config.insert_json5("timestamping/enabled", "true").unwrap();
+    let context = ContextBuilder::default()
+        .with_namespace("/")
+        .with_zenoh_config(config)
         .build()
         .await
         .expect("Failed to create context");

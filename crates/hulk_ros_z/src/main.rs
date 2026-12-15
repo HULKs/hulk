@@ -25,6 +25,9 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Parser)]
 struct Args {
+    /// Native Zenoh configuration file for the main robot session.
+    #[arg(long, env = "ZENOH_CONFIG", value_name = "PATH")]
+    config: Option<PathBuf>,
     #[arg(long)]
     location: String,
     #[arg(long, default_value = "parameters")]
@@ -164,8 +167,13 @@ async fn run(
     let parameter_layers =
         derive_parameter_layers(&args.parameter_root, &args.location, &hardware_id);
 
+    let mut builder = ContextBuilder::default();
+    if let Some(path) = &args.config {
+        builder = builder
+            .with_zenoh_config(zenoh::Config::from_file(path).map_err(|error| eyre!(error))?);
+    }
     let ctx = Arc::new(
-        ContextBuilder::default()
+        builder
             .with_namespace(&namespace)
             .with_parameter_layers(parameter_layers)
             .build()
@@ -266,14 +274,16 @@ async fn spawn_all(
         hardware_interface::run_boxed(ctx.clone(), booster_session.clone()),
         &motion_handle,
     );
-    join_set.spawn_on(head_motion::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(
         low_state_bridge::run_boxed(ctx.clone(), booster_session.clone()),
         &motion_handle,
     );
     join_set.spawn_on(motion::run_boxed(ctx.clone()), &motion_handle);
     join_set.spawn_on(motion_inference::run_boxed(ctx.clone()), &motion_handle);
-    join_set.spawn_on(primary_state_filter::run_boxed(ctx.clone()), &motion_handle);
+    join_set.spawn_on(
+        primary_state_filter::run_boxed(ctx.clone(), booster_session.clone()),
+        &motion_handle,
+    );
     join_set.spawn_on(safe_pose_checker::run_boxed(ctx.clone()), &motion_handle);
 
     // Behavior includes tactical decisions and Voronoi computation, so it stays

@@ -156,10 +156,11 @@ async fn open_recording(
         .wrap_err_with(|| format!("creating node in {namespace}"))?;
 
     let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let config = serde_json::json!({"mode": "client", "connect": {"endpoints": [router]}});
+    println!("Save this Zenoh config as replay-client.json5:\n{config}");
     println!(
-        "Twix: ROS_Z_GATEWAY={} ./twix {}",
-        shell_quote(router),
-        shell_quote(namespace),
+        "Twix: ./twix {} --config replay-client.json5",
+        shell_quote(namespace)
     );
     Ok((node, recording, path.display().to_string()))
 }

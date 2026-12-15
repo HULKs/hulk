@@ -1,4 +1,7 @@
+use std::path::PathBuf;
+
 use clap::Parser;
+use color_eyre::eyre::{Result, eyre};
 
 #[derive(Clone, Debug, Parser)]
 pub(crate) struct Arguments {
@@ -10,9 +13,13 @@ pub(crate) struct Arguments {
     #[arg(long)]
     pub(crate) namespace: Option<String>,
 
-    /// Zenoh router endpoint, e.g. tcp/10.0.24.1:7447. Defaults to localhost router.
-    #[arg(long)]
+    /// Connect as a client to this router instead of using a Zenoh configuration file.
+    #[arg(long, conflicts_with = "config")]
     pub(crate) router: Option<String>,
+
+    /// Native Zenoh session configuration file (default: ZENOH_CONFIG, if set).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
 }
 
 impl Arguments {
@@ -24,10 +31,21 @@ impl Arguments {
         }
     }
 
-    pub(crate) fn router_display(&self) -> String {
-        self.router
+    pub(crate) fn zenoh_config(&self) -> Result<zenoh::Config> {
+        if let Some(router) = &self.router {
+            return zenoh::Config::from_deserializer(serde_json::json!({
+                "mode": "client", "connect": {"endpoints": [router]},
+            }))
+            .map_err(|_| eyre!("invalid Zenoh router endpoint"));
+        }
+        let file = self
+            .config
             .clone()
-            .unwrap_or_else(|| "tcp/localhost:7447".to_string())
+            .or_else(|| std::env::var_os("ZENOH_CONFIG").map(PathBuf::from));
+        match file {
+            Some(path) => zenoh::Config::from_file(path).map_err(|error| eyre!(error)),
+            None => Ok(zenoh::Config::default()),
+        }
     }
 }
 
@@ -43,6 +61,27 @@ fn normalize_namespace(namespace: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_selects_a_standalone_client_and_conflicts_with_an_explicit_file() {
+        let args =
+            Arguments::try_parse_from(["robot_viewer", "--router", "tcp/127.0.0.1:8000"]).unwrap();
+        let config = args.zenoh_config().unwrap();
+        assert_eq!(config.get_json("mode").unwrap(), r#""client""#);
+        assert_eq!(
+            config.get_json("connect/endpoints").unwrap(),
+            r#"["tcp/127.0.0.1:8000"]"#
+        );
+        let error = Arguments::try_parse_from([
+            "robot_viewer",
+            "--router",
+            "tcp/127.0.0.1:8000",
+            "--config",
+            "session.json5",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 
     #[test]
     fn robot_namespace_preserves_ros_z_graph_name_characters() {

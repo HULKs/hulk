@@ -13,8 +13,10 @@ impl RobotViewerApp {
                     ui.heading(RichText::new("Robot Viewer").strong());
                     ui.separator();
                     ui.label(RichText::new(format!("namespace {}", self.namespace)).monospace());
-                    ui.separator();
-                    ui.label(RichText::new(format!("router {}", self.router)).monospace());
+                    if let Some(router) = &self.router {
+                        ui.separator();
+                        ui.label(RichText::new(format!("router {router}")).monospace());
+                    }
                     ui.separator();
                     connection_status(ui, &state.connection);
                 });

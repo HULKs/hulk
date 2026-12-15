@@ -1,5 +1,6 @@
 use std::{
     ffi::{OsStr, OsString},
+    path::PathBuf,
     process::{Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
@@ -129,65 +130,45 @@ fn candidate_router_port() -> usize {
             % 20_000
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_config_connects_without_loading_invalid_environment_file() -> TestResult {
+    let env = TestEnv::new();
+    let fixture = GraphFixture::new(&env).await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_rosz"))
+        .env("ZENOH_CONFIG", env.config.path().with_extension("missing"))
+        .env("ROS_Z_NAMESPACE", "/smoke")
+        .args(["graph", "--json", "--config"])
+        .arg(env.config.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let graph = String::from_utf8(output.stdout)?;
+    assert!(graph.contains(&fixture.topic));
+    assert!(graph.contains("/smoke"));
+    Ok(())
+}
+
 #[test]
-fn session_configuration_smoke() {
-    let router = TestRouter::new();
+fn bad_selected_file_fails_but_completions_skip_it() {
     let dir = tempfile::tempdir().unwrap();
-    let env_file = dir.path().join("session.json5");
-    let explicit = dir.path().join("explicit.json5");
-    std::fs::write(
-        &env_file,
-        "{mode: 'client', connect: {endpoints: ['wrong']}}",
-    )
-    .unwrap();
-    std::fs::write(
-        &explicit,
-        serde_json::json!({"connect": {"endpoints": [router.endpoint()]}}).to_string(),
-    )
-    .unwrap();
-
-    let rosz = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rosz"));
-        command
-            .env("ZENOH_SESSION_CONFIG_URI", &env_file)
-            .env("ROS_Z_NAMESPACE", "/smoke")
-            .env("ZENOH_CONFIG_OVERRIDE", "mode='invalid'");
-        command
-    };
-
-    for (gateway, file) in [(router.endpoint(), None), ("wrong", Some(&explicit))] {
-        let mut command = rosz();
-        command
-            .env("ROS_Z_GATEWAY", gateway)
-            .args(["graph", "--json"]);
-        if let Some(file) = file {
-            command.arg("--config").arg(file);
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("/smoke"));
-    }
-
-    let missing = dir.path().join("missing.json5");
-    let output = rosz()
-        .env("ROS_Z_GATEWAY", "wrong")
-        .args(["graph", "--config"])
-        .arg(&missing)
-        .env("ROS_Z_NAMESPACE", "/invalid/*")
+    let bad = dir.path().join("bad.json5");
+    std::fs::write(&bad, "{mode: 'invalid'}").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rosz"))
+        .env("ZENOH_CONFIG", &bad)
+        .env_remove("ROS_Z_NAMESPACE")
+        .arg("graph")
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ROS_Z_NAMESPACE"));
 
-    let output = rosz()
-        .env("ROS_Z_GATEWAY", "wrong")
+    let output = Command::new(env!("CARGO_BIN_EXE_rosz"))
+        .env("ZENOH_CONFIG", "")
         .env("ROS_Z_NAMESPACE", "/invalid/*")
         .args(["completions", "bash", "--config"])
-        .arg(missing)
+        .arg(&bad)
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -195,27 +176,46 @@ fn session_configuration_smoke() {
 }
 
 struct TestEnv {
-    router: TestRouter,
+    _router: TestRouter,
+    config: tempfile::NamedTempFile,
 }
 
 impl TestEnv {
     fn new() -> Self {
+        let router = TestRouter::new();
+        let config = tempfile::Builder::new()
+            .suffix(".json5")
+            .tempfile()
+            .unwrap();
+        serde_json::to_writer(
+            &config,
+            &serde_json::json!({
+                "mode": "client",
+                "connect": { "endpoints": [router.endpoint()] },
+                "scouting": { "multicast": { "enabled": false }, "gossip": { "enabled": false } },
+            }),
+        )
+        .unwrap();
         Self {
-            router: TestRouter::new(),
+            _router: router,
+            config,
         }
     }
 
-    async fn create_context(&self) -> ros_z::Result<Context> {
-        ContextBuilder::isolated_for_test()
-            .with_mode("client")
-            .with_listen_endpoints(std::iter::empty::<&str>())
-            .with_connect_endpoints([self.router.endpoint()])
+    async fn create_context(&self) -> TestResult<Context> {
+        let context = ContextBuilder::default()
+            .with_namespace("/")
+            .with_zenoh_config(zenoh::Config::from_file(self.config.path())?)
             .build()
-            .await
+            .await?;
+        Ok(context)
     }
 
     fn rosz(&self) -> RoszCommand {
-        RoszCommand::new(self.router.endpoint())
+        RoszCommand {
+            config: self.config.path().into(),
+            args: Vec::new(),
+        }
     }
 }
 
@@ -342,18 +342,11 @@ fn json_array_contains_field(value: &Value, field: &str, expected: &str) -> bool
 }
 
 struct RoszCommand {
-    gateway: String,
+    config: PathBuf,
     args: Vec<OsString>,
 }
 
 impl RoszCommand {
-    fn new(router: &str) -> Self {
-        Self {
-            gateway: router.into(),
-            args: Vec::new(),
-        }
-    }
-
     fn json_command<I, S>(mut self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -368,9 +361,8 @@ impl RoszCommand {
     fn run(self) -> CommandOutput {
         let binary = env!("CARGO_BIN_EXE_rosz");
         let mut child = Command::new(binary)
-            .env_remove("ZENOH_SESSION_CONFIG_URI")
             .env_remove("ROS_Z_NAMESPACE")
-            .env("ROS_Z_GATEWAY", &self.gateway)
+            .env("ZENOH_CONFIG", &self.config)
             .args(&self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -722,11 +714,10 @@ async fn info_waits_for_matching_endpoint_kind_when_names_overlap() -> TestResul
         json_array_contains_field(services, "name", topic_name)
     });
 
-    let router = env.router.endpoint().to_string();
+    let rosz = env.rosz();
     let topic_name_owned = topic_name.to_string();
     let topic_info_task = tokio::task::spawn_blocking(move || {
-        RoszCommand::new(&router)
-            .json_command(["info", "topic", topic_name_owned.as_str()])
+        rosz.json_command(["info", "topic", topic_name_owned.as_str()])
             .run_json()
     });
     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -741,11 +732,10 @@ async fn info_waits_for_matching_endpoint_kind_when_names_overlap() -> TestResul
         json_array_contains_field(topics, "name", service_name)
     });
 
-    let router = env.router.endpoint().to_string();
+    let rosz = env.rosz();
     let service_name_owned = service_name.to_string();
     let service_info_task = tokio::task::spawn_blocking(move || {
-        RoszCommand::new(&router)
-            .json_command(["info", "service", service_name_owned.as_str()])
+        rosz.json_command(["info", "service", service_name_owned.as_str()])
             .run_json()
     });
     tokio::time::sleep(Duration::from_millis(250)).await;
