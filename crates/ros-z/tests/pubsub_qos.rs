@@ -871,3 +871,56 @@ mod tests {
         Ok(())
     }
 }
+
+// Run the entire runtime on another OS thread so a synchronous transport deadlock
+// fails the test deadline instead of hanging Tokio's shutdown inside the test.
+#[test]
+fn transient_local_replays_a_large_local_history_without_blocking() {
+    let (finished, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Build the subscriber on the only worker, as in a robot task.
+        let task = runtime.spawn(async {
+            let context = ContextBuilder::isolated_for_test().build().await.unwrap();
+            let node = context.create_node("large_history").build().await.unwrap();
+            let qos = QosProfile {
+                durability: QosDurability::TransientLocal,
+                history: QosHistory::KeepLast(NonZeroUsize::new(512).unwrap()),
+                ..Default::default()
+            };
+            let publisher = node
+                .publisher::<u64>("logs")
+                .qos(qos)
+                .build()
+                .await
+                .unwrap();
+            for sequence in 0..512 {
+                publisher
+                    .publish(node.clock().now(), &sequence)
+                    .await
+                    .unwrap();
+            }
+            let subscriber = node
+                .subscriber::<u64>("logs")
+                .qos(qos)
+                .build()
+                .await
+                .unwrap();
+            for sequence in 0..512 {
+                assert_eq!(subscriber.recv().await.unwrap(), sequence);
+            }
+            publisher.publish(node.clock().now(), &512).await.unwrap();
+            assert_eq!(subscriber.recv().await.unwrap(), 512);
+        });
+        runtime.block_on(task).unwrap();
+        drop(runtime);
+        let _ = finished.send(());
+    });
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("retained history replay or shutdown blocked");
+}
