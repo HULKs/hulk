@@ -223,6 +223,9 @@ impl PrimaryStateFilter {
             (PrimaryState::Initial, game_state) => {
                 game_state_to_primary_state(game_state, is_penalized)
             }
+            (PrimaryState::Finished, FilteredGameState::Ready) => {
+                game_state_to_primary_state(FilteredGameState::Ready, is_penalized)
+            }
             (PrimaryState::Ready, FilteredGameState::Set) if !is_penalized => PrimaryState::Set,
             (
                 PrimaryState::Ready
@@ -340,6 +343,49 @@ fn game_state_to_primary_state(game_state: FilteredGameState, is_penalized: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn game_state(game_state: FilteredGameState) -> FilteredGameControllerState {
+        FilteredGameControllerState {
+            game_state,
+            opponent_game_state: game_state,
+            half: hsl_network_messages::Half::First,
+            remaining_time_in_half: std::time::Duration::ZERO,
+            game_phase: hsl_network_messages::GamePhase::Normal,
+            kicking_team: None,
+            penalties: Default::default(),
+            remaining_number_of_messages: 0,
+            sub_state: None,
+            global_field_side: types::field_dimensions::GlobalFieldSide::Home,
+            new_own_penalties_last_cycle: Default::default(),
+            new_opponent_penalties_last_cycle: Default::default(),
+        }
+    }
+
+    #[test]
+    fn ready_after_finished_when_initial_was_missed() {
+        for penalized in [false, true] {
+            for (start, expected) in [
+                (
+                    PrimaryState::Finished,
+                    if penalized {
+                        PrimaryState::Penalized
+                    } else {
+                        PrimaryState::Ready
+                    },
+                ),
+                (PrimaryState::Damping, PrimaryState::Damping),
+                (PrimaryState::Prepare, PrimaryState::Prepare),
+            ] {
+                let mut filter = PrimaryStateFilter {
+                    primary_state: start,
+                };
+                let mut game = game_state(FilteredGameState::Ready);
+                game.penalties[PlayerNumber::One] = penalized.then(Default::default);
+                filter.update_with_filtered_game_controller_state(&game, PlayerNumber::One);
+                assert_eq!(filter.primary_state, expected);
+            }
+        }
+    }
 
     #[test]
     fn unknown_mode_stays_pending_and_only_observed_damping_starts_in_damping() {
