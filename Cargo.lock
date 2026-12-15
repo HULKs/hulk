@@ -12249,15 +12249,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zed"
-version = "0.1.0"
-dependencies = [
- "pyo3",
- "ros2",
- "serde",
-]
-
-[[package]]
 name = "zeno"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

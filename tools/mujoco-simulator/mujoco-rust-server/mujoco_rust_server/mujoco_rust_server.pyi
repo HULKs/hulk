@@ -152,5 +152,5 @@ __all__ = [
     "TaskName",
     "Texture",
     "booster_types",
-    "zed_types",
+    "ros2_types",
 ]
