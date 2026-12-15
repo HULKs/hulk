@@ -19,6 +19,12 @@ let
         --replace-fail /run/current-system/sw/lib/debug ${robotPkgs.glibc.debug}/lib/debug
     '';
   });
+  alsaPulse = robotPkgs.alsa-plugins.override {
+    ffmpeg = null;
+    libjack2 = null;
+    libogg = null;
+    speexdsp = null;
+  };
   metadata = builtins.toJSON {
     runtime_version = version;
     system = "aarch64-linux";
@@ -39,5 +45,9 @@ buildEnv {
     ln -s ${lib.escapeShellArgs (map lib.getLib ([ onnxruntime onnxruntime.cudaCompat ] ++ libraries))} \
       "$out/share/hulk-runtime/libraries/"
     ln -s ${lib.getLib onnxruntime}/lib "$out/share/hulk-runtime/onnxruntime"
+    plugins=${lib.getLib alsaPulse}/lib/alsa-lib
+    test -f "$plugins/libasound_module_conf_pulse.so"
+    test -f "$plugins/libasound_module_pcm_pulse.so"
+    ln -s "$plugins" "$out/share/hulk-runtime/alsa-plugins"
   '';
 }
