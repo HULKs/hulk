@@ -1,82 +1,87 @@
-use std::collections::BTreeMap;
+use ros_z::pubsub::{Received, Subscriber};
+use types::nv12_image::Nv12Image;
 
-use types::{nv12_image::Nv12Image, side::Side, time_wrapper::TimeWrapper};
+/// Merge the two ordered camera streams, advancing only the lagging side.
+pub(super) async fn recv_stereo_pair(
+    left_sub: &Subscriber<Nv12Image>,
+    right_sub: &Subscriber<Nv12Image>,
+) -> ros_z::Result<(Received<Nv12Image>, Received<Nv12Image>)> {
+    let (mut left, mut right) = tokio::try_join!(
+        left_sub.recv_with_metadata(),
+        right_sub.recv_with_metadata()
+    )?;
 
-type Frame = TimeWrapper<Nv12Image>;
-
-#[derive(Default)]
-pub(super) struct StereoImagePairer {
-    pending: BTreeMap<u32, (Side, Frame)>,
-    latest: Option<u32>,
-}
-
-impl StereoImagePairer {
-    const MAX_UNMATCHED_FRAME_AGE: u32 = 8;
-
-    pub(super) fn insert(&mut self, side: Side, frame: Frame) -> Option<(Frame, Frame)> {
-        let id = frame.inner.frame_identifier;
-        let latest = self.latest.get_or_insert(id);
-        if (id.wrapping_sub(*latest) as i32) > 0 {
-            *latest = id;
-            self.pending
-                .retain(|id, _| latest.wrapping_sub(*id) <= Self::MAX_UNMATCHED_FRAME_AGE);
+    while left.frame_identifier != right.frame_identifier {
+        // Across wraparound, 0 follows u32::MAX. This assumes less than half a cycle of skew.
+        let distance = left.frame_identifier.wrapping_sub(right.frame_identifier) as i32;
+        if distance < 0 {
+            left = left_sub.recv_with_metadata().await?;
+        } else {
+            right = right_sub.recv_with_metadata().await?;
         }
-        if latest.wrapping_sub(id) > Self::MAX_UNMATCHED_FRAME_AGE {
-            return None;
-        }
-
-        if let Some((other_side, other)) = self.pending.remove(&id)
-            && side != other_side
-        {
-            return Some(match side {
-                Side::Left => (frame, other),
-                Side::Right => (other, frame),
-            });
-        }
-        self.pending.insert(id, (side, frame));
-        None
     }
+    Ok((left, right))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ros_z::time::Time;
+    use ros_z::{prelude::ContextBuilder, time::Time};
+    use std::time::Duration;
 
-    fn frame(frame_identifier: u32, nanos: i64) -> Frame {
-        Frame {
-            time: Time::from_nanos(nanos),
-            inner: Nv12Image {
-                width: 2,
-                height: 2,
-                frame_identifier,
-                data: vec![0; 6],
-            },
+    async fn check_pair(
+        left_ids: &[u32],
+        right_ids: &[u32],
+        expected: u32,
+    ) -> color_eyre::Result<()> {
+        let context = ContextBuilder::isolated_for_test().build().await?;
+        let node = context.create_node("stereo_pairing").build().await?;
+        let left_sub = node.subscriber::<Nv12Image>("left").build().await?;
+        let right_sub = node.subscriber::<Nv12Image>("right").build().await?;
+        let timeout = Duration::from_secs(5);
+
+        // Queue the test sequences before receiving so each step of the merge is deterministic.
+        for (topic, ids, offset) in [("right", right_ids, 1), ("left", left_ids, 0)] {
+            let publisher = node.publisher::<Nv12Image>(topic).build().await?;
+            assert!(publisher.wait_for_subscribers(1, timeout).await);
+            for &id in ids {
+                let image = Nv12Image {
+                    width: 2,
+                    height: 2,
+                    frame_identifier: id,
+                    data: vec![0; 6],
+                };
+                publisher
+                    .publish(Time::from_nanos(i64::from(id) * 2 + offset), &image)
+                    .await?;
+            }
         }
+
+        let (left, right) =
+            tokio::time::timeout(timeout, recv_stereo_pair(&left_sub, &right_sub)).await??;
+        assert_eq!(left.frame_identifier, expected);
+        assert_eq!(right.frame_identifier, expected);
+        assert_eq!(left.source_time, Time::from_nanos(i64::from(expected) * 2));
+        assert_eq!(
+            right.source_time,
+            Time::from_nanos(i64::from(expected) * 2 + 1)
+        );
+        Ok(())
     }
 
-    #[test]
-    fn right_first_preserves_both_capture_times() {
-        let mut pairer = StereoImagePairer::default();
-        assert!(pairer.insert(Side::Right, frame(12, 40)).is_none());
-        assert!(pairer.insert(Side::Left, frame(13, 50)).is_none());
-        let (left, right) = pairer.insert(Side::Left, frame(12, 39)).unwrap();
-        assert_eq!(left.inner.frame_identifier, right.inner.frame_identifier);
-        assert_eq!(left.time, Time::from_nanos(39));
-        assert_eq!(right.time, Time::from_nanos(40));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn right_first_preserves_both_capture_times() -> color_eyre::Result<()> {
+        check_pair(&[12], &[12, 13], 12).await
     }
 
-    #[test]
-    fn missing_mate_expires_across_frame_counter_wrap() {
-        let mut pairer = StereoImagePairer::default();
-        for offset in 0..=9 {
-            assert!(
-                pairer
-                    .insert(Side::Left, frame(u32::MAX.wrapping_add(offset), 0))
-                    .is_none()
-            );
-        }
-        assert!(pairer.insert(Side::Right, frame(u32::MAX, 1)).is_none());
-        assert!(pairer.insert(Side::Right, frame(0, 2)).is_some());
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn skips_missing_frames_on_both_sides() -> color_eyre::Result<()> {
+        check_pair(&[5, 6, 9], &[7, 9], 9).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catches_up_across_frame_counter_wrap() -> color_eyre::Result<()> {
+        check_pair(&[u32::MAX, 0], &[0], 0).await?;
+        check_pair(&[0], &[u32::MAX, 0], 0).await
     }
 }

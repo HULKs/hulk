@@ -26,13 +26,11 @@ use ros_z::prelude::*;
 use ros_z::qos::{QosDurability, QosHistory};
 use types::{
     nv12_image::Nv12Image,
-    side::Side,
     stereo_camera_info::StereoCameraInfo,
-    time_wrapper::TimeWrapper,
     visual_odometry::{VisualOdometer, VisualOdometryDelta},
 };
 
-use crate::pairing::StereoImagePairer;
+use crate::pairing::recv_stereo_pair;
 use crate::parameters::StereoVisualOdometryParameters;
 
 pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
@@ -108,7 +106,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut pipeline =
         VisualOdometryPipeline::new(&parameters.typed().neural_network, stereo_camera_info)?;
     let mut previous_image_time: Option<ros_z::time::Time> = None;
-    let mut pairer = StereoImagePairer::default();
     let mut odometer_epoch = 0;
 
     loop {
@@ -116,18 +113,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             .wait_for(|parameters| parameters.typed().enable)
             .await?;
 
-        let (side, received) = tokio::select! {
-            left = left_image_sub.recv_with_metadata() => (Side::Left, left?),
-            right = right_image_sub.recv_with_metadata() => (Side::Right, right?),
-        };
-        let frame = TimeWrapper {
-            time: received.source_time,
-            inner: received.into_message(),
-        };
-        let Some((left, right)) = pairer.insert(side, frame) else {
-            continue;
-        };
-        let current_image_time = left.time;
+        let (left, right) = recv_stereo_pair(&left_image_sub, &right_image_sub).await?;
+        let current_image_time = left.source_time;
         let parameters = node_parameters.snapshot();
         let parameters = parameters.typed();
 
@@ -135,7 +122,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let pose_estimation_parameters = parameters.pose_estimation_parameters.clone();
         let (odometry_result, duration) = tokio::task::block_in_place(|| {
             let start_time = Instant::now();
-            let odometry = pipeline.process(&left.inner, &right.inner, &pose_estimation_parameters);
+            let odometry = pipeline.process(&left, &right, &pose_estimation_parameters);
             (odometry, start_time.elapsed())
         });
 
