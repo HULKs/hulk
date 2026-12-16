@@ -39,7 +39,6 @@ pub mod samples;
 pub mod side;
 pub mod step;
 pub mod stereo_camera_info;
-pub mod stereo_image_pair;
 pub mod support_foot;
 pub mod system_info;
 pub mod time_wrapper;

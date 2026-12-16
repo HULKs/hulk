@@ -2,7 +2,7 @@
 
 ## Image acquisition and detection
 
-`image_receiver` publishes left and right images, camera calibration information, and frame-matched stereo pairs.
+`image_receiver` publishes NV12 images on `inputs/left_image` and `inputs/right_image`. Each publication carries the source camera's capture time. The receiver also publishes camera calibration.
 The detector subscribes to `inputs/left_image` and announces its capture source time before inference, then publishes the object vector on `detected_objects` with that source time.
 The configured ONNX model supplies detections of balls, robots, goalposts, and field marks.
 The camera matrix provides the projection between the image and robot-relative geometry.  
@@ -15,7 +15,7 @@ The camera matrix provides the projection between the image and robot-relative g
 | `ball_filter` | Projects ball candidates into `Ground` and updates local ball hypotheses. See [ball tracking](filters.md#local-ball). |
 | `obstacle_filter` | Projects detections and tracks obstacles. It can also use teammate poses. See [obstacle tracking](filters.md#obstacles). |
 | `field_mark_association` | Associates field marks with the field model for [localization](localization.md). |
-| `stereo_visual_odometry` | Estimates camera motion from stereo image pairs. |
+| `stereo_visual_odometry` | Matches left and right images by frame identifier and timestamps motion estimates with the left capture time. |
 
 [Field-mark association](https://github.com/HULKs/hulk/blob/main/crates/nodes/field_mark_association/src/node.rs) · [Stereo visual odometry](https://github.com/HULKs/hulk/blob/main/crates/nodes/stereo_visual_odometry/src/lib.rs)
 

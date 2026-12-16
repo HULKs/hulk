@@ -25,7 +25,7 @@ use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
 };
-use types::{nv12_image::Nv12Image, stereo_image_pair::StereoImagePair};
+use types::nv12_image::Nv12Image;
 use uuid::Uuid;
 
 mod image_overlay;
@@ -34,7 +34,6 @@ mod overlays;
 use inputs::SampleIdentity;
 
 pub const DEFAULT_IMAGE_TOPIC: &str = "inputs/left_image";
-const STEREO_IMAGE_TOPIC: &str = "inputs/stereo_image_pair";
 
 pub struct ImagePanel {
     topic_editor: String,
@@ -103,21 +102,14 @@ impl ImagePanel {
             let topic = TopicReference::new(&self.topic)?.resolve(&identity)?;
             let supported =
                 topic == TopicReference::new(DEFAULT_IMAGE_TOPIC)?.resolve(&identity)?;
-            let mut sources = vec![TopicSource::new(
+            let images = Source::from(TopicSource::new(
                 topic,
                 if binding.nv12 {
                     TimeProjection::SourceTime
                 } else {
                     TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?
                 },
-            )];
-            if supported {
-                sources.push(TopicSource::new(
-                    TopicReference::new(STEREO_IMAGE_TOPIC)?.resolve(&identity)?,
-                    TimeProjection::field(".left.header.stamp", TimeEncoding::RosTime)?,
-                ));
-            }
-            let images = Source::first_present(sources);
+            ));
             let (inputs, preferences) =
                 self.overlays.declarations(&binding.namespace, supported)?;
             let primary = if binding.follow && !preferences.is_empty() {
@@ -330,8 +322,6 @@ fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
             .into_ros_image(Default::default())
     } else if sample.topic.type_info == RosImage::type_info() {
         <RosImage as Message>::Codec::deserialize(&sample.record.data)?
-    } else if sample.topic.type_info == StereoImagePair::type_info() {
-        <StereoImagePair as Message>::Codec::deserialize(&sample.record.data)?.left
     } else {
         bail!(
             "unsupported image source type {}",
@@ -646,7 +636,7 @@ mod tests {
         );
         let node = backend.node();
         let images = node
-            .publisher::<StereoImagePair>(&format!("{namespace}/{STEREO_IMAGE_TOPIC}"))
+            .publisher::<Nv12Image>(&format!("{namespace}/{DEFAULT_IMAGE_TOPIC}"))
             .build()
             .await
             .unwrap();
@@ -677,11 +667,12 @@ mod tests {
                 if !pause.load(Ordering::Relaxed) {
                     images
                         .publish(
-                            node.clock().now(),
-                            &StereoImagePair {
+                            Time::from_nanos(time as i64),
+                            &Nv12Image {
+                                width: 2,
+                                height: 2,
                                 frame_identifier: time as u32,
-                                left: image(time, [255, 0, 0]),
-                                right: image(time + 1, [0, 255, 0]),
+                                data: vec![16, 16, 16, 16, 128, 128],
                             },
                         )
                         .await
@@ -715,10 +706,10 @@ mod tests {
                         && let Some(detection) = records.first()
                     {
                         assert_eq!(detection.record.source_time, frame.primary.record.time);
-                        assert_eq!(frame.primary.topic.type_info, StereoImagePair::type_info());
+                        assert_eq!(frame.primary.topic.type_info, Nv12Image::type_info());
                         assert_eq!(
                             decode_color_image(&frame.primary).unwrap().pixels,
-                            [Color32::RED]
+                            [Color32::BLACK; 4]
                         );
                         if previous != Some(frame.primary.record.time) {
                             matched += 1;

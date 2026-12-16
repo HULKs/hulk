@@ -12,12 +12,12 @@ use color_eyre::{
     eyre::{Context, ContextCompat, bail},
 };
 use nalgebra as na;
-use ros2::sensor_msgs::{camera_info::CameraInfo, image::Image};
+use ros2::sensor_msgs::camera_info::CameraInfo;
 use stereo_visual_odometry::{
     OdometryDiagnostics, parameters::StereoVisualOdometryPoseEstimationParameters,
     pipeline::VisualOdometryPipeline,
 };
-use types::{stereo_camera_info::StereoCameraInfo, stereo_image_pair::StereoImagePair};
+use types::{nv12_image::Nv12Image, stereo_camera_info::StereoCameraInfo};
 use zip::ZipArchive;
 
 const MODEL_WIDTH: u32 = 544;
@@ -162,16 +162,13 @@ fn run_sequence(
             decode_gray_png(&mut gray_zip, sequence, "image_0", frame_index)?
         };
         let right = decode_gray_png(&mut gray_zip, sequence, "image_1", frame_index)?;
-        let stereo_image_pair = StereoImagePair {
-            frame_identifier: frame_index as u32,
-            left: kitti_image_to_nv12(left),
-            right: kitti_image_to_nv12(right),
-        };
+        let left = kitti_image_to_nv12(left, frame_index as u32);
+        let right = kitti_image_to_nv12(right, frame_index as u32);
         metrics.prepare_durations.push(prepare_start.elapsed());
 
         let process_start = Instant::now();
         let estimated_previous_to_current =
-            pipeline.process(&stereo_image_pair, pose_estimation_parameters)?;
+            pipeline.process(&left, &right, pose_estimation_parameters)?;
         let process_duration = process_start.elapsed();
         metrics.process_durations.push(process_duration);
         black_box(&estimated_previous_to_current);
@@ -258,7 +255,7 @@ fn rgb_to_luma(red: u8, green: u8, blue: u8) -> u8 {
     ((0.299 * red as f32) + (0.587 * green as f32) + (0.114 * blue as f32)).round() as u8
 }
 
-fn kitti_image_to_nv12(image: GrayImage) -> Image {
+fn kitti_image_to_nv12(image: GrayImage, frame_identifier: u32) -> Nv12Image {
     let mut nv12 = resize_bilinear(
         &image.data,
         image.width,
@@ -270,14 +267,11 @@ fn kitti_image_to_nv12(image: GrayImage) -> Image {
     let chroma_len = luma_len / 2;
     nv12.resize(luma_len + chroma_len, 128);
 
-    Image {
+    Nv12Image {
         height: MODEL_HEIGHT,
         width: MODEL_WIDTH,
-        encoding: "nv12".to_string(),
-        is_bigendian: 0,
-        step: MODEL_WIDTH,
+        frame_identifier,
         data: nv12,
-        ..Default::default()
     }
 }
 

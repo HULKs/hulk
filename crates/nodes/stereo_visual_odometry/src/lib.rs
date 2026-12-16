@@ -1,5 +1,6 @@
 mod feature_extractor;
 mod odometry;
+mod pairing;
 pub mod parameters;
 pub mod pipeline;
 mod pose_refinement;
@@ -24,11 +25,12 @@ use nalgebra as na;
 use ros_z::prelude::*;
 use ros_z::qos::{QosDurability, QosHistory};
 use types::{
+    nv12_image::Nv12Image,
     stereo_camera_info::StereoCameraInfo,
-    stereo_image_pair::StereoImagePair,
     visual_odometry::{VisualOdometer, VisualOdometryDelta},
 };
 
+use crate::pairing::recv_stereo_pair;
 use crate::parameters::StereoVisualOdometryParameters;
 
 pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
@@ -51,8 +53,17 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
 
-    let stereo_image_pair_sub = node
-        .subscriber::<StereoImagePair>("inputs/stereo_image_pair")
+    let left_image_sub = node
+        .subscriber::<Nv12Image>("inputs/left_image")
+        .qos(QosProfile {
+            history: QosHistory::from_depth(1),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+
+    let right_image_sub = node
+        .subscriber::<Nv12Image>("inputs/right_image")
         .qos(QosProfile {
             history: QosHistory::from_depth(1),
             ..Default::default()
@@ -102,8 +113,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             .wait_for(|parameters| parameters.typed().enable)
             .await?;
 
-        let stereo_image_pair = stereo_image_pair_sub.recv().await?;
-        let current_image_time = stereo_image_pair.left.header.stamp.into();
+        let (left, right) = recv_stereo_pair(&left_image_sub, &right_image_sub).await?;
+        let current_image_time = left.source_time;
         let parameters = node_parameters.snapshot();
         let parameters = parameters.typed();
 
@@ -111,7 +122,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let pose_estimation_parameters = parameters.pose_estimation_parameters.clone();
         let (odometry_result, duration) = tokio::task::block_in_place(|| {
             let start_time = Instant::now();
-            let odometry = pipeline.process(&stereo_image_pair, &pose_estimation_parameters);
+            let odometry = pipeline.process(&left, &right, &pose_estimation_parameters);
             (odometry, start_time.elapsed())
         });
 
@@ -138,7 +149,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             pipeline.reset_tracking();
             odometer_pub
                 .publish(
-                    node.clock().now(),
+                    current_image_time,
                     &VisualOdometer {
                         time: current_image_time,
                         epoch: odometer_epoch,
@@ -157,7 +168,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         {
             delta_odometry_pub
                 .publish(
-                    node.clock().now(),
+                    current_image_time,
                     &VisualOdometryDelta {
                         previous_time,
                         current_time: current_image_time,
@@ -170,7 +181,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         previous_image_time = Some(current_image_time);
         odometer_pub
             .publish(
-                node.clock().now(),
+                current_image_time,
                 &VisualOdometer {
                     time: current_image_time,
                     epoch: odometer_epoch,
