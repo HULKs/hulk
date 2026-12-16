@@ -1,7 +1,6 @@
 use ros_z::pubsub::{Received, Subscriber};
 use types::nv12_image::Nv12Image;
 
-/// Merge the two ordered camera streams, advancing only the lagging side.
 pub(super) async fn recv_stereo_pair(
     left_sub: &Subscriber<Nv12Image>,
     right_sub: &Subscriber<Nv12Image>,
