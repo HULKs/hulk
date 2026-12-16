@@ -1,6 +1,74 @@
 {
-  visual_feature_noise_variance: 10000.0,
-  pose_hint_visual_feature_noise_variance: 100000.0,
-  pose_hint_visual_huber_threshold: 2.0,
-  field_containment_sigma: 1.0,
+  // Restart after changing timing, models, queue sizes, calibration or noise.
+  // Diagnostic rates, the visual tracking timeout and visual, recovery, heading and tilt thresholds
+  // take effect immediately. Invalid updates leave the previous settings in place.
+  timing: {
+    // The EKF waits this long for timestamp announcements, not for vision results.
+    announcement_lag: { secs: 0, nanos: 40000000 },
+    max_imu_gap: { secs: 0, nanos: 20000000 },
+    max_camera_gap: { secs: 0, nanos: 20000000 },
+    startup_kinematics_freshness: { secs: 0, nanos: 100000000 },
+  },
+  model: {
+    foot_sigma: 0.01, // m
+    visual_odometry_sigma: 0.1, // m/rad
+    gravity: 9.81, // m/s²
+    alignment_translation_random_walk: 0.1, // m/√s
+    alignment_yaw_random_walk: 0.05, // rad/√s
+  },
+  diagnostic_interval: { secs: 0, nanos: 25000000 },
+  visual: {
+    min_associations: 3, // Startup needs this many matches. Tracking can use one unambiguous mark.
+    max_associations: 32,
+    min_reprojection_depth: 0.01, // m
+    min_detection_separation_px: 1.0,
+    min_landmark_separation_m: 0.0001,
+    max_rms_px: 10.0,
+    min_downward_ray: 0.000001, // minimum downward component after rotating the camera ray
+  },
+  inputs: {
+    // Each queue must hold at least one message.
+    imu_queue: 500, // Finalized measurement batches, not individual samples.
+    camera_cache: 1500,
+    field_cache: 1,
+  },
+  // odometry/kinematic_delta assumes the support foot stays put. These noise values come from the
+  // old estimator. Check them against hardware recordings for slip and measurement noise.
+  kinematic_odometry_noise: {
+    position_sigma: [0.005, 0.005], // minimum standard deviation per delta (forward, lateral), m
+    translation_variance_per_second: [0.001, 0.001], // variance growth (forward, lateral), m²/s
+  },
+  imu: {
+    gyroscope_noise_density: 0.00447213595499958,
+    integration_noise_density: 0.0001,
+    tilt_sigma: 0.02,
+    // Weight tilt by elapsed time divided by reference_duration.
+    reference_duration: { secs: 0, nanos: 100000000 },
+  },
+  // Bias random walks in Robot axes, per √s.
+  imu_bias: {
+    accelerometer_initial_sigma: 1.0,
+    gyroscope_initial_sigma: 0.02,
+    accelerometer_random_walk: 0.002,
+    gyroscope_random_walk: 0.0002,
+  },
+  accelerometer: {
+    bias: [0.0, 0.0, 0.0],
+    scale: [1.0, 1.0, 1.0],
+    // K1 simulator offset. Verify the mounting position and calibration on the robot.
+    position: [0.0, 0.0, 0.0],
+    noise_density: 0.3,
+  },
+  initial_height_sigma: 1.0,
+  initial_velocity_sigma: 5.0,
+  recovery_height_gate: 9.0, // Applies only during startup.
+  max_tilt_error: 0.3490658503988659,
+  accelerometer_process_noise_variance: 10.0, // Fallback when accelerometer calibration is absent.
+  visual_feature_noise_variance: 25.0,
+  // Reject abrupt heading changes but allow slow IMU drift correction (radians).
+  max_heading_error: 0.3490658503988659, // 20 degrees
+  max_heading_reference_drift_per_second: 0.008726646259971648, // 0.5 degrees/s
+  // Both tracking timeouts must exceed timing.announcement_lag.
+  tracking_timeout: { secs: 2, nanos: 0 }, // Collector reads this at startup; requires restart.
+  visual_tracking_timeout: { secs: 2, nanos: 0 },
 }

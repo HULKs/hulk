@@ -12,10 +12,10 @@ use color_eyre::{
     eyre::{Context, ContextCompat, bail},
 };
 use nalgebra as na;
+use ros_z::time::Time;
 use ros2::sensor_msgs::camera_info::CameraInfo;
 use stereo_visual_odometry::{
-    OdometryDiagnostics, parameters::StereoVisualOdometryPoseEstimationParameters,
-    pipeline::VisualOdometryPipeline,
+    OdometryDiagnostics, StereoVisualOdometryPoseEstimationParameters, VisualOdometryPipeline,
 };
 use types::{nv12_image::Nv12Image, stereo_camera_info::StereoCameraInfo};
 use zip::ZipArchive;
@@ -167,8 +167,9 @@ fn run_sequence(
         metrics.prepare_durations.push(prepare_start.elapsed());
 
         let process_start = Instant::now();
-        let estimated_previous_to_current =
-            pipeline.process(&left, &right, pose_estimation_parameters)?;
+        let time = Time::from_nanos(frame_index as i64 * 100_000_000);
+        let output = pipeline.process(&left, &right, time, pose_estimation_parameters);
+        let estimated_previous_to_current = output.previous_to_current();
         let process_duration = process_start.elapsed();
         metrics.process_durations.push(process_duration);
         black_box(&estimated_previous_to_current);
@@ -590,14 +591,8 @@ struct DiagnosticsMetrics {
     lm_delta_rotation_deg: Vec<f32>,
     left_rmse_before_lm: Vec<f32>,
     right_rmse_before_lm: Vec<f32>,
-    stereo_rmse_before_lm: Vec<f32>,
-    weighted_cost_before_lm: Vec<f32>,
     left_rmse_after_lm: Vec<f32>,
     right_rmse_after_lm: Vec<f32>,
-    stereo_rmse_after_lm: Vec<f32>,
-    weighted_cost_after_lm: Vec<f32>,
-    right_bad_fraction_before_lm: Vec<f32>,
-    right_bad_fraction_after_lm: Vec<f32>,
 }
 
 impl DiagnosticsMetrics {
@@ -628,34 +623,10 @@ impl DiagnosticsMetrics {
             &mut self.right_rmse_before_lm,
             diagnostics.right_rmse_before_lm,
         );
-        push_some(
-            &mut self.stereo_rmse_before_lm,
-            diagnostics.stereo_rmse_before_lm,
-        );
-        push_some(
-            &mut self.weighted_cost_before_lm,
-            diagnostics.weighted_cost_before_lm,
-        );
         push_some(&mut self.left_rmse_after_lm, diagnostics.left_rmse_after_lm);
         push_some(
             &mut self.right_rmse_after_lm,
             diagnostics.right_rmse_after_lm,
-        );
-        push_some(
-            &mut self.stereo_rmse_after_lm,
-            diagnostics.stereo_rmse_after_lm,
-        );
-        push_some(
-            &mut self.weighted_cost_after_lm,
-            diagnostics.weighted_cost_after_lm,
-        );
-        push_some(
-            &mut self.right_bad_fraction_before_lm,
-            diagnostics.right_bad_fraction_before_lm,
-        );
-        push_some(
-            &mut self.right_bad_fraction_after_lm,
-            diagnostics.right_bad_fraction_after_lm,
         );
     }
 
@@ -678,22 +649,10 @@ impl DiagnosticsMetrics {
             .append(&mut other.left_rmse_before_lm);
         self.right_rmse_before_lm
             .append(&mut other.right_rmse_before_lm);
-        self.stereo_rmse_before_lm
-            .append(&mut other.stereo_rmse_before_lm);
-        self.weighted_cost_before_lm
-            .append(&mut other.weighted_cost_before_lm);
         self.left_rmse_after_lm
             .append(&mut other.left_rmse_after_lm);
         self.right_rmse_after_lm
             .append(&mut other.right_rmse_after_lm);
-        self.stereo_rmse_after_lm
-            .append(&mut other.stereo_rmse_after_lm);
-        self.weighted_cost_after_lm
-            .append(&mut other.weighted_cost_after_lm);
-        self.right_bad_fraction_before_lm
-            .append(&mut other.right_bad_fraction_before_lm);
-        self.right_bad_fraction_after_lm
-            .append(&mut other.right_bad_fraction_after_lm);
     }
 
     fn print(&self) {

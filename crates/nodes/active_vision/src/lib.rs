@@ -2,8 +2,8 @@ use std::{boxed::Box, future::Future, pin::Pin};
 use std::{future::pending, sync::Arc};
 
 use color_eyre::Result;
-use coordinate_systems::{Field, Ground};
-use linear_algebra::{Isometry2, Point2};
+use coordinate_systems::Ground;
+use linear_algebra::Point2;
 use ros_z::{prelude::*, qos::QosDurability};
 use types::{
     field_dimensions::FieldDimensions, filtered_game_controller_state::FilteredGameControllerState,
@@ -33,10 +33,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
     let _obstacles_sub = node
         .subscriber::<Vec<Obstacle>>("obstacles")
-        .build()
-        .await?;
-    let _ground_to_field_sub = node
-        .subscriber::<Isometry2<Ground, Field>>("ground_to_field")
         .build()
         .await?;
     let _filtered_game_controller_state_sub = node

@@ -1,5 +1,16 @@
 use coordinate_systems::{Ground, Odometry};
 use linear_algebra::{Isometry2, Pose2};
+use ros_z::{Message, time::Time};
+use serde::{Deserialize, Serialize};
+
+/// Motion during uninterrupted ground contact. Translation uses the levelled robot axes at the
+/// start of the interval. A missing delta means unknown motion, not zero motion.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Message)]
+pub struct KinematicOdometryDelta {
+    pub previous_time: Time,
+    pub time: Time,
+    pub current_to_previous: Isometry2<Ground, Ground>,
+}
 
 pub fn current_to_previous(
     previous: Pose2<Odometry>,

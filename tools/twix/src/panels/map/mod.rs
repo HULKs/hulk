@@ -1,13 +1,28 @@
-use coordinate_systems::{Field, Ground};
+use std::time::Duration;
+
+use coordinate_systems::{Field, Ground, Robot};
 use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
-use linear_algebra::{Isometry2, point, vector};
-use ros_z::qos::{QosDurability, QosProfile};
-use ros_z_debug::{ObservationPolicy, TopicObservation};
+use linear_algebra::{Isometry2, Isometry3, point, vector};
+use ros_z::{
+    qos::{QosDurability, QosProfile},
+    time::Time,
+};
+use ros_z_debug::{
+    ObservationPolicy, RetentionPolicy, TopicObservation,
+    query::{TimeEncoding, TimeProjection},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use types::field_dimensions::FieldDimensions;
+use types::{
+    field_dimensions::FieldDimensions,
+    localization::{LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field},
+    time_wrapper::TimeWrapper,
+};
 
-use crate::panel::{Panel, PanelCreationContext, PanelUiContext};
+use crate::{
+    backend::RobotBackend,
+    panel::{Panel, PanelCreationContext, PanelUiContext},
+};
 use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
@@ -17,6 +32,60 @@ use self::layer::{EnabledLayer, Layer};
 
 mod layer;
 mod layers;
+
+struct GroundToField {
+    localization: TopicObservation<LocalizationEstimate>,
+    robot_to_ground: TopicObservation<TimeWrapper<Option<Isometry3<Robot, Ground>>>>,
+}
+
+impl GroundToField {
+    fn new(backend: &RobotBackend) -> Self {
+        let retention = RetentionPolicy::time_window(Duration::from_secs(2))
+            .expect("ball trail duration must be non-zero");
+        let localization = backend
+            .observer()
+            .observe_typed("localization/estimate")
+            .expect("failed to construct localization observer")
+            .retention(retention)
+            .spawn();
+        let robot_to_ground = backend
+            .observer()
+            .observe_typed("robot_to_ground")
+            .expect("failed to construct robot_to_ground observer")
+            .projection(
+                TimeProjection::field(".time", TimeEncoding::RosZTime)
+                    .expect("robot_to_ground timestamp"),
+            )
+            .retention(retention)
+            .spawn();
+
+        Self {
+            localization,
+            robot_to_ground,
+        }
+    }
+
+    fn latest(&self) -> Option<Isometry2<Ground, Field>> {
+        self.project(&self.localization.latest()?.value)
+    }
+
+    fn nearest(&self, time: Time) -> Option<Isometry2<Ground, Field>> {
+        let estimate = self.localization.get_nearest(time)?;
+        if estimate.value.time.abs_diff(time) > MAX_GROUND_POSE_TIME_DISTANCE {
+            return None;
+        }
+        self.project(&estimate.value)
+    }
+
+    fn project(&self, estimate: &LocalizationEstimate) -> Option<Isometry2<Ground, Field>> {
+        let robot_to_field = estimate.robot_to_field.as_ref()?.pose;
+        let ground = self.robot_to_ground.get_nearest(estimate.time)?;
+        if ground.value.time.abs_diff(estimate.time) > MAX_GROUND_POSE_TIME_DISTANCE {
+            return None;
+        }
+        Some(project_ground_to_field(robot_to_field, ground.value.inner?))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 enum PlotType {
@@ -62,7 +131,7 @@ pub struct MapPanel {
     current_plot_type: PlotType,
 
     field_dimensions: TopicObservation<FieldDimensions>,
-    ground_to_field: TopicObservation<Isometry2<Ground, Field>>,
+    ground_to_field: GroundToField,
     zoom_and_pan: ZoomAndPanTransform,
 
     field: EnabledLayer<layers::Field, Field>,
@@ -112,12 +181,7 @@ impl Panel for MapPanel {
                 }),
             )
             .spawn();
-        let ground_to_field = context
-            .backend
-            .observer()
-            .observe_typed("ground_to_field")
-            .expect("failed to construct ground_to_field observer")
-            .spawn();
+        let ground_to_field = GroundToField::new(&context.backend);
 
         let current_plot_type = context
             .value
@@ -204,11 +268,7 @@ impl Panel for MapPanel {
             }
         };
 
-        let ground_to_field = self
-            .ground_to_field
-            .latest()
-            .map(|sample_record| sample_record.value)
-            .unwrap_or_default();
+        let ground_to_field = self.ground_to_field.latest().unwrap_or_default();
         let (response, mut painter) = match self.current_plot_type {
             PlotType::Field => {
                 let width = field_dimensions.width;

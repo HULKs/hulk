@@ -4,6 +4,7 @@ use crate::{
     feature_extractor::{FeatureExtractor, NUM_KEYPOINTS, PreviousFeatureState},
     odometry::{OdometryDiagnostics, OdometryScratch, PreviousFrame, estimate_previous_to_current},
     parameters::StereoVisualOdometryPoseEstimationParameters,
+    tracking::{FrameOutput, TrackingOutcome, TrackingState},
     triangulator::StereoTriangulator,
 };
 
@@ -13,19 +14,19 @@ use types::{nv12_image::Nv12Image, stereo_camera_info::StereoCameraInfo};
 
 use color_eyre::{Result, eyre::Report};
 use nalgebra as na;
+use ros_z::time::Time;
 
 /// Stateful stereo visual odometry pipeline.
 ///
-/// The first processed frame initializes feature state and returns `None`. Later
-/// frames return the previous-left-camera to current-left-camera transform when
-/// enough temporal correspondences survive geometric checks.
+/// The pipeline keeps feature history and decides after each pair whether tracking can continue.
+/// Callers handle the outcome without resetting the history themselves.
 pub struct VisualOdometryPipeline {
     feature_extractor: FeatureExtractor,
     triangulator: StereoTriangulator,
     previous_features: PreviousFeatureState,
     previous_frame: Option<PreviousFrame>,
     current_points: Vec<crate::triangulator::StereoPoint>,
-    current_left_camera_to_visual_odometer: na::Isometry3<f32>,
+    tracking: TrackingState,
     odometry_scratch: OdometryScratch,
 }
 
@@ -41,16 +42,34 @@ impl VisualOdometryPipeline {
             previous_features: PreviousFeatureState::new(),
             previous_frame: None,
             current_points: Vec::with_capacity(NUM_KEYPOINTS),
-            current_left_camera_to_visual_odometer: na::Isometry3::identity(),
+            tracking: TrackingState::default(),
             odometry_scratch: OdometryScratch::new(),
         })
     }
 
     /// Process one NV12 stereo frame pair.
     ///
-    /// Returns `None` for the initialization frame and when pose estimation does
-    /// not have enough valid correspondences.
+    /// On failure, start a new epoch and discard the failed frame. The next frame with valid
+    /// features becomes the reference.
     pub fn process(
+        &mut self,
+        left: &Nv12Image,
+        right: &Nv12Image,
+        time: Time,
+        parameters: &StereoVisualOdometryPoseEstimationParameters,
+    ) -> FrameOutput {
+        self.odometry_scratch.reset_diagnostics();
+        let estimate = self.estimate_pair(left, right, parameters);
+        let output = self.tracking.finish(time, estimate);
+        if matches!(output.outcome, TrackingOutcome::Reset { .. }) {
+            self.previous_features = PreviousFeatureState::new();
+            self.previous_frame = None;
+        }
+        output
+    }
+
+    /// Estimate motion and update the feature buffers. The caller handles breaks in tracking.
+    fn estimate_pair(
         &mut self,
         left: &Nv12Image,
         right: &Nv12Image,
@@ -74,9 +93,9 @@ impl VisualOdometryPipeline {
                 &mut self.current_points,
             );
 
-            if let Some(previous_frame) = self.previous_frame.as_ref() {
+            let odometry = if let Some(previous_frame) = self.previous_frame.as_ref() {
                 let temporal_matches = features.temporal_matches()?;
-                let odometry = estimate_previous_to_current(
+                estimate_previous_to_current(
                     previous_frame,
                     &current_left,
                     &self.current_points,
@@ -84,13 +103,12 @@ impl VisualOdometryPipeline {
                     &self.triangulator,
                     parameters,
                     &mut self.odometry_scratch,
-                );
-                features.copy_current_left_to(&mut self.previous_features)?;
-                odometry
+                )
             } else {
-                features.copy_current_left_to(&mut self.previous_features)?;
                 None
-            }
+            };
+            features.copy_current_left_to(&mut self.previous_features)?;
+            odometry
         };
 
         if let Some(previous_frame) = self.previous_frame.as_mut() {
@@ -99,30 +117,11 @@ impl VisualOdometryPipeline {
             self.previous_frame = Some(PreviousFrame::from_stereo_points(&self.current_points));
         }
 
-        if let Some(previous_to_current) = &odometry {
-            self.current_left_camera_to_visual_odometer *= previous_to_current.inverse();
-        }
-
         Ok(odometry)
-    }
-
-    /// Return the latest current-left-camera to visual-odometer transform.
-    ///
-    /// This remains identity until the first valid frame-to-frame odometry update.
-    /// The transform uses the left-camera frame and does not include head-camera extrinsics.
-    pub fn current_left_camera_to_visual_odometer(&self) -> na::Isometry3<f32> {
-        self.current_left_camera_to_visual_odometer
     }
 
     pub fn latest_odometry_diagnostics(&self) -> OdometryDiagnostics {
         self.odometry_scratch.diagnostics()
-    }
-
-    pub fn reset_tracking(&mut self) {
-        self.previous_features = PreviousFeatureState::new();
-        self.previous_frame = None;
-        self.current_points.clear();
-        self.current_left_camera_to_visual_odometer = na::Isometry3::identity();
     }
 
     /// Return the stereo points triangulated from the most recently processed frame.

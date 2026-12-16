@@ -43,6 +43,14 @@ generate_coordinate_system!(
     /// X axis pointing along the startup ground-frame X axis.
     /// Y axis pointing along the startup ground-frame Y axis.
     Odometry,
+    /// Gravity-aligned frame for the robot's 3D trajectory. The epoch and generation identify the
+    /// frame. Start at zero x, y and yaw with tilt from the IMU. The first visual fix recentres x
+    /// and y, estimates height and advances the generation without changing the heading
+    /// convention. Leaving Damping starts a new epoch.
+    Local,
+    /// The IMU uses gravity to define vertical. Its zero heading can drift slowly and is
+    /// independent of both Local and Field.
+    ImuReference,
     /// coordinate system used to express feet positions in the walking engine.
     ///
     /// Origin: below the robot's hip

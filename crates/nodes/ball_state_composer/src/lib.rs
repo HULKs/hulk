@@ -3,16 +3,21 @@ use std::{sync::Arc, time::SystemTime};
 
 use color_eyre::Result;
 
-use coordinate_systems::{Field, Ground};
+use coordinate_systems::{Field, Ground, Robot};
 use filtering::hysteresis::greater_than_with_hysteresis;
 use hsl_network_messages::{GamePhase, SubState, Team};
-use linear_algebra::{Isometry2, Point2, Vector2, point};
+use linear_algebra::{Isometry2, Isometry3, Point2, Vector2, point};
 use ros_z::{prelude::*, qos::QosDurability};
 use types::{
     ball_position::BallPosition,
     field_dimensions::{FieldDimensions, Side},
     filtered_game_controller_state::FilteredGameControllerState,
+    localization::{
+        LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field,
+        robot_to_ground_at,
+    },
     primary_state::PrimaryState,
+    time_wrapper::TimeWrapper,
     world_state::{BallSource, BallState, LastBallState},
 };
 
@@ -36,11 +41,27 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .subscriber::<Option<BallPosition<Ground>>>("ball_filter/ball_position")
         .build()
         .await?;
-    let ground_to_field_cache = node
-        .subscriber::<Isometry2<Ground, Field>>("ground_to_field")
-        .cache(10)
+    let localization = node
+        .subscriber::<LocalizationEstimate>("localization/estimate")
+        .cache(1)
         .build()
         .await?;
+    let ground = node
+        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .cache(128)
+        .with_stamp(|sample| sample.time)
+        .build()
+        .await?;
+    let ground_to_field = || {
+        let estimate = localization.get_latest()?;
+        if estimate.time.abs_diff(node.clock().now()) > MAX_GROUND_POSE_TIME_DISTANCE {
+            return None;
+        }
+        Some(project_ground_to_field(
+            estimate.robot_to_field?.pose,
+            robot_to_ground_at(&ground, estimate.time)?,
+        ))
+    };
     let team_ball_sub = node
         .subscriber::<Option<BallPosition<Field>>>("team_ball")
         .build()
@@ -98,10 +119,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 };
                 let field_dimensions = *field_dimensions;
 
-                let Some(ground_to_field) = ground_to_field_cache.get_latest() else {
+                let Some(ground_to_field) = ground_to_field() else {
                     continue;
                 };
-                let ground_to_field = *ground_to_field;
 
                 let Some(primary_state) = primary_state_cache.get_latest() else { continue };
                 let rule_ball = compose_rule_ball_state(
@@ -118,16 +138,14 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             }
         }
 
-        let ball = ground_to_field_cache
-            .get_latest()
-            .and_then(|ground_to_field| {
-                compose_ball_state(
-                    ball_position,
-                    team_ball,
-                    *ground_to_field,
-                    &mut last_ball_field_side,
-                )
-            });
+        let ball = ground_to_field().and_then(|ground_to_field| {
+            compose_ball_state(
+                ball_position,
+                team_ball,
+                ground_to_field,
+                &mut last_ball_field_side,
+            )
+        });
         ball_state_pub.publish(node.clock().now(), &ball).await?;
         last_ball_state = ball.map(|ball| LastBallState { time: now, ball });
     }
