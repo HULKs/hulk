@@ -1,8 +1,8 @@
 use color_eyre::Result;
-use coordinate_systems::{Field, Ground};
+use coordinate_systems::{Field, Ground, Robot};
 use hsl_network_messages::PlayerNumber;
 use kinematics::joints::head::HeadJoints;
-use linear_algebra::{Isometry2, Point2, Vector2};
+use linear_algebra::{Isometry2, Isometry3, Point2, Vector2};
 use ros_z::{
     prelude::*,
     qos::{QosDurability, QosHistory},
@@ -17,6 +17,10 @@ use types::{
     field_dimensions::FieldDimensions,
     filtered_game_controller_state::FilteredGameControllerState,
     heatmap::{SEARCH_CELL_SIZE_TOPIC, grid_cell_size},
+    localization::{
+        LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field,
+        robot_to_ground_at,
+    },
     obstacles::{Obstacle, ObstacleKind},
     parameters::SearchSuggestorParameters,
     players::Players,
@@ -98,9 +102,15 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         )
         .build()
         .await?;
-    let ground_to_field_cache = node
-        .subscriber::<Isometry2<Ground, Field>>("ground_to_field")
-        .cache(10)
+    let localization = node
+        .subscriber::<LocalizationEstimate>("localization/estimate")
+        .cache(1)
+        .build()
+        .await?;
+    let ground = node
+        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .cache(128)
+        .with_stamp(|sample| sample.time)
         .build()
         .await?;
     let primary_state_cache = node
@@ -232,9 +242,15 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                 .map(|interval| interval.mul_f32(1.2)),
         };
 
-        let ground_to_field = ground_to_field_cache
+        let ground_to_field = localization
             .get_latest()
-            .map(|ground_to_field| *ground_to_field)
+            .filter(|estimate| estimate.time.abs_diff(now) <= MAX_GROUND_POSE_TIME_DISTANCE)
+            .and_then(|estimate| {
+                Some(project_ground_to_field(
+                    estimate.robot_to_field?.pose,
+                    robot_to_ground_at(&ground, estimate.time)?,
+                ))
+            })
             .filter(|ground_to_field| ground_to_field_is_finite(*ground_to_field));
         let primary_state = primary_state_cache.get_latest();
         let primary_state = primary_state.as_deref();

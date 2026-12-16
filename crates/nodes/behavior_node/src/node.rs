@@ -10,10 +10,10 @@ use std::{
 use color_eyre::Result;
 use types::fall_detection::FallDetection;
 
-use coordinate_systems::{Field, Ground};
+use coordinate_systems::{Field, Ground, Robot};
 use hsl_network_messages::PlayerNumber;
 use kinematics::joints::head::HeadJoints;
-use linear_algebra::{Isometry2, Point2, Pose2, Vector2};
+use linear_algebra::{Isometry3, Point2, Pose2, Vector2};
 use ros_z::{
     prelude::*,
     qos::{QosDurability, QosHistory},
@@ -28,6 +28,10 @@ use types::{
     controller_input::{Button, ControllerInput},
     field_dimensions::{FieldDimensions, Side},
     filtered_game_controller_state::FilteredGameControllerState,
+    localization::{
+        LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field,
+        robot_to_ground_at,
+    },
     messages::OutgoingMessage,
     motion_command::{BodyMotion, HeadMotion, MotionCommand},
     motion_type::MotionType,
@@ -248,9 +252,15 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .cache(1)
         .build()
         .await?;
-    let ground_to_field_cache = node
-        .subscriber::<Isometry2<Ground, Field>>("ground_to_field")
+    let localization = node
+        .subscriber::<LocalizationEstimate>("localization/estimate")
         .cache(1)
+        .build()
+        .await?;
+    let ground = node
+        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .cache(128)
+        .with_stamp(|sample| sample.time)
         .build()
         .await?;
     let head_joints_command_cache = node
@@ -499,9 +509,17 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         }
 
         blackboard.world_state.robot = RobotState {
-            ground_to_field: ground_to_field_cache
+            ground_to_field: localization
                 .get_latest()
-                .map(|ground_to_field| *ground_to_field),
+                .filter(|estimate| {
+                    estimate.time.abs_diff(node.clock().now()) <= MAX_GROUND_POSE_TIME_DISTANCE
+                })
+                .and_then(|estimate| {
+                    Some(project_ground_to_field(
+                        estimate.robot_to_field?.pose,
+                        robot_to_ground_at(&ground, estimate.time)?,
+                    ))
+                }),
             primary_state,
         };
 

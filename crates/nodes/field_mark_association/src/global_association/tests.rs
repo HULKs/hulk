@@ -1,286 +1,859 @@
-use ::types::field_dimensions::{FieldDimensions, Half, Side};
-use coordinate_systems::{Camera, Field, Ground, Pixel, Robot};
-use linear_algebra::{IntoTransform, Isometry3, Point2, point};
+use coordinate_systems::{Camera, Field, Robot};
+use linear_algebra::{Isometry3, Orientation2, Orientation3, Point2, Rotation2, Rotation3, point};
+use nalgebra::{Quaternion, SMatrix, Translation3, UnitComplex, UnitQuaternion, vector};
 use projection::intrinsic::Intrinsic;
+use ros_z::time::Time;
+use std::sync::LazyLock;
+use types::{
+    field_dimensions::{FieldDimensions, Half, Side},
+    localization::{LocalizationState, LocalizationStatus, PoseEstimate},
+    object_detection::RobocupObjectLabel,
+    visual_localization::VisualAssociationSource,
+};
 
-use super::*;
-use crate::{DetectedVisualFeature, DetectedVisualFeatures};
+use super::{GlobalAssociationConfig, recordings::RecordedStartup, solver};
+use crate::test_support::{global_config, parameters};
+use crate::{
+    AssociationInput, AssociationResult, DetectedVisualFeature, DetectedVisualFeatures,
+    FieldMarkAssociationParameters, GlobalAssociationInput, HeadingConstraint,
+    associate_global_visual_features, associate_visual_features, map::LandmarkMap,
+};
 
-fn camera_intrinsic() -> Intrinsic {
-    Intrinsic::new(nalgebra::vector![100.0, 100.0], point![320.0, 240.0])
+fn geometry() -> PoseEstimate<Robot, Field> {
+    tracking_estimate(0.0)
+}
+
+fn intrinsic() -> Intrinsic {
+    Intrinsic::new(vector![500.0, 500.0], point![320.0, 240.0])
 }
 
 fn robot_to_camera() -> Isometry3<Robot, Camera> {
-    nalgebra::Isometry3::translation(0.0, 0.0, 0.5).framed_transform()
+    Isometry3::wrap(
+        nalgebra::Isometry3::from_parts(
+            Translation3::new(0.0, 0.0, 0.1),
+            UnitQuaternion::from_euler_angles(std::f32::consts::PI, 0.0, 0.0),
+        )
+        .inverse(),
+    )
 }
 
 fn input<'a>(
-    visual_features: &'a DetectedVisualFeatures,
-    field_dimensions: &'a FieldDimensions,
-    config_hint: Option<Isometry3<Robot, Field>>,
-) -> GlobalLocalizationInput<'a> {
-    GlobalLocalizationInput {
-        visual_features,
-        field_dimensions,
-        ground_to_robot: Isometry3::<Ground, Robot>::identity(),
+    features: &'a DetectedVisualFeatures,
+    geometry: &'a PoseEstimate<Robot, Field>,
+) -> AssociationInput<'a> {
+    static STATUS: LazyLock<LocalizationStatus> = LazyLock::new(|| LocalizationStatus {
+        time: Time::zero(),
+        epoch: 0,
+        generation: 0,
+        state: LocalizationState::Tracking,
+        heading: None,
+    });
+    AssociationInput {
+        status: &STATUS,
+        attitude: None,
+        visual_features: features,
         robot_to_camera: robot_to_camera(),
-        camera_intrinsic: camera_intrinsic(),
-        pose_hint: config_hint,
+        tracking: Some(geometry),
+        camera_intrinsic: intrinsic(),
+        field_dimensions: &FieldDimensions::SPL_2025,
+        time: Time::from_nanos(1_000_000_000),
     }
 }
 
-fn project_point(point: Point2<Field>) -> DetectedVisualFeature {
-    let field_to_camera = robot_to_camera() * Isometry3::<Field, Robot>::identity();
-    let pixel = camera_intrinsic().project((field_to_camera * point.extend(0.0)).coords());
-    DetectedVisualFeature {
-        pixel,
-        confidence: 0.9,
+fn global_input<'a>(
+    input: AssociationInput<'a>,
+    parameters: &'a GlobalAssociationConfig,
+) -> GlobalAssociationInput<'a> {
+    let (roll, pitch, _) = input
+        .tracking
+        .map_or((f64::NAN, f64::NAN, f64::NAN), |geometry| {
+            geometry.pose.inner.rotation.euler_angles()
+        });
+    GlobalAssociationInput {
+        visual_features: input.visual_features,
+        robot_to_ground: Rotation3::from_euler_angles(roll as f32, pitch as f32, 0.0),
+        robot_to_camera: input.robot_to_camera,
+        camera_intrinsic: input.camera_intrinsic,
+        field_dimensions: input.field_dimensions,
+        parameters,
+        heading: None,
     }
 }
 
-fn feature_with_confidence(point: Point2<Field>, confidence: f32) -> DetectedVisualFeature {
-    DetectedVisualFeature {
-        confidence,
-        ..project_point(point)
-    }
+fn calibrated_parameters() -> FieldMarkAssociationParameters {
+    let mut parameters = parameters();
+    parameters.global_localizer.imu_tilt_sigma = 0.001;
+    parameters.global_localizer.height_sigma = 0.001;
+    parameters
 }
 
-fn synthetic_features(field: &FieldDimensions) -> DetectedVisualFeatures {
-    DetectedVisualFeatures {
-        goalposts: vec![
-            project_point(field.goal_post(Half::Opponent, Side::Left)),
-            project_point(field.goal_post(Half::Opponent, Side::Right)),
-        ],
-        l_spots: vec![project_point(field.corner(Half::Opponent, Side::Left))],
-        x_spots: Vec::new(),
-        t_spots: vec![project_point(field.t_crossing(Side::Left))],
-        penalty_spots: vec![project_point(field.penalty_spot(Half::Opponent))],
+fn project(
+    landmarks: impl IntoIterator<Item = (RobocupObjectLabel, Point2<Field>)>,
+    geometry: &PoseEstimate<Robot, Field>,
+) -> DetectedVisualFeatures {
+    let field_to_camera =
+        robot_to_camera() * Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast()).inverse();
+    let mut features = DetectedVisualFeatures::default();
+    for (class, landmark) in landmarks {
+        let pixel = intrinsic().project((field_to_camera * landmark.extend(0.0)).coords());
+        let feature = DetectedVisualFeature {
+            pixel,
+            confidence: 0.95,
+        };
+        match class {
+            RobocupObjectLabel::GoalPost => &mut features.goalposts,
+            RobocupObjectLabel::LSpot => &mut features.l_spots,
+            RobocupObjectLabel::TSpot => &mut features.t_spots,
+            RobocupObjectLabel::XSpot => &mut features.x_spots,
+            RobocupObjectLabel::PenaltySpot => &mut features.penalty_spots,
+            RobocupObjectLabel::Ball | RobocupObjectLabel::Robot => continue,
+        }
+        .push(feature);
     }
+    features
 }
 
-#[test]
-fn pose_hint_fallback_associates_single_feature() {
+fn stationary_three() -> [(RobocupObjectLabel, Point2<Field>); 3] {
     let field = FieldDimensions::SPL_2025;
-    let penalty_spot = field.penalty_spot(Half::Opponent);
-    let features = DetectedVisualFeatures {
-        penalty_spots: vec![project_point(penalty_spot)],
-        ..Default::default()
-    };
-    let localizer = GlobalAssociator::default();
-
-    let associations = localizer.associate_with_pose_hint(
-        input(
-            &features,
-            &field,
-            Some(Isometry3::<Robot, Field>::identity()),
+    [
+        (
+            RobocupObjectLabel::GoalPost,
+            field.goal_post(Half::Opponent, Side::Left),
         ),
-        PoseHintAssociationConfig::default(),
-    );
-
-    assert_eq!(associations.associations.len(), 1);
-    assert_eq!(associations.associations[0].field_point, penalty_spot);
-}
-
-#[test]
-fn pose_hint_fallback_uses_class_specific_confidence_thresholds() {
-    let field = FieldDimensions::SPL_2025;
-    let l_spot = field.corner(Half::Opponent, Side::Left);
-    let penalty_spot = field.penalty_spot(Half::Opponent);
-    let features = DetectedVisualFeatures {
-        l_spots: vec![feature_with_confidence(l_spot, 0.2)],
-        penalty_spots: vec![feature_with_confidence(penalty_spot, 0.2)],
-        ..Default::default()
-    };
-    let localizer = GlobalAssociator::new(GlobalAssociationConfig {
-        l_spot_confidence_threshold: 0.5,
-        penalty_spot_confidence_threshold: 0.1,
-        ..Default::default()
-    });
-
-    let associations = localizer.associate_with_pose_hint(
-        input(
-            &features,
-            &field,
-            Some(Isometry3::<Robot, Field>::identity()),
+        (
+            RobocupObjectLabel::GoalPost,
+            field.goal_post(Half::Opponent, Side::Right),
         ),
-        PoseHintAssociationConfig::default(),
-    );
-
-    assert_eq!(associations.associations.len(), 1);
-    assert_eq!(associations.associations[0].field_point, penalty_spot);
-}
-
-#[test]
-fn pose_hint_fallback_rejects_second_best_tie() {
-    let field = FieldDimensions::SPL_2025;
-    let features = DetectedVisualFeatures {
-        penalty_spots: vec![project_point(point![<Field>, 0.0, 0.0])],
-        ..Default::default()
-    };
-    let localizer = GlobalAssociator::default();
-
-    let associations = localizer.associate_with_pose_hint(
-        input(
-            &features,
-            &field,
-            Some(Isometry3::<Robot, Field>::identity()),
+        (
+            RobocupObjectLabel::PenaltySpot,
+            field.penalty_spot(Half::Opponent),
         ),
-        PoseHintAssociationConfig {
-            second_best_reprojection_margin_px: 10_000.0,
-            ..Default::default()
-        },
-    );
-
-    assert!(associations.associations.is_empty());
+    ]
 }
 
-#[test]
-fn pose_hint_fallback_assigns_shifted_xspots_as_group() {
-    let field = FieldDimensions::SPL_2025;
-    let center_pixel = project_point(field.center()).pixel;
-    let right_pixel = project_point(field.x_crossing(Side::Right)).pixel;
-    let y_shift = center_pixel.y() - right_pixel.y();
-    let features = DetectedVisualFeatures {
-        x_spots: vec![
-            shifted_feature(field.x_crossing(Side::Right), y_shift),
-            shifted_feature(field.center(), y_shift),
-            shifted_feature(field.x_crossing(Side::Left), y_shift),
-        ],
-        ..Default::default()
-    };
-    let localizer = GlobalAssociator::default();
-
-    let associations = localizer.associate_with_pose_hint(
-        input(
-            &features,
-            &field,
-            Some(Isometry3::<Robot, Field>::identity()),
-        ),
-        PoseHintAssociationConfig {
-            max_reprojection_error_px: y_shift.abs() + 1.0,
-            ..Default::default()
-        },
-    );
-
-    assert_eq!(
-        associations.associations.len(),
-        3,
-        "{:#?}",
-        associations.associations
-    );
-    assert_associated(
-        &associations.associations,
-        features.x_spots[0].pixel,
-        field.x_crossing(Side::Right),
-    );
-    assert_associated(
-        &associations.associations,
-        features.x_spots[1].pixel,
-        field.center(),
-    );
-    assert_associated(
-        &associations.associations,
-        features.x_spots[2].pixel,
-        field.x_crossing(Side::Left),
-    );
+fn key(result: &AssociationResult) -> Vec<([f32; 2], [f32; 2])> {
+    result
+        .associations
+        .iter()
+        .map(|a| {
+            (
+                [a.detection.x(), a.detection.y()],
+                [a.field_point.x(), a.field_point.y()],
+            )
+        })
+        .collect()
 }
 
-fn shifted_feature(point: Point2<Field>, y_shift: f32) -> DetectedVisualFeature {
-    let mut feature = project_point(point);
-    feature.pixel = point![<Pixel>, feature.pixel.x(), feature.pixel.y() + y_shift];
-    feature
-}
-
-fn assert_associated(
-    associations: &[FeatureAssociation],
-    detection: Point2<Pixel>,
-    field_point: Point2<Field>,
-) {
-    assert!(associations.iter().any(|association| {
-        (association.detection - detection).inner.norm() < 1.0e-4
-            && (association.field_point - field_point).inner.norm() < 1.0e-4
-    }));
-}
-
-#[test]
-fn recovers_mixed_feature_associations_with_static_height_gate() -> Result<(), String> {
-    let field = FieldDimensions::SPL_2025;
-    let features = synthetic_features(&field);
-    let localizer = GlobalAssociator::default();
-
-    let Some(result) = localizer.localize(input(
-        &features,
-        &field,
-        Some(Isometry3::<Robot, Field>::identity()),
-    )) else {
-        return Err("synthetic features should localize".to_string());
-    };
-
-    assert!(result.is_unique());
-    assert_eq!(result.associations().features.len(), 5);
-    assert!(result.associations().score.reprojection_rmse < 1.0e-3);
-    Ok(())
-}
-
-#[test]
-fn rejects_static_height_outside_gate() {
-    let field = FieldDimensions::SPL_2025;
-    let features = synthetic_features(&field);
-    let localizer = GlobalAssociator::new(GlobalAssociationConfig {
-        height_max: 0.4,
-        association_gate: 0.01,
-        ..Default::default()
-    });
-
-    assert!(
-        localizer
-            .localize(input(
-                &features,
-                &field,
-                Some(Isometry3::<Robot, Field>::identity())
-            ))
-            .is_none()
-    );
-}
-
-#[test]
-fn rejects_low_confidence_detections() {
-    let field = FieldDimensions::SPL_2025;
-    let mut features = synthetic_features(&field);
-    for feature in features
-        .goalposts
-        .iter_mut()
-        .chain(features.l_spots.iter_mut())
-        .chain(features.t_spots.iter_mut())
-        .chain(features.x_spots.iter_mut())
-        .chain(features.penalty_spots.iter_mut())
-    {
-        feature.confidence = 0.1;
+fn tracking_estimate(covariance: f64) -> PoseEstimate<Robot, Field> {
+    PoseEstimate {
+        pose: Isometry3::wrap(nalgebra::Isometry3::translation(2.0, 0.0, 0.45)),
+        covariance: SMatrix::identity() * covariance,
     }
-    let localizer = GlobalAssociator::default();
-
-    assert!(
-        localizer
-            .localize(input(
-                &features,
-                &field,
-                Some(Isometry3::<Robot, Field>::identity())
-            ))
-            .is_none()
-    );
 }
 
 #[test]
-fn rejects_invalid_class_confidence_threshold() {
-    let parameters = GlobalAssociationConfig {
-        x_spot_confidence_threshold: 1.1,
-        ..Default::default()
+fn only_tracking_can_use_the_motion_posterior_without_imu() {
+    use types::localization::{LocalizationState, LocalizationStatus};
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = calibrated_parameters();
+    let mut status = LocalizationStatus {
+        time: Time::from_nanos(900_000_000),
+        epoch: 0,
+        generation: 0,
+        state: LocalizationState::LostTrack,
+        heading: None,
     };
-
-    assert_eq!(
-        parameters.validate(),
-        Err(
-            "global_localizer.x_spot_confidence_threshold must be finite and in [0, 1]".to_string()
+    let associate = |status: &LocalizationStatus| {
+        associate_visual_features(
+            AssociationInput {
+                status,
+                attitude: None,
+                tracking: Some(&geometry),
+                visual_features: &features,
+                robot_to_camera: robot_to_camera(),
+                camera_intrinsic: intrinsic(),
+                field_dimensions: &FieldDimensions::SPL_2025,
+                time: Time::from_nanos(1_000_000_000),
+            },
+            &parameters,
         )
+    };
+    assert!(associate(&status).is_none());
+    status.state = LocalizationState::Tracking;
+    let result = associate(&status).unwrap();
+    assert_eq!(result.source, VisualAssociationSource::Tracking);
+    assert_eq!(result.associations.len(), 3);
+    for count in 1..=2 {
+        let sparse = project(stationary_three().into_iter().take(count), &geometry);
+        let result = associate_visual_features(input(&sparse, &geometry), &parameters).unwrap();
+        assert_eq!(result.associations.len(), count);
+    }
+    status.state = LocalizationState::LostTrack;
+    status.time = Time::from_nanos(1_000_000_000);
+    assert!(associate(&status).is_none());
+    status.state = LocalizationState::Startup;
+    assert!(associate(&status).is_none());
+}
+
+#[test]
+fn recorded_epoch4_later_crossing_consensus_remains_available() {
+    let frame = RecordedStartup::epoch4_good();
+    let features = frame.features();
+    let result =
+        associate_global_visual_features(frame.input(&features, &global_config())).unwrap();
+    assert_eq!(
+        key(&result),
+        vec![
+            ([496.75, 140.84375], [-6.045, -3.95]),
+            ([305.5, 90.53125], [-9.035, -2.45]),
+            ([48.140625, 130.53125], [-10.955, -6.965]),
+            ([200.4375, 96.3125], [-10.955, -3.95]),
+            ([245.75, 85.90625], [-10.955, -2.45]),
+        ]
     );
 }
+
+#[test]
+fn recorded_robot45_startup_prefers_goalpost_supported_arrangement() {
+    // robot45 MCAP, epoch 9, elapsed 466.496024 s. IMU interpolated at exposure.
+    let frame = RecordedStartup::load();
+    let features = frame.features();
+    let config = global_config();
+    let input = frame.input(&features, &config);
+    let (_, retained, observations) = solver::preprocess(input).unwrap();
+    assert_eq!((retained.len(), observations), (5, 5));
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(
+        key(&result),
+        vec![
+            ([443.0, 222.0], [-10.955, 1.55]),
+            ([187.8125, 225.3125], [-6.045, 3.95]),
+            ([350.5, 222.0], [-9.035, 2.45]),
+            ([326.375, 201.4375], [-9.035, -2.45]),
+        ]
+    );
+    assert_eq!(
+        key(&associate_global_visual_features(input).unwrap()),
+        key(&result)
+    );
+}
+
+#[test]
+fn recorded_robot45_startup_rejects_near_tied_arrangements() {
+    let frame = RecordedStartup::load();
+    let mut features = frame.features();
+    features.goalposts[0].confidence = 0.35;
+    features.t_spots[0].confidence = 0.95;
+    assert!(associate_global_visual_features(frame.input(&features, &global_config())).is_none());
+    let relaxed = GlobalAssociationConfig {
+        score_ratio: 1.001,
+        ..global_config()
+    };
+    assert!(associate_global_visual_features(frame.input(&features, &relaxed)).is_some());
+}
+
+#[test]
+fn rare_false_positive_does_not_require_a_goalpost_match() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let landmarks = map
+        .landmarks
+        .iter()
+        .filter(|l| l.class != RobocupObjectLabel::GoalPost);
+    let mut features = project(landmarks.map(|l| (l.class, l.xy)), &geometry);
+    let mut false_positive = project(
+        [(RobocupObjectLabel::GoalPost, point![15.0, 7.0])],
+        &geometry,
+    )
+    .goalposts[0];
+    false_positive.confidence = 1.0;
+    features.goalposts.push(false_positive);
+    let result =
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len() - 4);
+    assert!(
+        result
+            .associations
+            .iter()
+            .all(|a| a.detection != false_positive.pixel)
+    );
+}
+
+#[test]
+fn three_stationary_features_certify_without_history_or_pose() {
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let mut parameters = parameters();
+    assert_eq!(parameters.global_localizer.min_inliers, 3);
+    let first = associate_global_visual_features(global_input(
+        input(&features, &geometry),
+        &parameters.global_localizer,
+    ))
+    .unwrap();
+    assert_eq!(first.associations.len(), 3);
+    assert!(first.associations.iter().all(|a| a.field_point.x() < 0.0));
+    assert_eq!(first.debug.as_ref().unwrap().association_count, 3);
+    assert!(first.debug.as_ref().unwrap().pairwise_distance_rms < 1.0e-4);
+    // Global matching fits height, so the tracking noise floor should have no effect.
+    parameters.global_localizer.height_sigma = 0.2;
+    assert_eq!(
+        key(&first),
+        key(&associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &parameters.global_localizer
+        ))
+        .unwrap())
+    );
+}
+
+#[test]
+fn lifecycle_dispatch_uses_exposure_attitude_for_global_fallback() {
+    use types::localization::{FieldHeadingReference, LocalizationState, LocalizationStatus};
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let parameters = parameters();
+    let mut wrong = tracking_estimate(0.01);
+    wrong.pose.inner.rotation = UnitQuaternion::from_euler_angles(0.8, 0.7, 1.2);
+    let mut status = LocalizationStatus {
+        time: Time::from_nanos(0),
+        epoch: 0,
+        generation: 0,
+        state: LocalizationState::Startup,
+        heading: None,
+    };
+    let call = |status: &LocalizationStatus, tracking| {
+        associate_visual_features(
+            AssociationInput {
+                status,
+                attitude: Some(Orientation3::from_euler_angles(0.0, 0.0, 1.3)),
+                tracking,
+                visual_features: &features,
+                robot_to_camera: robot_to_camera(),
+                camera_intrinsic: intrinsic(),
+                field_dimensions: &FieldDimensions::SPL_2025,
+                time: Time::from_nanos(1_000_000_000),
+            },
+            &parameters,
+        )
+    };
+    // At startup the IMU tilt takes precedence over a conflicting pose estimate.
+    assert_eq!(call(&status, Some(&wrong)).unwrap().associations.len(), 3);
+    status.state = LocalizationState::LostTrack;
+    assert!(call(&status, None).is_some());
+    status.heading = Some(FieldHeadingReference {
+        time: status.time,
+        imu_to_field: Rotation2::new(-1.3),
+        max_error: 0.3,
+    });
+    let recovery = call(&status, None).unwrap();
+    assert_eq!(recovery.source, VisualAssociationSource::Global);
+    assert_eq!(recovery.associations.len(), 3);
+    assert!(
+        recovery
+            .associations
+            .iter()
+            .all(|a| a.field_point.x() > 0.0)
+    );
+    status.state = LocalizationState::Tracking;
+    let fallback = call(&status, None).unwrap();
+    assert_eq!(fallback.source, VisualAssociationSource::Global);
+    assert_eq!(fallback.associations.len(), 3);
+    // A wrong tracking tilt must fall back identically to a missing pose.
+    let fallback = call(&status, Some(&wrong)).unwrap();
+    assert_eq!(fallback.source, recovery.source);
+    assert_eq!(key(&fallback), key(&recovery));
+    assert_eq!(
+        fallback.debug.as_ref().unwrap().pairwise_distance_rms,
+        recovery.debug.as_ref().unwrap().pairwise_distance_rms
+    );
+    status.heading = None;
+    assert!(call(&status, Some(&wrong)).is_some());
+}
+
+#[test]
+fn heading_preserves_orientation_and_budget_exhaustion_still_rejects() {
+    let geometry = geometry();
+    let features = project(stationary_three(), &geometry);
+    let config = global_config();
+    let mut input = global_input(input(&features, &geometry), &config);
+    let heading = HeadingConstraint {
+        expected: Orientation2::identity(),
+        max_error: 0.3,
+    };
+    input.heading = Some(heading);
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), 3);
+    assert!(result.associations.iter().all(|a| a.field_point.x() > 0.0));
+    let exhausted = GlobalAssociationConfig {
+        max_work: 1,
+        ..config
+    };
+    assert!(
+        associate_global_visual_features(GlobalAssociationInput {
+            parameters: &exhausted,
+            ..input
+        })
+        .is_none()
+    );
+    for limit in [f64::NAN, 0.0, std::f64::consts::FRAC_PI_2] {
+        input.heading = Some(HeadingConstraint {
+            max_error: limit,
+            ..heading
+        });
+        assert!(associate_global_visual_features(input).is_none());
+    }
+}
+
+#[test]
+fn canonical_landmarks_do_not_select_the_robot_half() {
+    for robot_x in [-2.0, 2.0] {
+        let mut geometry = geometry();
+        geometry.pose.inner.translation.vector.x = robot_x;
+        let features = project(stationary_three(), &geometry);
+        let config = calibrated_parameters().global_localizer;
+        let result =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(result.associations.len(), 3, "robot x {robot_x}");
+        assert!(result.associations.iter().all(|a| a.field_point.x() < 0.0));
+        // These matches rotate the field by 180°, so the canonical pose has x = -robot_x. A robot
+        // at x = -2 maps to +2 even though that puts it in the other half.
+        for (association, (_, expected)) in result.associations.iter().zip(stationary_three()) {
+            assert!(
+                (association.field_point.xy().coords().inner + expected.coords().inner).norm()
+                    < 1.0e-5
+            );
+        }
+    }
+}
+
+#[test]
+fn halfturn_equivalence_survives_center_landmarks_and_detection_reordering() {
+    let geometry = geometry();
+    let field = FieldDimensions::SPL_2025;
+    let config = calibrated_parameters().global_localizer;
+    // A half-turn swaps the penalty spots and maps the circle crossing to its opposite.
+    for center in [None, Some((RobocupObjectLabel::XSpot, field.center()))] {
+        let mut features = project(
+            center.into_iter().chain([
+                (
+                    RobocupObjectLabel::PenaltySpot,
+                    field.penalty_spot(Half::Own),
+                ),
+                (
+                    RobocupObjectLabel::PenaltySpot,
+                    field.penalty_spot(Half::Opponent),
+                ),
+                (RobocupObjectLabel::XSpot, field.x_crossing(Side::Left)),
+            ]),
+            &geometry,
+        );
+        let first =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(first.associations.len(), 3 + usize::from(center.is_some()));
+        if center.is_none() {
+            continue;
+        }
+        features.x_spots.reverse();
+        let second =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        let expected = key(&first);
+        let actual = key(&second);
+        assert_eq!(actual.len(), expected.len());
+        assert!(actual.iter().all(|pair| expected.contains(pair)));
+    }
+}
+
+#[test]
+fn translated_triangle_orbits_are_rejected() {
+    let geometry = geometry();
+    let field = FieldDimensions {
+        penalty_area_length: FieldDimensions::SPL_2025.goal_box_area_length,
+        ..FieldDimensions::SPL_2025
+    };
+    // Shift by -(goal_box_width + penalty_box_width)/2 along the goal line. The second L,T,T
+    // triangle has the same side lengths and handedness as the first.
+    let features = project(
+        [
+            (
+                RobocupObjectLabel::LSpot,
+                field.goal_box_corner(Half::Opponent, Side::Left),
+            ),
+            (
+                RobocupObjectLabel::TSpot,
+                field.goal_box_goal_line_intersection(Half::Opponent, Side::Left),
+            ),
+            (
+                RobocupObjectLabel::TSpot,
+                field.penalty_box_goal_line_intersection(Half::Opponent, Side::Left),
+            ),
+        ],
+        &geometry,
+    );
+    let config = calibrated_parameters().global_localizer;
+    let mut input = input(&features, &geometry);
+    input.field_dimensions = &field;
+    assert!(associate_global_visual_features(global_input(input, &config)).is_none());
+}
+
+#[test]
+fn collinear_and_duplicate_seeds_do_not_certify() {
+    let geometry = geometry();
+    let field = FieldDimensions::SPL_2025;
+    let features = project(
+        [
+            (RobocupObjectLabel::XSpot, field.center()),
+            (RobocupObjectLabel::XSpot, field.x_crossing(Side::Left)),
+            (RobocupObjectLabel::XSpot, field.x_crossing(Side::Right)),
+        ],
+        &geometry,
+    );
+    assert!(
+        associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &global_config()
+        ))
+        .is_none()
+    );
+    let mut features = project(stationary_three(), &geometry);
+    features.goalposts[1] = features.goalposts[0];
+    assert!(
+        associate_global_visual_features(global_input(
+            input(&features, &geometry),
+            &global_config()
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn rich_frame_has_bounded_search_and_budget_exhaustion_rejects() {
+    let geometry = geometry();
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let features = project(map.landmarks.iter().map(|l| (l.class, l.xy)), &geometry);
+    let mut config = calibrated_parameters().global_localizer;
+    let result =
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len());
+    config.max_work = 1;
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+}
+
+#[test]
+fn guided_matching_handles_crossing_class_errors_and_outliers() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let map = LandmarkMap::new(&FieldDimensions::SPL_2025);
+    let mut features = project(map.landmarks.iter().map(|l| (l.class, l.xy)), &geometry);
+    let mislabeled = features.l_spots.remove(0);
+    features.t_spots.push(mislabeled);
+    let outlier = project([(RobocupObjectLabel::LSpot, point![15.0, 7.0])], &geometry).l_spots[0];
+    features.l_spots.push(outlier);
+    let mut input = global_input(input(&features, &geometry), &config);
+    let Some(startup) = associate_global_visual_features(input) else {
+        panic!("exact-class startup should retain the correctly classified landmarks");
+    };
+    assert_eq!(startup.associations.len(), map.landmarks.len() - 1);
+    assert!(
+        !startup
+            .associations
+            .iter()
+            .any(|a| a.detection == mislabeled.pixel)
+    );
+    input.heading = Some(HeadingConstraint {
+        expected: Orientation2::new(std::f64::consts::PI),
+        max_error: 0.3,
+    });
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), map.landmarks.len());
+    assert!(
+        !result
+            .associations
+            .iter()
+            .any(|a| a.detection == outlier.pixel)
+    );
+    let actual = result
+        .associations
+        .iter()
+        .find(|a| a.detection == mislabeled.pixel)
+        .unwrap();
+    assert_eq!(actual.field_point.xy(), -map.landmarks[4].xy);
+    assert_eq!(
+        key(&result),
+        key(&associate_global_visual_features(input).unwrap())
+    );
+}
+
+#[test]
+fn recorded_near_and_distant_marks_are_matched_in_pixel_space() {
+    let frame: serde_json::Value =
+        serde_json::from_str(include_str!("recorded_frame.json")).unwrap();
+    let mut features = DetectedVisualFeatures::default();
+    for detection in frame["detections"].as_array().unwrap() {
+        let feature = DetectedVisualFeature {
+            pixel: serde_json::from_value(detection["pixel"].clone()).unwrap(),
+            confidence: detection["confidence"].as_f64().unwrap() as f32,
+        };
+        match detection["class"].as_str().unwrap() {
+            "LSpot" => features.l_spots.push(feature),
+            "TSpot" => features.t_spots.push(feature),
+            "XSpot" => features.x_spots.push(feature),
+            _ => unreachable!(),
+        }
+    }
+    let field = serde_json::from_value(frame["field"].clone()).unwrap();
+    let config = global_config();
+    let input = GlobalAssociationInput {
+        visual_features: &features,
+        robot_to_ground: Rotation3::from_euler_angles(
+            frame["roll"].as_f64().unwrap() as f32,
+            frame["pitch"].as_f64().unwrap() as f32,
+            0.0,
+        ),
+        robot_to_camera: serde_json::from_value(frame["robot_to_camera"].clone()).unwrap(),
+        camera_intrinsic: serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        field_dimensions: &field,
+        parameters: &config,
+        heading: Some(HeadingConstraint {
+            expected: Orientation2::new(frame["heading"].as_f64().unwrap()),
+            max_error: 20.0_f64.to_radians(),
+        }),
+    };
+    let result = associate_global_visual_features(input).unwrap();
+    assert_eq!(result.associations.len(), 7);
+    for detection in frame["detections"].as_array().unwrap() {
+        let pixel: Point2<_> = serde_json::from_value(detection["pixel"].clone()).unwrap();
+        let field: Point2<_> = serde_json::from_value(detection["field"].clone()).unwrap();
+        let actual = result
+            .associations
+            .iter()
+            .find(|a| a.detection == pixel)
+            .unwrap();
+        assert!((actual.field_point.xy() - field).inner.norm() < 1.0e-5);
+    }
+}
+
+#[test]
+fn uncertain_ray_pruning_does_not_turn_four_random_matches_into_consensus() {
+    let frame: serde_json::Value =
+        serde_json::from_str(include_str!("recorded_frame.json")).unwrap();
+    let field = serde_json::from_value(frame["field"].clone()).unwrap();
+    let mut features = DetectedVisualFeatures::default();
+    for (class, pixel) in [
+        (RobocupObjectLabel::TSpot, point![63.39251, 253.52103]),
+        (RobocupObjectLabel::TSpot, point![68.95977, 306.8301]),
+        (RobocupObjectLabel::LSpot, point![254.74667, 217.54425]),
+        (RobocupObjectLabel::XSpot, point![142.33624, 229.30377]),
+        (RobocupObjectLabel::LSpot, point![358.85547, 166.777]),
+        (RobocupObjectLabel::LSpot, point![253.22707, 358.46127]),
+    ] {
+        let feature = DetectedVisualFeature {
+            pixel,
+            confidence: 0.7,
+        };
+        match class {
+            RobocupObjectLabel::LSpot => features.l_spots.push(feature),
+            RobocupObjectLabel::TSpot => features.t_spots.push(feature),
+            RobocupObjectLabel::XSpot => features.x_spots.push(feature),
+            _ => unreachable!(),
+        }
+    }
+    let config = global_config();
+    let input = GlobalAssociationInput {
+        visual_features: &features,
+        robot_to_ground: Rotation3::from_euler_angles(0.018662889, -0.007815877, 0.0),
+        robot_to_camera: Isometry3::wrap(nalgebra::Isometry3::from_parts(
+            Translation3::new(-0.0015389584, 0.33240578, 0.024560608),
+            UnitQuaternion::new_normalize(Quaternion::new(
+                0.4541692, 0.6579697, -0.494341, 0.34122306,
+            )),
+        )),
+        camera_intrinsic: serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        field_dimensions: &field,
+        parameters: &config,
+        heading: Some(HeadingConstraint {
+            expected: Orientation2::new(-2.442100588),
+            max_error: 20.0_f64.to_radians(),
+        }),
+    };
+    let (_, rays, observation_count) = solver::preprocess(input).unwrap();
+    assert_eq!(rays.len(), 5);
+    assert_eq!(observation_count, 6);
+    // Four matching features are too few: 70% of six rounds up to five.
+    assert!(associate_global_visual_features(input).is_none());
+}
+
+#[test]
+fn invalid_geometry_and_input_caps_fail_closed() {
+    let mut geometry = geometry();
+    let mut features = project(stationary_three(), &geometry);
+    let config = global_config();
+    let mut invalid = input(&features, &geometry);
+    invalid.camera_intrinsic.focals.x = f32::NAN;
+    assert!(associate_global_visual_features(global_input(invalid, &config)).is_none());
+    let mut over_cap = project(
+        (0..33).map(|i| {
+            (
+                RobocupObjectLabel::LSpot,
+                point![2.0 + i as f32 * 0.01, 0.0],
+            )
+        }),
+        &geometry,
+    );
+    assert!(solver::preprocess(global_input(input(&over_cap, &geometry), &config)).is_none());
+    over_cap.l_spots[32] = over_cap.l_spots[0];
+    assert_eq!(
+        solver::preprocess(global_input(input(&over_cap, &geometry), &config))
+            .unwrap()
+            .1
+            .len(),
+        32
+    );
+    geometry.pose.inner.rotation = UnitQuaternion::from_euler_angles(f64::NAN, 0.0, 0.0);
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+    geometry.pose.inner.rotation = UnitQuaternion::identity();
+    features.goalposts = vec![features.goalposts[0]; 129];
+    assert!(
+        associate_global_visual_features(global_input(input(&features, &geometry), &config))
+            .is_none()
+    );
+}
+
+#[test]
+fn global_detection_order_preserves_correspondences_up_to_a_common_halfturn() {
+    let config = calibrated_parameters().global_localizer;
+    let geometry = geometry();
+    let mut features = project(stationary_three(), &geometry);
+    for _ in 0..2 {
+        let result =
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .unwrap();
+        assert_eq!(result.associations.len(), 3);
+        // Changing detection order may flip the pose by 180°, but must never mirror it.
+        let (_, detections, _) =
+            solver::preprocess(global_input(input(&features, &geometry), &config)).unwrap();
+        let expected = result
+            .associations
+            .iter()
+            .map(|association| {
+                let detection = detections
+                    .iter()
+                    .find(|d| d.pixel == association.detection)
+                    .unwrap();
+                let robot_to_field = Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast());
+                let camera_to_field = robot_to_field * robot_to_camera().inverse();
+                let origin = camera_to_field.translation().coords().inner;
+                let ground_to_field =
+                    UnitComplex::new(robot_to_field.inner.rotation.euler_angles().2);
+                let field = origin.xy() + origin.z * (ground_to_field * detection.xy);
+                (field, association.field_point.xy().coords().inner)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            [1.0, -1.0]
+                .into_iter()
+                .any(|sign| expected.iter().all(|(a, b)| (sign * a - b).norm() < 1.0e-4))
+        );
+        features.goalposts.reverse();
+    }
+}
+
+#[test]
+fn pixel_uncertainty_reaching_horizon_is_rejected() {
+    let geometry = geometry();
+    let features = DetectedVisualFeatures {
+        penalty_spots: vec![DetectedVisualFeature {
+            pixel: point![320.0, 235.0],
+            confidence: 1.0,
+        }],
+        ..Default::default()
+    };
+    let mut input = input(&features, &geometry);
+    input.robot_to_camera = Isometry3::wrap(nalgebra::Isometry3::rotation(vector![
+        std::f32::consts::FRAC_PI_2,
+        0.0,
+        0.0
+    ]))
+    .inverse();
+    let config = GlobalAssociationConfig {
+        detection_pixel_sigma: 0.1,
+        imu_tilt_sigma: 0.0001,
+        ..global_config()
+    };
+    assert_eq!(
+        solver::preprocess(global_input(input, &config))
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    assert!(
+        solver::preprocess(global_input(
+            input,
+            &GlobalAssociationConfig {
+                detection_pixel_sigma: 2.0,
+                ..config
+            }
+        ))
+        .unwrap()
+        .1
+        .is_empty()
+    );
+}
+
+#[test]
+fn global_never_certifies_a_seed_subset_with_a_competing_penalty() {
+    let geometry = geometry();
+    let config = calibrated_parameters().global_localizer;
+    let mut features = project(
+        stationary_three()
+            .into_iter()
+            .chain([(RobocupObjectLabel::PenaltySpot, point![5.8, 0.0])]),
+        &geometry,
+    );
+    for confidences in [[0.4, 0.95], [0.95, 0.4]] {
+        for (feature, confidence) in features.penalty_spots.iter_mut().zip(confidences) {
+            feature.confidence = confidence;
+        }
+        assert_eq!(
+            solver::preprocess(global_input(input(&features, &geometry), &config))
+                .unwrap()
+                .1
+                .len(),
+            4
+        );
+        assert!(
+            associate_global_visual_features(global_input(input(&features, &geometry), &config))
+                .is_none()
+        );
+    }
+    // Each triple gives a unique match on its own. Together they must trigger ambiguity.
+    for penalty in features.penalty_spots.clone() {
+        let triple = DetectedVisualFeatures {
+            goalposts: features.goalposts.clone(),
+            penalty_spots: vec![penalty],
+            ..Default::default()
+        };
+        assert_eq!(
+            associate_global_visual_features(global_input(input(&triple, &geometry), &config))
+                .unwrap()
+                .associations
+                .len(),
+            3
+        );
+    }
+}
+
+mod tracking;

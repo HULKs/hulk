@@ -1,5 +1,5 @@
 use nalgebra::{
-    Isometry2, Isometry3, Matrix2, Matrix3, Matrix4, Point2, Point3, Rotation2, Rotation3,
+    Isometry2, Isometry3, Matrix2, Matrix3, Matrix4, Matrix6, Point2, Point3, Rotation2, Rotation3,
     Translation2, Translation3, UnitComplex, UnitQuaternion, Vector2, Vector3, Vector4,
 };
 use ros_z_schema::{PrimitiveTypeDef, SchemaError, SequenceLengthDef, TypeDef, TypeName};
@@ -50,6 +50,7 @@ impl_fixed_sequence_message!(Matrix3<f32>, "nalgebra::Matrix3<f32>", F32, 9);
 impl_fixed_sequence_message!(Matrix3<f64>, "nalgebra::Matrix3<f64>", F64, 9);
 impl_fixed_sequence_message!(Matrix4<f32>, "nalgebra::Matrix4<f32>", F32, 16);
 impl_fixed_sequence_message!(Matrix4<f64>, "nalgebra::Matrix4<f64>", F64, 16);
+impl_fixed_sequence_message!(Matrix6<f64>, "nalgebra::Matrix6<f64>", F64, 36);
 impl_fixed_sequence_message!(Rotation2<f32>, "nalgebra::Rotation2<f32>", F32, 4);
 impl_fixed_sequence_message!(Rotation2<f64>, "nalgebra::Rotation2<f64>", F64, 4);
 impl_fixed_sequence_message!(Rotation3<f32>, "nalgebra::Rotation3<f32>", F32, 9);

@@ -2,14 +2,11 @@
 
 ## From measurements to a field pose
 
-`localization-3d` uses field-mark associations, IMU data, visual odometry, and kinematic information to estimate the robot's pose.
-The backend uses a factor graph. The node publishes a timestamped 3D estimate on `localization/pose_3d`.  
-[3D localization](https://github.com/HULKs/hulk/blob/main/crates/nodes/localization-3d/src/node.rs) · [Localization backend](https://github.com/HULKs/hulk/blob/main/crates/localization-factrs/src/backend.rs) · [Vision](vision.md)
+`localization-3d` uses an ordered Lie EKF to combine field-mark associations, IMU data, visual odometry, and kinematic information. It publishes the timestamped pose estimate on `localization/estimate` and tracking status on `localization/status`.
+[Ordered EKF](https://github.com/HULKs/hulk/blob/main/crates/nodes/localization-3d/examples/README.md) · [Vision](vision.md)
 
-`localization-2d` matches each 3D estimate to the nearest timestamped `robot_to_ground` transform within its accepted time window.
-When both are available, it publishes `ground_to_field` as `Isometry2<Ground, Field>`, using the source time of the 3D pose.
-If either input is unavailable for that timestamp, the node skips that update.  
-[2D localization](https://github.com/HULKs/hulk/blob/main/crates/nodes/localization-2d/src/lib.rs)
+Consumers that need a 2D pose match the estimate's timestamp to a nearby `robot_to_ground` transform and project the result to `ground_to_field` as `Isometry2<Ground, Field>`.
+[Pose projection](https://github.com/HULKs/hulk/blob/main/crates/types/src/localization.rs)
 
 ## Coordinate frames
 

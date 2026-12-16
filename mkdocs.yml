@@ -61,7 +61,9 @@ nav:
           - Audio: robotics/perception/audio.md
           - Filters: robotics/perception/filters.md
           - HSL Network: robotics/perception/hsl_network.md
-          - Localization: robotics/perception/localization.md
+          - Localization:
+              - Overview: robotics/perception/localization.md
+              - Ordered EKF: https://github.com/HULKs/hulk/blob/main/crates/nodes/localization-3d/examples/README.md
       - Behavior: robotics/behavior/overview.md
       - Motion:
           - Overview: robotics/motion/overview.md
