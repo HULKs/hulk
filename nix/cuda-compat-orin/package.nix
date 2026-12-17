@@ -1,4 +1,4 @@
-{ lib, stdenvNoCC, fetchurl, dpkg, patchelf, binutils }:
+{ lib, stdenvNoCC, fetchurl, dpkg, binutils }:
 stdenvNoCC.mkDerivation {
   pname = "cuda-compat-orin";
   version = "13.2.44290101";
@@ -6,7 +6,7 @@ stdenvNoCC.mkDerivation {
     url = "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/sbsa/cuda-compat-orin-13-2_13.2.44290101-1_arm64.deb";
     sha256 = "3331f3ac94eecc0e3c0d1976c8fa306c2bf33dd6f771e0d61bb583cab3590037";
   };
-  nativeBuildInputs = [ dpkg patchelf binutils ];
+  nativeBuildInputs = [ dpkg binutils ];
   dontUnpack = true;
   dontBuild = true;
   installPhase = ''

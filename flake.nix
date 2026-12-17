@@ -34,16 +34,18 @@
           cudaForwardCompat = false;
         };
       };
-      robotBridge = pkgs.pkgsCross.aarch64-multiplatform.callPackage ./nix/zenoh-bridge-dds/package.nix { };
+      robotBridge = robotPkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       robotOnnxruntime = robotPkgs.callPackage ./nix/onnxruntime-jetson/package.nix {
         nativeCuda = pkgs.cudaPackages_13_2;
       };
-      robotLibraries = robotPkgs.callPackage ./nix/robot-dependencies.nix { };
-      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.default;
+      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal;
       craneLibrary =
         (crane.mkLib pkgs).overrideToolchain rustToolchain;
       nativeStdenv = pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv;
-      nativeOrt = "${pkgs.lib.getLib pkgs.onnxruntime}/lib";
+      nativeOrt = pkgs.onnxruntime.override {
+        pythonSupport = false;
+        openvinoSupport = false;
+      };
 
       workspaceFiles = pkgs.lib.fileset.unions [
         (craneLibrary.fileset.commonCargoSources ./.)
@@ -53,6 +55,7 @@
       ];
 
       guiLibraries = with pkgs; [ libGL libxkbcommon wayland libx11 vulkan-loader ];
+      guiRuntimeLibraries = guiLibraries ++ (with pkgs; [ libxcursor libxi fontconfig ]);
       workspaceVersion = workspace.workspace.package.version;
 
       mkCrate = {
@@ -118,7 +121,6 @@
 
       packages.aarch64-linux.hulk-runtime = pkgs.callPackage ./nix/hulk-runtime/package.nix {
         inherit robotPkgs robotBridge;
-        libraries = robotLibraries;
         onnxruntime = robotOnnxruntime;
         rootfsOverlay = ./tools/k1-setup/rootfs_overlay;
         version = (fromTOML (builtins.readFile ./hulk.toml)).runtime_version;
@@ -128,7 +130,7 @@
         default = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
-            rustToolchain
+            (rustToolchain.override { extensions = [ "clippy" "rustfmt" ]; })
             rust-analyzer
             cargo-nextest
             taplo
@@ -143,8 +145,7 @@
             alsa-lib
             fontconfig
             mesa
-            onnxruntime
-            openssl
+            nativeOrt
             systemdLibs
           ];
           env = {
@@ -153,9 +154,9 @@
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${nativeStdenv.cc}/bin/cc";
             # Use the wrapper's mold, not rustc's bundled LLD or a distro linker from Cargo config.
             CARGO_ENCODED_RUSTFLAGS = "-Clink-arg=-fuse-ld=mold";
-            ORT_LIB_PATH = nativeOrt;
+            ORT_LIB_PATH = "${pkgs.lib.getLib nativeOrt}/lib";
             ORT_PREFER_DYNAMIC_LINK = "1";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibraries;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiRuntimeLibraries;
           };
         };
         android =
@@ -178,8 +179,7 @@
             };
           };
         robot-sdk = import ./nix/robot-sdk/package.nix {
-          inherit pkgs robotPkgs rustVersion;
-          libraries = robotLibraries;
+          inherit pkgs robotPkgs rustToolchain;
           onnxruntime = robotOnnxruntime;
         };
       };
