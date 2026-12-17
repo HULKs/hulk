@@ -33,6 +33,11 @@ impl Heatmap {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.map.fill(0.0);
+        self.clear_suggested_search_position();
+    }
+
     /// Regrid by sampling the old map at new cell centres; retain the target's location.
     pub fn resize(&mut self, field: FieldDimensions, cells_x: usize) {
         let shape = grid_dimensions(field, cells_x);

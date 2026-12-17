@@ -1,5 +1,5 @@
 use coordinate_systems::{Field, Ground};
-use linear_algebra::{Isometry2, Point2};
+use linear_algebra::{Isometry2, Point2, distance_squared};
 use ros_z::time::Time;
 use search_heatmap::{Heatmap, SearchOccluder, ball_position_in_field};
 use std::time::Duration;
@@ -12,34 +12,59 @@ use types::{
     primary_state::PrimaryState,
 };
 
+const SIGHTINGS_TO_RESET_HEATMAP: u8 = 3;
+const MAX_INTERVAL_BETWEEN_SIGHTINGS: Duration = Duration::from_millis(200);
+const MAX_DISTANCE_BETWEEN_SIGHTINGS: f32 = 1.0;
+
+#[derive(Default)]
+pub(crate) struct BallSightingStreak {
+    last_sighting: Option<(Point2<Field>, Time)>,
+    consecutive_sightings: u8,
+}
+
+impl BallSightingStreak {
+    pub(crate) fn observe(
+        &mut self,
+        sighting: Option<(Point2<Field>, Time)>,
+    ) -> Option<Point2<Field>> {
+        let Some((position, last_seen)) = sighting else {
+            self.consecutive_sightings = 0;
+            return None;
+        };
+        if let Some((previous_position, previous_time)) = self.last_sighting {
+            // Predictions keep the timestamp of their last measurement.
+            if last_seen <= previous_time {
+                return None;
+            }
+            if last_seen.duration_since(previous_time) > MAX_INTERVAL_BETWEEN_SIGHTINGS
+                || distance_squared(previous_position, position)
+                    > MAX_DISTANCE_BETWEEN_SIGHTINGS.powi(2)
+            {
+                self.consecutive_sightings = 0;
+            }
+        }
+        self.last_sighting = sighting;
+        self.consecutive_sightings = self.consecutive_sightings.saturating_add(1);
+        (self.consecutive_sightings >= SIGHTINGS_TO_RESET_HEATMAP).then_some(position)
+    }
+}
+
 pub(crate) fn observe_local_ball(
     ball_position: Option<BallPosition<Ground>>,
     ground_to_field: Option<Isometry2<Ground, Field>>,
     field_dimensions: FieldDimensions,
     last_ball_position: &mut Option<(Point2<Field>, Time)>,
     current_ball_position: &mut Option<Point2<Field>>,
-) -> bool {
-    match (ball_position, ground_to_field) {
-        (Some(ball_position), Some(ground_to_field)) => {
-            if !ball_position.position.x().is_finite() || !ball_position.position.y().is_finite() {
-                return false;
-            }
-            let last_seen = ball_position.last_seen;
-            let ball_position = ground_to_field * ball_position.position;
-            if ball_position_in_field(field_dimensions, ball_position) {
-                *last_ball_position = Some((ball_position, last_seen));
-                *current_ball_position = Some(ball_position);
-                true
-            } else {
-                *current_ball_position = None;
-                false
-            }
-        }
-        (None, _) | (Some(_), None) => {
-            *current_ball_position = None;
-            false
-        }
+) -> Option<(Point2<Field>, Time)> {
+    let sighting = ball_position.zip(ground_to_field).and_then(|(ball, pose)| {
+        let position = pose * ball.position;
+        ball_position_in_field(field_dimensions, position).then_some((position, ball.last_seen))
+    });
+    *current_ball_position = sighting.map(|(position, _)| position);
+    if sighting.is_some() {
+        *last_ball_position = sighting;
     }
+    sighting
 }
 
 pub(crate) struct PriorityUpdate<'a> {

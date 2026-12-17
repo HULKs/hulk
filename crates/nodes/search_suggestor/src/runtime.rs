@@ -14,7 +14,7 @@ use types::{
 };
 
 use crate::{
-    priority::{PriorityUpdate, observe_local_ball, update_priorities},
+    priority::{BallSightingStreak, PriorityUpdate, observe_local_ball, update_priorities},
     selection::{TargetSelection, ground_to_field_is_finite, select_search_position},
     team::{TeammateFreshness, update_from_player_states},
     validation::validate_search_suggestor_parameters,
@@ -44,6 +44,7 @@ pub(crate) async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
     let mut last_ball_position = None;
     let mut current_ball_position = None;
+    let mut ball_sightings = BallSightingStreak::default();
     let mut latest_filtered_game_controller_state = None;
     let mut last_teammate_states = Players::new(None);
     let mut voronoi_cache = SearchVoronoiCache::default();
@@ -73,6 +74,7 @@ pub(crate) async fn run(ctx: Arc<Context>) -> Result<()> {
             if was_heatmap_search_enabled {
                 last_ball_position = None;
                 current_ball_position = None;
+                ball_sightings = BallSightingStreak::default();
                 latest_filtered_game_controller_state = None;
                 last_teammate_states = Players::new(None);
                 no_regular_target_since = None;
@@ -121,15 +123,20 @@ pub(crate) async fn run(ctx: Arc<Context>) -> Result<()> {
         }
         was_playing = is_playing;
         let mut ball_was_seen = false;
+        let mut confirmed_ball_position = None;
 
         while topics.ball_position_sub.is_ready() {
-            ball_was_seen |= observe_local_ball(
+            let sighting = observe_local_ball(
                 topics.ball_position_sub.recv().await?,
                 ground_to_field,
                 field_dimensions,
                 &mut last_ball_position,
                 &mut current_ball_position,
             );
+            ball_was_seen |= sighting.is_some();
+            if let Some(position) = ball_sightings.observe(sighting) {
+                confirmed_ball_position = Some(position);
+            }
         }
         while topics.hypothetical_ball_positions_sub.is_ready() {
             if let Some(ground_to_field) = ground_to_field {
@@ -160,6 +167,11 @@ pub(crate) async fn run(ctx: Arc<Context>) -> Result<()> {
             let filtered_game_controller_state =
                 topics.filtered_game_controller_state_sub.recv().await?;
             latest_filtered_game_controller_state = Some(filtered_game_controller_state);
+        }
+        if let Some(position) = confirmed_ball_position {
+            heatmap.clear();
+            heatmap.set_known_ball_position(field_dimensions, position);
+            no_regular_target_since = None;
         }
 
         let obstacles = topics.obstacles_cache.get_latest();

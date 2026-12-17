@@ -78,7 +78,7 @@ It updates the heatmap and search target every 50 ms (20 Hz); temporal growth an
 `cells_along_field_length` fixes the longitudinal cell count; the transverse count is rounded from the field aspect ratio.
 Cell dimensions are then calculated independently to cover the field exactly.
 Changing resolution at runtime samples the old map at the new cell centres and remaps the selected target.
-An observed ball raises nearby cells without clearing the rest of the heatmap; ball positions outside the field are ignored.
+A local ball estimate raises nearby cells. Starting with the third distinct local sighting in a series, each fresh sighting clears old priorities and the previous target, then raises the cells around the latest ball position. Successive sightings must be at most 200 ms and one metre apart. A missing or invalid estimate interrupts the series.
 After losing a locally observed ball during `Playing`, priorities grow over time, fastest around its last position.
 The half-distance of additional last-ball growth is `last_ball_initial_half_distance + last_ball_spread_speed * observation_age`, in metres.
 The additional growth adds one unit per `last_ball_extra_priority_rise_time` at the last position before the age weighting is applied.
