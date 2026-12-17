@@ -14,7 +14,7 @@ mod search_voronoi;
 pub use ball_observations::ball_position_in_field;
 pub use field_of_view::SearchOccluder;
 pub use search_selection::SearchArea;
-pub use search_voronoi::SearchVoronoiSelection;
+pub use search_voronoi::{SearchVoronoiCache, SearchVoronoiSelection};
 
 pub use types::heatmap::grid_dimensions;
 
@@ -31,6 +31,11 @@ impl Heatmap {
             map: Array2::zeros((length, width)),
             last_maximum_heatmap_position: None,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.fill(0.0);
+        self.clear_suggested_search_position();
     }
 
     /// Regrid by sampling the old map at new cell centres; retain the target's location.

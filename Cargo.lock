@@ -8999,6 +8999,7 @@ dependencies = [
  "linear_algebra",
  "ros-z",
  "search_heatmap",
+ "tokio",
  "types",
 ]
 
