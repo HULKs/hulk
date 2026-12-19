@@ -180,7 +180,7 @@ The panel observes one query plan: select the exact preferred image or latest im
 Replay selects the newest image at or before the timeline cursor, independently of overlay availability. The same plan attaches inputs against that image's acquisition time, including results published or logged later than the cursor. Partial responses can display the image while optional overlay indexes are still building.
 Each overlay prepares and draws independently. Empty detections are valid data; missing, invalid, or failed inputs suppress only the affected overlay. Late results can populate a still-displayed frame, but cannot paint on another frame.
 Image-topic, namespace, backend, or overlay-selection changes rebuild the plan observation. Compatible Live feeds remain shared, and overlay-only changes retain the image render cache.
-The Horizon overlay interpolates compatible camera matrices over brackets spanning at most 100 ms.
+The Horizon overlay uses the latest `head_to_left_camera_pixel` calibration whose source timestamp is at or before the exposure. It interpolates camera poses from `robot_kinematics` and ground transforms from `ground_to_robot` using their payload timestamps. Both brackets must span at most 100 ms.
 
 Live ingestion is independent of the UI frame rate. Shared histories are bounded by sample count and bytes; observations report when retention limits their coverage. Replay uses server-side indexes instead of accumulating panel histories. Image and overlay timestamp projections are developer-owned query declarations; legacy saved projection overrides are ignored. The Text panel always uses source time, as do other observations unless explicitly configured by code.
 

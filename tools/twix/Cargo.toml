@@ -9,6 +9,7 @@ homepage.workspace = true
 [dependencies]
 ball_filter = { workspace = true }
 behavior_node = { workspace = true }
+camera_lookup.workspace = true
 chrono = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
@@ -23,6 +24,7 @@ egui_tiles = { workspace = true }
 geometry = { workspace = true }
 hulk_widgets = { workspace = true }
 image = { workspace = true }
+kinematics = { workspace = true }
 linear_algebra = { workspace = true }
 log = { workspace = true }
 nalgebra = { workspace = true }
