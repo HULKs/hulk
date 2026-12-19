@@ -22,6 +22,13 @@ pub(super) fn tracked(spec: InputSpec) -> OverlayInput {
     }
 }
 
+pub(super) fn untracked(spec: InputSpec) -> OverlayInput {
+    OverlayInput {
+        spec,
+        tracked: false,
+    }
+}
+
 pub(super) fn samples(state: &State<Vec<Sample>>) -> Result<&[Sample]> {
     match state {
         State::Ready(samples) => Ok(samples),

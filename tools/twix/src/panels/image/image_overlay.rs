@@ -1,6 +1,8 @@
 use super::{
     inputs::OverlayInput,
-    overlays::{HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay},
+    overlays::{
+        HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay, ProjectedFieldLinesOverlay,
+    },
 };
 use crate::panels::sample::InputIdentity;
 use color_eyre::{Report, Result, eyre::eyre};
@@ -156,6 +158,11 @@ impl ImageOverlays {
             entry::<HorizonOverlay>("horizon", "Horizon", saved),
             entry::<ObjectDetectionOverlay>("object_detection", "Object Detection", saved),
             entry::<PoseDetectionOverlay>("pose_detection", "Pose Detection", saved),
+            entry::<ProjectedFieldLinesOverlay>(
+                "projected_field_lines",
+                "Projected Field Lines",
+                saved,
+            ),
         ])
     }
 
