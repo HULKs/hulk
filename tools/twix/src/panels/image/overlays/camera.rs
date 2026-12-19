@@ -3,18 +3,17 @@ use projection::{camera_matrix::CameraMatrix, horizon::Horizon};
 use ros_z::time::Time;
 use ros_z_debug::{SampleRecord, query::TemporalMatch};
 use std::sync::Arc;
-use types::time_wrapper::TimeWrapper;
 
-type CameraRecord = Arc<SampleRecord<TimeWrapper<CameraMatrix>>>;
+type CameraRecord = Arc<SampleRecord<CameraMatrix>>;
 
 pub(super) struct CameraSample {
     pub horizon: Option<Horizon>,
 }
 
 pub(super) fn interpolation_endpoints<T>(
-    samples: &TemporalMatch<Arc<SampleRecord<TimeWrapper<T>>>>,
+    samples: &TemporalMatch<Arc<SampleRecord<T>>>,
     time: Time,
-) -> (&TimeWrapper<T>, &TimeWrapper<T>, f32) {
+) -> (&T, &T, f32) {
     match samples {
         TemporalMatch::Exact(record) | TemporalMatch::Before(record) => {
             (&record.value, &record.value, 0.0)
@@ -41,7 +40,6 @@ pub(super) fn projected_camera_at(
     time: Time,
 ) -> Option<CameraSample> {
     let (a, b, fraction) = interpolation_endpoints(samples, time);
-    let (a, b) = (&a.inner, &b.inner);
     if a.intrinsics != b.intrinsics || a.image_size != b.image_size {
         return None;
     }
@@ -62,17 +60,7 @@ mod tests {
     use ros_z_debug::query::decode_record;
 
     fn record(value: CameraMatrix, nanos: i64) -> CameraRecord {
-        let value = TimeWrapper {
-            time: Time::from_nanos(100),
-            inner: value,
-        };
-        let sample = raw_sample(
-            "/camera",
-            nanos as u64,
-            nanos,
-            value.time.as_nanos(),
-            &value,
-        );
+        let sample = raw_sample("/camera", nanos as u64, nanos, nanos, &value);
         decode_record(&sample.record, &sample.topic).unwrap()
     }
 
@@ -91,8 +79,7 @@ mod tests {
         let bracket = TemporalMatch::Bracket { before, after };
         for (nanos, expected) in [(10, 2.0), (20, 4.0), (30, 6.0)] {
             let (a, b, fraction) = interpolation_endpoints(&bracket, Time::from_nanos(nanos));
-            let transform =
-                interpolate_transform(a.inner.robot_to_head, b.inner.robot_to_head, fraction);
+            let transform = interpolate_transform(a.robot_to_head, b.robot_to_head, fraction);
             assert_eq!(transform.inner.translation.x, expected);
             assert!(projected_camera_at(&bracket, Time::from_nanos(nanos)).is_some());
         }
