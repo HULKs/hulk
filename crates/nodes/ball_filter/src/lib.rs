@@ -1,18 +1,21 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
+use camera_lookup::ground_camera_at;
 use color_eyre::{Result, eyre::WrapErr};
 use filtering::multivariate_normal_distribution::MultivariateNormalDistribution;
-use linear_algebra::{IntoFramed, Isometry2, Pose2};
+use kinematics::robot_kinematics::RobotKinematics;
+use linear_algebra::{Isometry2, Isometry3, Pose2, Vector2};
 use linear_sum_assignment::{AssignmentSolver, Objective};
 use nalgebra::{Matrix2, Matrix4};
 use ndarray::Array2;
 use ros_z::qos::QosDurability;
 
-use coordinate_systems::{Ground, Odometry, Pixel};
+use coordinate_systems::{Ground, Head, LeftCameraPixel as Pixel, Odometry, Robot};
 use geometry::circle::Circle;
-use projection::{Projection, camera_matrix::CameraMatrix};
+use projection::CameraMatrix;
 use ros_z::{context::Context, prelude::*, time::Time};
 use ros_z_streams::CreateFutureMapBuilder;
+use ros2::sensor_msgs::camera_info::CameraInfo;
 use tokio::task::block_in_place;
 use types::{
     ball_percept::BallPercept,
@@ -21,6 +24,7 @@ use types::{
     object_detection::{Object, RobocupObjectLabel},
     odometry,
     parameters::BallFilterParameters,
+    time_wrapper::TimeWrapper,
 };
 
 pub use crate::{
@@ -55,9 +59,33 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .cache(1)
         .build()
         .await?;
-    let camera_matrix_cache = node
-        .subscriber::<CameraMatrix>("camera_matrix")
+    let head = node
+        .subscriber::<CameraMatrix<Head, Pixel>>("head_to_left_camera_pixel")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
         .cache(200)
+        .build()
+        .await?;
+    let camera_info = node
+        .subscriber::<CameraInfo>("inputs/camera_info")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
+        .cache(10)
+        .build()
+        .await?;
+    let kinematics = node
+        .subscriber::<RobotKinematics>("robot_kinematics")
+        .cache(200)
+        .build()
+        .await?;
+    let ground = node
+        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .cache(200)
+        .with_stamp(|w| w.time)
         .build()
         .await?;
     let mut future_map = node
@@ -113,6 +141,15 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         };
 
         let (output, projection_camera) = block_in_place(|| -> Result<_> {
+            let camera_at = |time| {
+                let (stamp, matrix) = ground_camera_at(&head, &kinematics, &ground, time)?;
+                if !camera_is_recent(time, stamp, parameters.maximum_camera_matrix_age) {
+                    return None;
+                }
+                let info = camera_info.get_before(time)?;
+                let size = linear_algebra::vector![info.width as f32, info.height as f32];
+                Some((matrix, size))
+            };
             let output_time = future_map_item
                 .persistent
                 .last_key_value()
@@ -138,21 +175,15 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 }
 
                 if let Some(detected_objects) = detected_objects {
-                    let timed_camera_matrix = camera_matrix_cache.get_nearest_with_stamp(time);
-                    let camera_matrix = timed_camera_matrix
-                        .as_ref()
-                        .filter(|(stamp, _)| {
-                            camera_is_recent(time, *stamp, parameters.maximum_camera_matrix_age)
-                        })
-                        .map(|(_, camera)| camera.as_ref());
-                    let Some(projected_balls) = project_detected_balls(
-                        Some(&detected_objects),
-                        camera_matrix,
-                        parameters,
-                        field_dimensions.ball_radius,
-                    ) else {
+                    let Some((camera_matrix, image_size)) = camera_at(time) else {
                         continue;
                     };
+                    let projected_balls = project_detected_balls(
+                        &detected_objects,
+                        &camera_matrix,
+                        parameters,
+                        field_dimensions.ball_radius,
+                    );
 
                     ball_percepts.extend_from_slice(&projected_balls);
 
@@ -161,7 +192,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                         &mut assignment_solver,
                         time,
                         &projected_balls,
-                        camera_matrix,
+                        (&camera_matrix, image_size),
                         parameters,
                         &field_dimensions,
                     )?;
@@ -184,13 +215,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 .as_ref()
                 .map(|hypothesis| hypothesis.position());
 
-            let projection_camera = projection_time.and_then(|time| {
-                camera_matrix_cache
-                    .get_nearest_with_stamp(time)
-                    .filter(|(stamp, _)| {
-                        camera_is_recent(time, *stamp, parameters.maximum_camera_matrix_age)
-                    })
-            });
+            let projection_camera = projection_time.and_then(camera_at);
             let hypothetical_ball_positions =
                 hypothetical_ball_positions(&ball_filter, parameters.validity_output_threshold);
 
@@ -217,7 +242,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         filtered_balls_in_image_pub
             .publish_if_subscribed(node.clock().now(), || async {
                 block_in_place(|| {
-                    let Some((_, camera)) = projection_camera else {
+                    let Some((camera, image_size)) = projection_camera else {
                         return vec![];
                     };
                     let output_balls: Vec<_> = ball_filter
@@ -228,7 +253,12 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                         })
                         .map(|hypothesis| hypothesis.position())
                         .collect();
-                    project_to_image(&output_balls, &camera, field_dimensions.ball_radius)
+                    project_to_image(
+                        &output_balls,
+                        &camera,
+                        image_size,
+                        field_dimensions.ball_radius,
+                    )
                 })
             })
             .await?;
@@ -282,7 +312,7 @@ fn advance_all_hypotheses(
     assignment_solver: &mut AssignmentSolver,
     time: Time,
     ball_percepts: &[BallPercept],
-    camera_matrix: Option<&CameraMatrix>,
+    (camera_matrix, image_size): (&CameraMatrix<Ground, Pixel>, Vector2<Pixel>),
     filter_parameters: &BallFilterParameters,
     field_dimensions: &FieldDimensions,
 ) -> Result<()> {
@@ -294,6 +324,7 @@ fn advance_all_hypotheses(
         decide_validity_decay_for_hypothesis(
             hypothesis,
             camera_matrix,
+            image_size,
             field_dimensions.ball_radius,
             filter_parameters,
         )
@@ -433,72 +464,68 @@ fn mahalanobis_matrix_of_hypotheses_and_percepts(
 }
 
 fn project_detected_balls(
-    detections: Option<&[Object<RobocupObjectLabel>]>,
-    camera_matrix: Option<&CameraMatrix>,
+    detections: &[Object<RobocupObjectLabel>],
+    camera_matrix: &CameraMatrix<Ground, Pixel>,
     parameters: &BallFilterParameters,
     ball_radius: f32,
-) -> Option<Vec<BallPercept>> {
-    let (Some(detections), Some(camera_matrix)) = (detections, camera_matrix) else {
-        return None;
-    };
-    Some(
-        detections
-            .iter()
-            .filter_map(|detection| {
-                if detection.label != RobocupObjectLabel::Ball {
-                    return None;
-                }
-                if detection.bounding_box.confidence < parameters.ball_confidence_threshold {
-                    return None;
-                }
+) -> Vec<BallPercept> {
+    detections
+        .iter()
+        .filter_map(|detection| {
+            if detection.label != RobocupObjectLabel::Ball {
+                return None;
+            }
+            if detection.bounding_box.confidence < parameters.ball_confidence_threshold {
+                return None;
+            }
 
-                let area = detection.bounding_box.area;
-                let position = camera_matrix
-                    .pixel_to_ground_with_z(area.center(), ball_radius)
-                    .ok()?;
+            let area = detection.bounding_box.area;
+            let center = area.center();
+            let (position, jacobian) = camera_matrix
+                .back_project_to_z_with_jacobian(center, ball_radius)
+                .ok()?;
 
-                let detected_ball_radius =
-                    (area.max.x() - area.min.x()).min(area.max.y() - area.min.y()) / 2.0;
+            let detected_ball_radius =
+                (area.max.x() - area.min.x()).min(area.max.y() - area.min.y()) / 2.0;
 
-                let circle = Circle {
-                    center: area.center(),
-                    radius: detected_ball_radius,
-                };
+            let pixel_variances = parameters
+                .noise
+                .detection_noise
+                .inner
+                .map(|x| (detected_ball_radius * x).powi(2));
+            if !pixel_variances.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return None;
+            }
+            let covariance =
+                jacobian * Matrix2::from_diagonal(&pixel_variances) * jacobian.transpose();
+            if !covariance.iter().all(|v| v.is_finite()) {
+                return None;
+            }
 
-                let projected_covariance = {
-                    let scaled_noise = parameters
-                        .noise
-                        .detection_noise
-                        .inner
-                        .map(|x| (detected_ball_radius * x).powi(2))
-                        .framed();
-                    camera_matrix
-                        .project_noise_to_ground(position, scaled_noise)
-                        .ok()?
-                };
-
-                Some(BallPercept {
-                    percept_in_ground: MultivariateNormalDistribution {
-                        mean: position.inner.coords,
-                        covariance: projected_covariance,
-                    },
-                    image_location: circle,
-                })
+            Some(BallPercept {
+                percept_in_ground: MultivariateNormalDistribution {
+                    mean: position.xy().inner.coords,
+                    covariance,
+                },
+                image_location: Circle::new(center, detected_ball_radius),
             })
-            .collect(),
-    )
+        })
+        .collect()
 }
 
 fn decide_validity_decay_for_hypothesis(
     hypothesis: &BallHypothesis,
-    camera_matrix: Option<&CameraMatrix>,
+    camera_matrix: &CameraMatrix<Ground, Pixel>,
+    image_size: Vector2<Pixel>,
     ball_radius: f32,
     configuration: &BallFilterParameters,
 ) -> f32 {
-    let is_ball_in_view = camera_matrix.is_some_and(|camera_matrix| {
-        let ball = hypothesis.position();
-        is_visible_to_camera(&ball, camera_matrix, ball_radius)
-    });
+    let is_ball_in_view = is_visible_to_camera(
+        &hypothesis.position(),
+        camera_matrix,
+        image_size,
+        ball_radius,
+    );
 
     match is_ball_in_view {
         true => configuration.visible_validity_exponential_decay_factor,
@@ -517,37 +544,36 @@ fn is_ball_within_field_range(
 
 fn project_to_image(
     filtered_balls: &[BallPosition<Ground>],
-    camera_matrix: &CameraMatrix,
+    camera_matrix: &CameraMatrix<Ground, Pixel>,
+    image_size: Vector2<Pixel>,
     ball_radius: f32,
 ) -> Vec<Circle<Pixel>> {
     filtered_balls
         .iter()
         .filter_map(|filtered_ball| {
-            let position_in_image = camera_matrix
-                .ground_with_z_to_pixel(filtered_ball.position, ball_radius)
+            let (center, radius) = camera_matrix
+                .project_sphere(
+                    filtered_ball.position.extend(ball_radius),
+                    ball_radius,
+                    image_size.y(),
+                )
                 .ok()?;
-            let radius = camera_matrix
-                .get_pixel_radius(ball_radius, position_in_image)
-                .ok()?;
-            Some(Circle {
-                center: position_in_image,
-                radius,
-            })
+            Some(Circle::new(center, radius))
         })
         .collect()
 }
 
 fn is_visible_to_camera(
     ball: &BallPosition<Ground>,
-    camera_matrix: &CameraMatrix,
+    camera_matrix: &CameraMatrix<Ground, Pixel>,
+    image_size: Vector2<Pixel>,
     ball_radius: f32,
 ) -> bool {
-    let position_in_image = match camera_matrix.ground_with_z_to_pixel(ball.position, ball_radius) {
-        Ok(position_in_image) => position_in_image,
-        Err(_) => return false,
+    let Ok(position_in_image) = camera_matrix.project(ball.position.extend(ball_radius)) else {
+        return false;
     };
-    (0.0..camera_matrix.image_size.x()).contains(&position_in_image.x())
-        && (0.0..camera_matrix.image_size.y()).contains(&position_in_image.y())
+    (0.0..image_size.x()).contains(&position_in_image.x())
+        && (0.0..image_size.y()).contains(&position_in_image.y())
 }
 
 #[cfg(test)]
@@ -583,29 +609,60 @@ mod tests {
     }
 
     #[test]
+    fn detection_covariance_uses_ball_center_height() {
+        let camera = CameraMatrix::new(
+            Isometry3::from_translation(linear_algebra::vector![0.0, 0.0, 1.0]),
+            projection::Pinhole::default(),
+        );
+        let mut parameters = BallFilterParameters::default();
+        parameters.noise.detection_noise = linear_algebra::vector![0.5, 1.0];
+        let detection = Object {
+            label: RobocupObjectLabel::Ball,
+            bounding_box: types::bounding_box::BoundingBox {
+                area: geometry::rectangle::Rectangle {
+                    min: point![0.0, 0.0],
+                    max: point![4.0, 4.0],
+                },
+                confidence: 1.0,
+            },
+        };
+
+        let percepts = project_detected_balls(&[detection], &camera, &parameters, 0.25);
+        // Unit focal lengths give 1.25 meters per pixel at the ball center.
+        assert_eq!(
+            percepts[0].percept_in_ground.covariance,
+            Matrix2::from_diagonal(&vector![1.0, 4.0]) * 1.25_f32.powi(2)
+        );
+    }
+
+    #[test]
     fn visibility_uses_camera_image_dimensions() {
-        let camera = CameraMatrix::from_normalized_focal_and_center(
+        let image_size = linear_algebra::vector![640.0, 544.0];
+        let intrinsic = projection::Pinhole::from_normalized(
             nalgebra::vector![0.5, 0.5],
             nalgebra::point![0.5, 0.5],
-            linear_algebra::vector![640.0, 544.0],
-            linear_algebra::Isometry3::identity(),
-            linear_algebra::Isometry3::identity(),
-            linear_algebra::Isometry3::from_translation(linear_algebra::vector![0.0, 0.0, 1.0]),
+            image_size,
         );
-        let position = camera
-            .pixel_to_ground_with_z(point![320.0, 520.0], 0.105)
-            .unwrap();
+        let matrix = CameraMatrix::new(
+            Isometry3::from_translation(linear_algebra::vector![0.0, 0.0, 1.0]),
+            intrinsic,
+        );
+        let position = matrix
+            .back_project_to_z(point![320.0, 520.0], 0.105)
+            .unwrap()
+            .xy();
         let ball = BallPosition {
             position,
             velocity: linear_algebra::Vector2::zeros(),
             last_seen: Time::zero(),
         };
-        assert!(is_visible_to_camera(&ball, &camera, 0.105));
-        let shorter_camera = CameraMatrix {
-            image_size: linear_algebra::vector![640.0, 480.0],
-            ..camera
-        };
-        assert!(!is_visible_to_camera(&ball, &shorter_camera, 0.105));
+        assert!(is_visible_to_camera(&ball, &matrix, image_size, 0.105));
+        assert!(!is_visible_to_camera(
+            &ball,
+            &matrix,
+            linear_algebra::vector![640.0, 480.0],
+            0.105
+        ));
     }
 
     #[test]

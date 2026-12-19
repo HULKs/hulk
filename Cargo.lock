@@ -719,10 +719,12 @@ dependencies = [
 name = "ball_filter"
 version = "0.1.0"
 dependencies = [
+ "camera_lookup",
  "color-eyre",
  "coordinate_systems",
  "filtering",
  "geometry",
+ "kinematics",
  "linear_algebra",
  "linear_sum_assignment",
  "nalgebra 0.34.2",
@@ -731,6 +733,7 @@ dependencies = [
  "projection",
  "ros-z",
  "ros-z-streams",
+ "ros2",
  "serde",
  "tokio",
  "types",
