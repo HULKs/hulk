@@ -1,17 +1,14 @@
-//! Overlay declarations and typed decoding. Temporal selection belongs to the
-//! shared query-plan evaluator, not to the renderer.
-use color_eyre::{Report, eyre::bail};
-use ros_z::{Message, time::Time};
+use std::sync::Arc;
+
+use color_eyre::{Result, eyre::bail};
+use ros_z::Message;
 use ros_z_debug::{
     SampleRecord,
     query::{
-        TemporalMatch, decode_record,
+        decode_record,
         plan::{InputSpec, Sample, State},
     },
 };
-use std::sync::Arc;
-
-use crate::panels::sample::InputIdentity;
 
 pub(super) struct OverlayInput {
     pub spec: InputSpec,
@@ -25,122 +22,54 @@ pub(super) fn tracked(spec: InputSpec) -> OverlayInput {
     }
 }
 
-pub(super) fn untracked(spec: InputSpec) -> OverlayInput {
-    OverlayInput {
-        spec,
-        tracked: false,
+pub(super) fn samples(state: &State<Vec<Sample>>) -> Result<&[Sample]> {
+    match state {
+        State::Ready(samples) => Ok(samples),
+        State::Failed(error) => bail!("{error}"),
+        State::Pending => Ok(&[]),
     }
 }
 
-#[derive(Default)]
-pub(super) struct OverlayInputs {
-    states: Vec<State<Vec<Sample>>>,
-    errors: Vec<String>,
-}
-
-impl OverlayInputs {
-    pub fn update(&mut self, inputs: &[State<Vec<Sample>>]) -> bool {
-        let same = InputIdentity::new(&self.states).matches(inputs);
-        if !same {
-            inputs.clone_into(&mut self.states);
-        }
-        !same
-    }
-
-    pub fn clear(&mut self) {
-        self.states.clear();
-        self.errors.clear();
-    }
-
-    pub fn begin_prepare(&mut self) {
-        self.errors.clear();
-    }
-
-    pub fn errors(&self) -> impl Iterator<Item = &str> {
-        self.errors
-            .iter()
-            .map(String::as_str)
-            .chain(self.states.iter().filter_map(|state| match state {
-                State::Failed(error) => Some(error.as_str()),
-                _ => None,
-            }))
-    }
-
-    pub fn decode<T: Message>(
-        &mut self,
-        slot: usize,
-        time: Time,
-    ) -> Result<Option<TemporalMatch<Arc<SampleRecord<T>>>>, Report> {
-        let result = (|| {
-            let Some(state) = self.states.get(slot) else {
-                return Ok(None);
-            };
-            let records = match state {
-                State::Pending => return Ok(None),
-                State::Failed(error) => bail!(error.clone()),
-                State::Ready(records) => records,
-            };
-            Ok(match records.as_slice() {
-                [] => None,
-                [one] => {
-                    let sample = decode_record(&one.record, &one.topic)?;
-                    Some(if one.record.time == time {
-                        TemporalMatch::Exact(sample)
-                    } else {
-                        TemporalMatch::Before(sample)
-                    })
-                }
-                [before, after] => Some(TemporalMatch::Bracket {
-                    before: decode_record(&before.record, &before.topic)?,
-                    after: decode_record(&after.record, &after.topic)?,
-                }),
-                _ => bail!("overlay expected a single match or bracket"),
-            })
-        })();
-        if let Err(error) = &result {
-            self.errors.push(format!("{error:#}"));
-        }
-        result
+pub(super) fn single<T: Message>(
+    state: &State<Vec<Sample>>,
+) -> Result<Option<Arc<SampleRecord<T>>>> {
+    match samples(state)? {
+        [] => Ok(None),
+        [sample] => Ok(Some(decode_record(&sample.record, &sample.topic)?)),
+        _ => bail!("expected a single overlay sample"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::tests::raw_sample, *};
+    use crate::panels::sample::{InputIdentity, SampleIdentity};
 
     #[test]
-    fn optional_decode_errors_remain_visible_and_identity_changes_invalidate_inputs() {
+    fn decode_errors_remain_visible_and_publication_changes_identity() {
         let sample = raw_sample("/input", 1, 10, 20, &7u64);
-        let mut inputs = OverlayInputs::default();
-        assert!(inputs.update(&[State::Ready(vec![sample.clone()])]));
-        assert!(!inputs.update(&[State::Ready(vec![sample.clone()])]));
-        assert!(
-            inputs
-                .decode::<u32>(0, Time::from_nanos(10))
-                .ok()
-                .flatten()
-                .is_none()
-        );
-        assert!(
-            inputs
-                .errors()
-                .any(|error| error.contains("schema does not match"))
-        );
-        assert_eq!(
-            inputs
-                .decode::<u64>(0, Time::from_nanos(10))
-                .unwrap()
-                .unwrap()
-                .last()
-                .value,
-            7
-        );
+        assert!(single::<u32>(&State::Ready(vec![sample.clone()])).is_err());
         let mut changed = sample.clone();
         Arc::make_mut(&mut changed.record).publication = Some(([2; 16], 1));
-        assert!(inputs.update(&[State::Ready(vec![changed])]));
-        assert!(inputs.update(&[State::Failed("unavailable".into())]));
-        assert!(inputs.errors().any(|error| error == "unavailable"));
-        inputs.clear();
-        assert!(inputs.errors().next().is_none());
+        assert!(!SampleIdentity::from(&sample).matches(&changed));
+        let inputs = [
+            State::Pending,
+            State::Ready(vec![sample]),
+            State::Failed("first".into()),
+        ];
+        let cached = InputIdentity::new(&inputs);
+        assert!(cached.matches(&inputs));
+        for (slot, update) in [
+            State::Ready(vec![]),
+            State::Ready(vec![changed]),
+            State::Failed("second".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut updated = inputs.clone();
+            updated[slot] = update;
+            assert!(!cached.matches(&updated));
+        }
     }
 }

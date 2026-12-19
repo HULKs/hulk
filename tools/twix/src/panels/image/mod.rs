@@ -52,7 +52,6 @@ struct Binding {
     generation: u64,
     follow: bool,
     nv12: bool,
-    overlays: u64,
 }
 
 struct ObservedImage {
@@ -88,14 +87,13 @@ impl ImagePanel {
                 .position()
                 .cursor
                 == Cursor::Live,
-            overlays: self.overlays.revision,
         }
     }
 
     fn recreate(&mut self, context: &impl ObservationContext) {
         let result = (|| -> Result<Option<ObservedImage>, Report> {
             if self.topic.is_empty() {
-                self.overlays.clear();
+                self.overlays.update(None);
                 return Ok(None);
             }
             let binding = self.binding(context);
@@ -111,8 +109,13 @@ impl ImagePanel {
                     TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?
                 },
             ));
-            let (inputs, preferences) =
-                self.overlays.declarations(&binding.namespace, supported)?;
+            let inputs = self.overlays.inputs(supported.then_some(&identity));
+            let preferences: Vec<_> = inputs
+                .iter()
+                .filter(|input| input.tracked)
+                .map(|input| input.spec.source.clone())
+                .collect();
+            let inputs = inputs.into_iter().map(|input| input.spec);
             let primary = if binding.follow && !preferences.is_empty() {
                 let time = plan::available(
                     preferences
@@ -171,12 +174,12 @@ impl ImagePanel {
                     .render_cache
                     .refresh(&context.egui_context(), &frame.primary)
                 {
-                    self.overlays.prepare(&frame);
+                    self.overlays.update(Some(&frame));
                 }
             }
             State::Ready(None) => {
                 observed.render_cache = RenderedImageCache::default();
-                self.overlays.clear();
+                self.overlays.update(None);
             }
             State::Failed(error) => observed.render_cache.error = Some(ImageError::Query(error)),
             State::Pending => {}
@@ -238,7 +241,9 @@ impl Panel for ImagePanel {
             if response.changed() {
                 self.topic = self.topic_editor.trim().to_string();
             }
-            self.overlays.ui(ui);
+            if self.overlays.ui(ui) {
+                self.recreate(&context);
+            }
             self.refresh(&context);
             if let Ok(Some(observed)) = &self.observation
                 && let Some(DisplayedImage { sample, .. }) = &observed.render_cache.displayed
