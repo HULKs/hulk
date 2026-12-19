@@ -175,8 +175,14 @@ impl Projection for camera_matrix::CameraMatrix {
     }
 }
 
+mod typed_camera_matrix;
+mod typed_camera_projection;
+mod typed_horizon;
 mod typed_intrinsic;
 use coordinate_systems::{LeftCamera, LeftCameraPixel};
+pub use typed_camera_matrix::CameraMatrix;
+pub use typed_camera_projection::InverseCameraProjection;
+pub use typed_horizon::Horizon;
 pub use typed_intrinsic::{IntrinsicModel, Pinhole};
 
 /// Associates image coordinates with the optical frame they are measured in.
