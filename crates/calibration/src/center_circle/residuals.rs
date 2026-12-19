@@ -1,7 +1,6 @@
 use coordinate_systems::Ground;
 use linear_algebra::Point2;
 use projection::Error as ProjectionError;
-use projection::Projection;
 use types::field_dimensions::FieldDimensions;
 
 use crate::{

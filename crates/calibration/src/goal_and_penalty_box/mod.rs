@@ -5,54 +5,57 @@ pub use lines::{LineType, Measurement, Residuals};
 #[cfg(test)]
 mod tests {
     use approx::assert_relative_eq;
-    use coordinate_systems::Pixel;
-    use geometry::line_segment::LineSegment;
+    use coordinate_systems::{Ground, LeftCameraPixel};
     use levenberg_marquardt::LevenbergMarquardt;
-    use linear_algebra::{Isometry2, Isometry3, Vector2, point, vector};
-    use projection::camera_matrix::CameraMatrix;
-    use types::field_dimensions::FieldDimensions;
+    use linear_algebra::{Isometry2, Isometry3, Rotation3, point, vector};
+    use projection::{CameraMatrix, Pinhole};
+    use types::field_dimensions::{FieldDimensions, Half};
 
     use crate::{corrections::Corrections, problem::CalibrationProblem};
 
     use super::{LineType, Measurement, Residuals};
 
-    fn from_normalized_focal_and_center_short(
-        focal_length: nalgebra::Vector2<f32>,
-        optical_center: nalgebra::Point2<f32>,
-        image_size: Vector2<Pixel>,
-    ) -> CameraMatrix {
-        CameraMatrix::from_normalized_focal_and_center(
-            focal_length,
-            optical_center,
-            image_size,
-            Isometry3::identity(),
-            Isometry3::identity(),
-            Isometry3::from_translation(vector![0.0, 0.0, 1.0]),
-        )
-    }
-
     #[test]
-    pub fn does_not_optimize_when_optimal() {
-        let camera_matrix = from_normalized_focal_and_center_short(
-            nalgebra::vector![1.0, 1.0],
-            nalgebra::point![0.5, 0.5],
-            vector![640.0, 480.0],
+    fn recovers_camera_rotation() -> Result<(), projection::Error> {
+        let camera_matrix = CameraMatrix::<Ground, LeftCameraPixel>::new(
+            Isometry3::from_translation(vector![-3.0, 0.0, 5.0]),
+            Pinhole::new(nalgebra::vector![400.0, 400.0], point![320.0, 240.0]),
         );
-        let corrections = Corrections::default();
-
+        let rotation = Rotation3::from_euler_angles(0.03, -0.02, 0.04);
+        let observed = CameraMatrix::<Ground, LeftCameraPixel>::new(
+            rotation * camera_matrix.extrinsic,
+            camera_matrix.intrinsic,
+        );
         let field_to_ground = Isometry2::identity();
-
-        let measurement = Measurement {
-            line_type: LineType::Goal,
-            line_segment: LineSegment::new(point![3200.0, 1680.0], point![3200.0, -1200.0]),
-            camera_matrix,
-            field_to_ground,
-        };
-
         let field_dimensions = FieldDimensions::SPL_2025;
-        let problem =
-            CalibrationProblem::<Residuals>::new(corrections, vec![measurement], field_dimensions);
-        let (result, _report) = LevenbergMarquardt::new().minimize(problem);
-        assert_relative_eq!(result.get_corrections(), corrections);
+        let mut measurements = Vec::new();
+        for line_type in [
+            LineType::Goal,
+            LineType::LeftGoalArea,
+            LineType::RightGoalArea,
+        ] {
+            let line_segment = line_type
+                .line_segment(&field_dimensions, Half::Opponent)
+                .try_map(|point| observed.ground_to_pixel(field_to_ground * point))?;
+            measurements.push(Measurement {
+                line_type,
+                line_segment,
+                camera_matrix,
+                field_to_ground,
+            });
+        }
+        let problem = CalibrationProblem::<Residuals>::new(
+            Corrections::default(),
+            measurements,
+            field_dimensions,
+        );
+        let (result, report) = LevenbergMarquardt::new().minimize(problem);
+        assert!(report.termination.was_successful(), "{report:?}");
+        assert_relative_eq!(
+            result.get_corrections().correction_in_camera,
+            rotation.inner.to_rotation_matrix(),
+            epsilon = 1e-4
+        );
+        Ok(())
     }
 }
