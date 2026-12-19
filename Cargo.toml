@@ -205,6 +205,7 @@ ndarray = { version = "0.16.1", features = ["serde"] }
 nix = { version = "0.31.3", features = ["sched"] }
 notify = "8"
 nucleo-matcher = "0.3.1"
+num-dual = "0.13.6"
 num-traits = "0.2"
 obstacle_filter = { path = "crates/nodes/obstacle_filter" }
 odometer_bridge = { path = "crates/nodes/odometer_bridge" }

@@ -6819,6 +6819,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-dual"
+version = "0.13.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf1a798053cf80ae959272b98688f2afb18ddef5b651a5964d41c4e2b4031c32"
+dependencies = [
+ "approx",
+ "nalgebra 0.34.2",
+ "num-traits",
+ "simba 0.9.1",
+]
+
+[[package]]
 name = "num-integer"
 version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8045,6 +8057,7 @@ dependencies = [
  "kinematics",
  "linear_algebra",
  "nalgebra 0.34.2",
+ "num-dual",
  "ros-z",
  "ros2",
  "serde",
