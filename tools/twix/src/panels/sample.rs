@@ -1,5 +1,23 @@
-use ros_z::{TypeInfo, time::Time};
-use ros_z_debug::query::plan::{Sample, State};
+use color_eyre::Result;
+use ros_z::{Message, TypeInfo, time::Time};
+use ros_z_debug::query::{
+    TimeEncoding, TimeProjection,
+    plan::{InputSpec, Sample, Selection, State, TopicSource},
+};
+
+pub(super) fn source<T: Message>(topic: &str, projection: TimeProjection) -> TopicSource {
+    let mut source = TopicSource::new(topic, projection);
+    source.expected_type = Some(T::type_info());
+    source
+}
+
+pub(super) fn timed_input<T: Message>(topic: &str, selection: Selection) -> Result<InputSpec> {
+    let time = TimeProjection::field(".time", TimeEncoding::RosZTime)?;
+    Ok(InputSpec {
+        source: source::<T>(topic, time).into(),
+        selection,
+    })
+}
 
 /// Cache only metadata; compare incoming samples without copying their topic.
 pub(super) struct SampleIdentity {
