@@ -118,10 +118,14 @@ impl<T> CacheInner<T> {
     }
 
     pub fn get_before(&self, t: Time) -> Option<Arc<T>> {
+        self.get_before_with_stamp(t).map(|(_, value)| value)
+    }
+
+    pub fn get_before_with_stamp(&self, t: Time) -> Option<(Time, Arc<T>)> {
         self.entries
             .range(..=t)
             .next_back()
-            .and_then(|(_, bucket)| bucket.back().map(Arc::clone))
+            .and_then(|(stamp, bucket)| bucket.back().map(|value| (*stamp, Arc::clone(value))))
     }
 
     pub fn get_exact(&self, t: Time) -> Option<Arc<T>> {
@@ -131,28 +135,19 @@ impl<T> CacheInner<T> {
     }
 
     pub fn get_after(&self, t: Time) -> Option<Arc<T>> {
+        self.get_after_with_stamp(t).map(|(_, value)| value)
+    }
+
+    pub fn get_after_with_stamp(&self, t: Time) -> Option<(Time, Arc<T>)> {
         self.entries
             .range(t..)
             .next()
-            .and_then(|(_, bucket)| bucket.front().map(Arc::clone))
+            .and_then(|(stamp, bucket)| bucket.front().map(|value| (*stamp, Arc::clone(value))))
     }
 
     pub fn get_nearest_with_stamp(&self, t: Time) -> Option<(Time, Arc<T>)> {
-        if self.entries.is_empty() {
-            return None;
-        }
-
-        let before = self
-            .entries
-            .range(..=t)
-            .next_back()
-            .and_then(|(k, bucket)| bucket.back().map(|v| (*k, Arc::clone(v))));
-        let after = self
-            .entries
-            .range(t..)
-            .next()
-            .and_then(|(k, bucket)| bucket.front().map(|v| (*k, Arc::clone(v))));
-
+        let before = self.get_before_with_stamp(t);
+        let after = self.get_after_with_stamp(t);
         match (before, after) {
             (None, Some((k, v))) => Some((k, v)),
             (Some((k, v)), None) => Some((k, v)),
@@ -286,6 +281,14 @@ impl<T> Cache<T> {
         inner.get_before(t)
     }
 
+    /// Like [`Self::get_before`], including the selected cache timestamp.
+    pub fn get_before_with_stamp<TStamp>(&self, t: TStamp) -> Option<(Time, Arc<T>)>
+    where
+        TStamp: Into<Time>,
+    {
+        self.inner.read().get_before_with_stamp(t.into())
+    }
+
     /// The earliest message with timestamp ≥ `t`, or `None` if the cache is
     /// empty or all messages are strictly before `t`.
     ///
@@ -304,6 +307,14 @@ impl<T> Cache<T> {
         let t = t.into();
         let inner = self.inner.read();
         inner.get_after(t)
+    }
+
+    /// Like [`Self::get_after`], including the selected cache timestamp.
+    pub fn get_after_with_stamp<TStamp>(&self, t: TStamp) -> Option<(Time, Arc<T>)>
+    where
+        TStamp: Into<Time>,
+    {
+        self.inner.read().get_after_with_stamp(t.into())
     }
 
     /// The message whose timestamp is nearest to `t` (either side).
@@ -612,6 +623,29 @@ mod tests {
         assert_eq!(nearest_stamp, stamp);
         assert_eq!(*nearest_value, "second");
         assert_eq!(*inner.get_after(Time::from_nanos(1_500)).unwrap(), "third");
+    }
+
+    #[test]
+    fn stamped_lookups_keep_the_bracketing_sample_times() {
+        let mut inner = CacheInner::new(3);
+        let early = Time::from_nanos(10);
+        let late = Time::from_nanos(30);
+        let query = Time::from_nanos(25);
+        inner.insert(early, 1);
+        inner.insert(early, 2);
+        inner.insert(late, 3);
+
+        assert_eq!(
+            inner.get_before_with_stamp(query),
+            Some((early, Arc::new(2)))
+        );
+        assert_eq!(inner.get_after_with_stamp(query), Some((late, Arc::new(3))));
+        assert_eq!(
+            inner.get_after_with_stamp(early),
+            Some((early, Arc::new(1)))
+        );
+        assert!(inner.get_before_with_stamp(Time::from_nanos(5)).is_none());
+        assert!(inner.get_after_with_stamp(Time::from_nanos(40)).is_none());
     }
 
     #[test]
