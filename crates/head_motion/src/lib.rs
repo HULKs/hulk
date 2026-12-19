@@ -1,9 +1,9 @@
 use booster::MotorState;
 use color_eyre::Result;
-use coordinate_systems::{Ground, Robot};
+use coordinate_systems::{Ground, Head, LeftCameraPixel, Robot};
 use kinematics::joints::head::HeadJoints;
-use linear_algebra::Isometry3;
-use projection::camera_matrix::CameraMatrix;
+use linear_algebra::{Isometry3, Vector2};
+use projection::CameraMatrix;
 use ros_z::time::Time;
 use types::{
     field_dimensions::GlobalFieldSide, joint_limits::JointLimits, motion_command::HeadMotion,
@@ -27,7 +27,8 @@ pub use parameters::Parameters;
 
 pub struct HeadMotionInputs<'a> {
     pub field_width: Option<f32>,
-    pub camera_matrix: Option<&'a CameraMatrix>,
+    pub head_to_left_camera_pixel: Option<&'a CameraMatrix<Head, LeftCameraPixel>>,
+    pub image_size: Option<Vector2<LeftCameraPixel>>,
     pub ground_to_robot: Option<&'a TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
     pub global_field_side: Option<GlobalFieldSide>,
 }
@@ -73,10 +74,12 @@ impl HeadMotionState {
                     && now.duration_since(ground.time) <= parameters.maximum_ground_pose_age
             })
             .and_then(|ground| ground.inner)
-            .zip(inputs.camera_matrix)
-            .map(|(ground_to_robot, camera_matrix)| LookAtGeometry {
-                camera_matrix: camera_matrix.clone(),
-                ground_to_robot,
+            .and_then(|ground_to_robot| {
+                Some(LookAtGeometry {
+                    head_to_left_camera_pixel: inputs.head_to_left_camera_pixel?,
+                    image_size: inputs.image_size?,
+                    ground_to_robot,
+                })
             });
         let inputs = HeadInputs {
             parameters,
