@@ -68,6 +68,16 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
 
+    // Keep publishing the legacy topics until all consumers compose their own poses.
+    let head_pub = node
+        .publisher::<projection::CameraMatrix<coordinate_systems::Head, coordinate_systems::LeftCameraPixel>>("head_to_left_camera_pixel")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let mut published = None;
     loop {
         let parameters_snapshot = parameters.snapshot();
         let parameters = parameters_snapshot.typed();
@@ -77,6 +87,18 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let Some(camera_info) = camera_info_cache.get_latest() else {
             continue;
         };
+        let Ok(intrinsic) = projection::Pinhole::try_from(camera_info.as_ref()) else {
+            continue;
+        };
+        let (_, correction) = camera_corrections(parameters);
+        let head = projection::CameraMatrix::new(
+            correction * head_to_camera(parameters.camera_to_head_pitch.to_radians()),
+            intrinsic,
+        );
+        if published != Some(head) {
+            head_pub.publish(time_stamp, &head).await?;
+            published = Some(head);
+        }
         let ground = robot_to_ground_cache
             .get_nearest(time_stamp)
             .filter(|ground| {
