@@ -10,19 +10,20 @@ use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Ui};
 use hulk_widgets::CompletionEdit;
 use image::RgbImage;
 use image_overlay::ImageOverlays;
-
+use inputs::OverlayInput;
 use linear_algebra::{point, vector};
 use ros_z::{Message, message::WireDecoder, time::Time};
 use ros_z_debug::{
     TargetIdentity, TopicReference,
     query::{
-        Cursor, CursorHandle, CursorPosition, TimeEncoding, TimeProjection, TypedPlanObservation,
-        plan::{self, Frame, Sample, Source, State, TopicSource},
+        Connection, Cursor, CursorHandle, CursorPosition, TimeEncoding, TimeProjection,
+        TypedPlanObservation,
+        plan::{self, Frame, Sample, Selection, Source, State, TopicSource},
     },
 };
 use ros2::sensor_msgs::image::Image as RosImage;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{num::NonZeroUsize, time::Instant};
 use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
@@ -34,7 +35,7 @@ mod inputs;
 mod overlays;
 mod playback;
 use crate::panels::sample::SampleIdentity;
-use playback::Replay;
+use playback::{LiveClock, Replay};
 
 pub const DEFAULT_IMAGE_TOPIC: &str = "inputs/left_image";
 
@@ -93,8 +94,101 @@ struct ObservedImage {
 }
 
 enum Playback {
-    Live,
+    Live(LiveImage),
     Replay(Replay),
+}
+
+struct LiveImage {
+    latest: TypedPlanObservation<Option<Time>>,
+    watermark: Option<TypedPlanObservation<Option<Time>>>,
+    next: TypedPlanObservation<Vec<Frame>>,
+    clock: LiveClock,
+}
+
+impl LiveImage {
+    fn new(
+        connection: &Connection,
+        cursor: &CursorHandle,
+        images: &Source,
+        inputs: &[OverlayInput],
+    ) -> Result<Self, Report> {
+        let times: Vec<_> = inputs
+            .iter()
+            .filter(|input| input.tracked)
+            .map(|input| input.spec.source.latest(plan::cursor()).effective_time())
+            .collect();
+        let watermark = if times.is_empty() {
+            None
+        } else {
+            Some(
+                plan::available(times)
+                    .min()
+                    .observe(connection.backend.clone(), connection.cursor.clone())?,
+            )
+        };
+        Ok(Self {
+            watermark,
+            latest: images
+                .latest(plan::cursor())
+                .effective_time()
+                .observe(connection.backend.clone(), connection.cursor.clone())?,
+            next: images
+                .select(
+                    Selection::After {
+                        count: NonZeroUsize::MIN,
+                    },
+                    plan::cursor(),
+                )
+                .attach(inputs.iter().map(|input| input.spec.clone()))
+                .observe(connection.backend.clone(), cursor.clone())?,
+            clock: LiveClock::default(),
+        })
+    }
+
+    fn watermark(&self) -> Option<Time> {
+        match self.watermark.as_ref()?.snapshot().state {
+            State::Ready(time) => time,
+            _ => None,
+        }
+    }
+
+    fn select(
+        &mut self,
+        now: Instant,
+        cursor: &CursorHandle,
+        observation: &TypedPlanObservation<Option<Frame>>,
+    ) -> State<Option<Frame>> {
+        let latest = match self.latest.snapshot().state {
+            State::Ready(Some(time)) => time,
+            State::Ready(None) => {
+                self.clock = LiveClock::default();
+                return State::Ready(None);
+            }
+            State::Failed(error) => return State::Failed(error),
+            State::Pending => return State::Pending,
+        };
+        let watermark = self.watermark();
+        let time = self.clock.advance(now, latest, watermark);
+        cursor.advance(time);
+        let floor = latest.saturating_sub(playback::MAX_LAG);
+        match observation.snapshot().state {
+            State::Ready(None) => {}
+            State::Ready(Some(frame)) if frame.primary.record.time < floor => {}
+            state => return state,
+        }
+        // No frame in [floor, cursor]: the next frame is the earliest within budget.
+        match self.next.snapshot().state {
+            State::Ready(mut frames) => {
+                let next = frames.pop().filter(|f| f.primary.record.time <= latest);
+                if let Some(frame) = &next {
+                    self.clock.skip_to(now, frame.primary.record.time);
+                }
+                State::Ready(next)
+            }
+            State::Pending => State::Pending,
+            State::Failed(error) => State::Failed(error),
+        }
+    }
 }
 
 impl ObservedImage {
@@ -106,7 +200,7 @@ impl ObservedImage {
     ) -> State<Option<Frame>> {
         let cursor = &self.cursor;
         match &mut self.playback {
-            Playback::Live => self.observation.snapshot().state,
+            Playback::Live(live) => live.select(now, cursor, &self.observation),
             Playback::Replay(replay) => {
                 replay.select(cursor, position, now, &self.render_cache, context, || {
                     let snapshot = self.observation.snapshot();
@@ -146,7 +240,7 @@ impl ImagePanel {
             .filter(|old| old.binding == binding);
         if !overlays_changed
             && let Some(old) = &previous
-            && matches!(old.playback, Playback::Live) == (position.cursor == Cursor::Live)
+            && matches!(old.playback, Playback::Live(_)) == (position.cursor == Cursor::Live)
         {
             return Ok(());
         }
@@ -157,29 +251,25 @@ impl ImagePanel {
         let _runtime = context.backend().runtime_handle().enter();
         let inputs = self.overlays.inputs(supported.then_some(&binding.target));
         let cursor = CursorHandle::new(position.cursor);
-        let playback = match position.cursor {
-            Cursor::Live => Playback::Live,
+        let mut playback = match position.cursor {
+            Cursor::Live => Playback::Live(LiveImage::new(&connection, &cursor, &images, &inputs)?),
             Cursor::At(_) => Playback::Replay(Replay::default()),
         };
-        let preferences: Vec<_> = inputs
-            .iter()
-            .filter(|input| input.tracked)
-            .map(|input| input.spec.source.latest(plan::cursor()).effective_time())
-            .collect();
-        let latest = images.latest(plan::cursor());
-        let primary = if matches!(playback, Playback::Live) && !preferences.is_empty() {
-            images
-                .exact(plan::available(preferences).min())
-                .or_else(latest)
-        } else {
-            latest
-        };
-        let observation = primary
+        let observation = images
+            .latest(plan::cursor())
             .attach(inputs.into_iter().map(|input| input.spec))
             .observe(connection.backend, cursor.clone())?;
-        let repaint = observation.raw().repaint_on_updates(context);
+        let repaint = match &playback {
+            // Live ticks every 20 ms, so paced playback continues after input stops.
+            Playback::Live(live) => live.latest.raw(),
+            Playback::Replay(_) => observation.raw(),
+        }
+        .repaint_on_updates(context);
         // Keep shared Live feeds leased until their replacement is observing them.
         let render_cache = if let Some(old) = previous {
+            if let (Playback::Live(new), Playback::Live(old)) = (&mut playback, &mut old.playback) {
+                new.clock = std::mem::take(&mut old.clock);
+            }
             std::mem::take(&mut old.render_cache)
         } else {
             self.overlays.update(None);
@@ -466,70 +556,95 @@ mod tests {
     use crate::backend::RobotBackend;
     pub(super) use crate::panels::tests::raw_sample;
     use eframe::egui::Color32;
-    use ros_z::time::Time;
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU64, Ordering},
-        },
-        time::Duration,
-    };
+    use ros_z::pubsub::Publisher;
+    use std::{sync::Arc, time::Duration};
     use tokio::runtime::Handle;
-    use types::{
-        object_detection::{Object, RobocupObjectLabel},
-        time_wrapper::TimeWrapper,
-    };
-    use uuid::Uuid;
+    use types::object_detection::{Object, RobocupObjectLabel};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn nv12_image_uses_publication_source_time() {
-        let namespace = format!("/nv12_{}", Uuid::new_v4().simple());
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(TIMEOUT, async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn observed(panel: &ImagePanel) -> &ObservedImage {
+        panel.observation.as_ref().unwrap().as_ref().unwrap()
+    }
+
+    async fn image_context(
+        value: Option<&Value>,
+    ) -> (PanelCreationContext<'_>, Publisher<Nv12Image>) {
+        let namespace = format!("/plan_image_{}", uuid::Uuid::new_v4().simple());
         let backend = Arc::new(
             RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
                 .await
                 .unwrap(),
         );
+        let image_topic = format!("{namespace}/{DEFAULT_IMAGE_TOPIC}");
         let images = backend
             .node()
-            .publisher::<Nv12Image>(&format!("{namespace}/{DEFAULT_IMAGE_TOPIC}"))
+            .publisher::<Nv12Image>(&image_topic)
             .build()
             .await
             .unwrap();
+        // The panel chooses its timestamp projection from the catalog at creation.
+        let mut catalog = backend.topics().subscribe_updates();
+        tokio::time::timeout(
+            TIMEOUT,
+            catalog.wait_for(|snapshot| {
+                snapshot.topics.iter().any(|topic| {
+                    topic.name == image_topic && topic.type_info.name == Nv12Image::type_name()
+                })
+            }),
+        )
+        .await
+        .expect("NV12 image topic was not discovered")
+        .unwrap();
         let context = PanelCreationContext {
             backend,
-            value: None,
+            value,
             egui_context: Context::default(),
         };
-        let mut panel = ImagePanel::new(PanelCreationContext {
-            backend: context.backend.clone(),
-            value: None,
-            egui_context: context.egui_context.clone(),
-        });
-        let image = Nv12Image {
+        (context, images)
+    }
+
+    fn black_image(frame_identifier: u32) -> Nv12Image {
+        Nv12Image {
             width: 2,
             height: 2,
-            frame_identifier: 42,
+            frame_identifier,
             data: vec![16, 16, 16, 16, 128, 128],
-        };
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nv12_image_uses_publication_source_time() {
+        let (context, images) = image_context(None).await;
+        let panel = ImagePanel::new(context.clone());
+        assert!(images.wait_for_subscribers(1, TIMEOUT).await);
         let capture_time = Time::from_nanos(10);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                images.publish(capture_time, &image).await.unwrap();
-                panel.refresh(&context, Instant::now(), false);
-                let observed = panel.observation.as_ref().unwrap().as_ref().unwrap();
-                if let State::Ready(Some(frame)) = observed.observation.snapshot().state {
-                    assert_eq!(frame.primary.record.time, capture_time);
-                    assert_eq!(
-                        decode_color_image(&frame.primary).unwrap().pixels,
-                        [Color32::BLACK; 4]
-                    );
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        images
+            .publish(capture_time, &black_image(42))
+            .await
+            .unwrap();
+        wait_until(|| {
+            let State::Ready(Some(frame)) = observed(&panel).observation.snapshot().state else {
+                return false;
+            };
+            assert_eq!(frame.primary.record.time, capture_time);
+            assert_eq!(
+                decode_color_image(&frame.primary).unwrap().pixels,
+                [Color32::BLACK; 4]
+            );
+            true
         })
-        .await
-        .unwrap();
+        .await;
     }
 
     #[test]
@@ -578,230 +693,69 @@ mod tests {
         assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
     }
 
-    fn image(time: u64, pixel: [u8; 3]) -> RosImage {
-        let mut image = RosImage {
-            width: 1,
-            height: 1,
-            step: 3,
-            encoding: "rgb8".into(),
-            data: pixel.to_vec(),
-            ..Default::default()
-        };
-        image.header.stamp = Time::from_nanos(time as i64).to_wallclock().into();
-        image
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn legacy_detection_schema_does_not_hold_back_live_images() {
-        let namespace = format!("/wrong_overlay_{}", Uuid::new_v4().simple());
-        let backend = Arc::new(
-            RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
-                .await
-                .unwrap(),
-        );
-        let node = backend.node();
-        let images = node
-            .publisher::<RosImage>(&format!("{namespace}/{DEFAULT_IMAGE_TOPIC}"))
-            .build()
-            .await
-            .unwrap();
-        let objects = node
-            .publisher::<TimeWrapper<Vec<Object<RobocupObjectLabel>>>>(&format!(
-                "{namespace}/detected_objects"
-            ))
-            .build()
-            .await
-            .unwrap();
-        let saved = json!({"overlays":{"object_detection":{"active":true}}});
-        let context = PanelCreationContext {
-            backend,
-            value: Some(&saved),
-            egui_context: Context::default(),
-        };
-        let mut panel = ImagePanel::new(PanelCreationContext {
-            backend: context.backend.clone(),
-            value: Some(&saved),
-            egui_context: context.egui_context.clone(),
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                images
-                    .publish(node.clock().now(), &image(10, [255, 0, 0]))
-                    .await
-                    .unwrap();
-                images
-                    .publish(node.clock().now(), &image(20, [0, 255, 0]))
-                    .await
-                    .unwrap();
-                objects
-                    .publish(
-                        node.clock().now(),
-                        &TimeWrapper {
-                            time: Time::from_nanos(10),
-                            inner: Vec::new(),
-                        },
-                    )
-                    .await
-                    .unwrap();
-                panel.refresh(&context, Instant::now(), false);
-                if let State::Ready(Some(frame)) = panel
-                    .observation
-                    .as_ref()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .observation
-                    .snapshot()
-                    .state
-                    && matches!(&frame.inputs[0], State::Failed(error) if error.contains("schema"))
-                    && frame.primary.record.time == Time::from_nanos(20)
-                {
-                    assert_eq!(
-                        decode_color_image(&frame.primary).unwrap().pixels,
-                        [Color32::GREEN]
-                    );
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
+    async fn live_plays_intermediate_images_and_seeks_directly() {
+        fn live(panel: &ImagePanel) -> &LiveImage {
+            let Playback::Live(live) = &observed(panel).playback else {
+                panic!("expected Live playback")
+            };
+            live
+        }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sustained_live_plan_presents_matching_overlays_without_cursor_chasing() {
-        let namespace = format!("/plan_image_{}", Uuid::new_v4().simple());
-        let backend = Arc::new(
-            RobotBackend::isolated_for_test(Handle::current(), namespace.clone())
-                .await
-                .unwrap(),
-        );
-        let node = backend.node();
-        let images = node
-            .publisher::<Nv12Image>(&format!("{namespace}/{DEFAULT_IMAGE_TOPIC}"))
-            .build()
-            .await
-            .unwrap();
-        let objects = node
+        let saved =
+            json!({"overlays":{"object_detection":{"active":true},"horizon":{"active":true}}});
+        let (context, images) = image_context(Some(&saved)).await;
+        let namespace = context.backend.namespace();
+        let objects = context
+            .backend
+            .node()
             .publisher::<Vec<Object<RobocupObjectLabel>>>(&format!("{namespace}/detected_objects"))
             .build()
             .await
             .unwrap();
-        let saved =
-            json!({"overlays":{"object_detection":{"active":true},"horizon":{"active":true}}});
-        let context = PanelCreationContext {
-            backend: backend.clone(),
-            value: Some(&saved),
-            egui_context: Context::default(),
+        let mut panel = ImagePanel::new(context.clone());
+        assert!(images.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(objects.wait_for_subscribers(1, TIMEOUT).await);
+        let first = Time::from_nanos(1_000_000_000);
+        let skipped = first.saturating_add(Duration::from_millis(10));
+        let matched = skipped.saturating_add(Duration::from_millis(10));
+        let last = first.saturating_add(Duration::from_millis(100));
+        let now = Instant::now();
+        let before_history = first.saturating_sub(Duration::from_millis(10));
+        objects.publish(before_history, &Vec::new()).await.unwrap();
+        wait_until(|| live(&panel).watermark() == Some(before_history)).await;
+        for (id, time) in [first, skipped, matched, last].into_iter().enumerate() {
+            images.publish(time, &black_image(id as u32)).await.unwrap();
+        }
+        let step = |panel: &mut ImagePanel, ms, expected| {
+            panel.refresh(&context, now + Duration::from_millis(ms), false);
+            assert_eq!(
+                observed(panel)
+                    .render_cache
+                    .displayed
+                    .as_ref()
+                    .unwrap()
+                    .sample
+                    .time(),
+                expected
+            );
         };
-        let mut panel = ImagePanel::new(PanelCreationContext {
-            backend: backend.clone(),
-            value: Some(&saved),
-            egui_context: context.egui_context.clone(),
-        });
-        let paused = Arc::new(AtomicBool::new(false));
-        let published = Arc::new(AtomicU64::new(0));
-        let pause = paused.clone();
-        let latest = published.clone();
-        let publisher = tokio::spawn(async move {
-            let mut time = 1u64;
-            loop {
-                if !pause.load(Ordering::Relaxed) {
-                    images
-                        .publish(
-                            Time::from_nanos(time as i64),
-                            &Nv12Image {
-                                width: 2,
-                                height: 2,
-                                frame_identifier: time as u32,
-                                data: vec![16, 16, 16, 16, 128, 128],
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    if time > 3 {
-                        objects
-                            .publish(
-                                Time::from_nanos((time - 3) as i64),
-                                &vec![Object::<RobocupObjectLabel>::from([
-                                    0., 0., 1., 1., 0.9, 0.,
-                                ])],
-                            )
-                            .await
-                            .unwrap();
-                    }
-                    latest.store(time, Ordering::Relaxed);
-                    time += 1;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(8), async {
-            let mut matched = 0;
-            let mut previous = None;
-            while matched < 20 {
-                panel.refresh(&context, Instant::now(), false);
-                let observed = panel.observation.as_ref().unwrap().as_ref().unwrap();
-                if let State::Ready(Some(frame)) = observed.observation.snapshot().state {
-                    // Detections follow all horizon inputs, which cannot gate this frame.
-                    if let Some(State::Ready(records)) = frame.inputs.last()
-                        && let Some(detection) = records.first()
-                    {
-                        assert_eq!(detection.record.source_time, frame.primary.record.time);
-                        assert_eq!(frame.primary.topic.type_info, Nv12Image::type_info());
-                        assert_eq!(
-                            decode_color_image(&frame.primary).unwrap().pixels,
-                            [Color32::BLACK; 4]
-                        );
-                        if previous != Some(frame.primary.record.time) {
-                            matched += 1;
-                            previous = Some(frame.primary.record.time);
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(17)).await;
-            }
-        })
-        .await
-        .unwrap();
-        paused.store(true, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let time = Time::from_nanos(published.load(Ordering::Relaxed) as i64);
-        backend.query_connection().cursor.set(Cursor::At(time));
-        panel.refresh(&context, Instant::now(), false);
-        let observed = panel.observation.as_ref().unwrap().as_ref().unwrap();
-        let State::Ready(Some(frame)) = observed.observation.snapshot().state else {
-            panic!("fixed frame missing")
-        };
-        assert_eq!(frame.primary.record.time, time);
-        assert!(matches!(frame.inputs.last(), Some(State::Ready(records)) if records.is_empty()));
-        let texture = observed
-            .render_cache
-            .displayed
-            .as_ref()
-            .unwrap()
-            .texture
-            .id();
-        panel.refresh(&context, Instant::now(), false);
-        assert_eq!(
-            panel
-                .observation
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .render_cache
-                .displayed
-                .as_ref()
-                .unwrap()
-                .texture
-                .id(),
-            texture
-        );
-        panel.topic_editor.clear();
-        panel.refresh(&context, Instant::now(), false);
-        assert!(matches!(panel.observation, Ok(None)));
-        publisher.abort();
+        wait_until(|| live(&panel).latest.snapshot().state == State::Ready(Some(last))).await;
+        step(&mut panel, 0, first);
+        objects.publish(matched, &Vec::new()).await.unwrap();
+        wait_until(|| live(&panel).watermark() == Some(matched)).await;
+        step(&mut panel, 10, skipped);
+        step(&mut panel, 20, matched);
+
+        // The floor is 50 ms: choose 100 ms, not the stale 20 ms or newest 250 ms.
+        let newest = first.saturating_add(Duration::from_millis(250));
+        images.publish(newest, &black_image(4)).await.unwrap();
+        wait_until(|| live(&panel).latest.snapshot().state == State::Ready(Some(newest))).await;
+        step(&mut panel, 25, last);
+        step(&mut panel, 225, newest);
+
+        let cursor = context.backend.query_connection().cursor;
+        cursor.set(Cursor::At(skipped));
+        step(&mut panel, 230, skipped);
     }
 }

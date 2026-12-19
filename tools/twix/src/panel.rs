@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::backend::RobotBackend;
 
+#[derive(Clone)]
 pub struct PanelCreationContext<'a> {
     pub backend: Arc<RobotBackend>,
     pub value: Option<&'a Value>,
