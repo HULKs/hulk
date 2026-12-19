@@ -10350,6 +10350,7 @@ dependencies = [
  "ros2",
  "serde",
  "serde_bytes",
+ "yuv",
 ]
 
 [[package]]
