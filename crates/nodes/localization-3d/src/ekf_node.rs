@@ -42,7 +42,7 @@ type Inputs = FutureMap<(
     FutureQueueSubscriber<Detections>,
     FutureQueueSubscriber<KinematicOdometryDelta>,
     FutureQueueSubscriber<VisualOdometer>,
-    FutureQueueSubscriber<TimeWrapper<RobotKinematics>>,
+    FutureQueueSubscriber<RobotKinematics>,
 )>;
 type Batch = FutureResult<Measurements>;
 type Measurements = (
@@ -50,7 +50,7 @@ type Measurements = (
     Option<Detections>,
     Option<KinematicOdometryDelta>,
     Option<VisualOdometer>,
-    Option<TimeWrapper<RobotKinematics>>,
+    Option<RobotKinematics>,
 );
 
 async fn inputs(node: &Node, lag: Duration) -> Result<Inputs> {

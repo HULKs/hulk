@@ -23,9 +23,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let robot_kinematics_cache = node
-        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .subscriber::<RobotKinematics>("robot_kinematics")
         .cache(10)
-        .with_stamp(|wrapper| wrapper.time)
         .build()
         .await?;
     let support_foot_cache = node
@@ -53,18 +52,18 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
         let imu_source_time = imu_state.source_time;
 
-        let maybe_robot_kinematics_wrapper = robot_kinematics_cache.get_nearest(imu_source_time);
+        let maybe_robot_kinematics = robot_kinematics_cache.get_nearest(imu_source_time);
         let maybe_support_foot_wrapper = support_foot_cache.get_nearest(imu_source_time);
 
-        let (Some(robot_kinematics_wrapper), Some(support_foot_wrapper)) =
-            (maybe_robot_kinematics_wrapper, maybe_support_foot_wrapper)
+        let (Some(robot_kinematics), Some(support_foot_wrapper)) =
+            (maybe_robot_kinematics, maybe_support_foot_wrapper)
         else {
             continue;
         };
 
         let ground_to_robot = compute_ground_to_robot(
             &imu_state.into_message(),
-            &robot_kinematics_wrapper.inner,
+            &robot_kinematics,
             support_foot_wrapper.inner,
         );
         let robot_to_ground = ground_to_robot.map(|ground_to_robot| ground_to_robot.inverse());
