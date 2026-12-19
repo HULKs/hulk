@@ -238,3 +238,121 @@ impl FieldProjection {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
+    use super::*;
+    use crate::panels::image::image_overlay::ImageOverlays;
+    use crate::panels::tests::{sample, tracking_estimate, tracking_status};
+    use linear_algebra::vector;
+    use ros_z_debug::{TargetIdentity, query::plan::Frame};
+    use serde_json::json;
+    use types::camera_geometry::CameraGeometry;
+
+    fn renders_field_lines(paint: impl Fn(&TwixPainter<Pixel>)) -> bool {
+        use eframe::egui::{Context, Shape};
+        use twix_visualization::twix_painter::Orientation;
+
+        let output = Context::default().run_ui(Default::default(), |ui| {
+            let (_, painter) = TwixPainter::allocate(
+                ui,
+                vector![200.0, 200.0],
+                point![0.0, 0.0],
+                Orientation::LeftHanded,
+            );
+            paint(&painter);
+        });
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(shape.shape, Shape::LineSegment { stroke, .. } if stroke.color == FIELD_STROKE.color))
+    }
+
+    #[test]
+    fn field_lines_render_without_associations() -> Result<(), Report> {
+        let time = Time::from_nanos(20);
+        let camera = sample(
+            "/robot/camera_geometry",
+            1,
+            20,
+            &TimeWrapper {
+                time,
+                inner: CameraGeometry {
+                    robot_to_camera: Isometry3::from_translation(vector![0.0, 0.0, 10.0]),
+                    intrinsics: Intrinsic::new(
+                        nalgebra::vector![100.0, 100.0],
+                        point![100.0, 100.0],
+                    ),
+                },
+            },
+        );
+        let estimate = sample(
+            "/robot/localization/estimate",
+            1,
+            20,
+            &tracking_estimate(20, 0.0),
+        );
+        let status = sample("/robot/localization/status", 1, 20, &tracking_status(20));
+        let mut frame = Frame {
+            primary: sample("/robot/inputs/left_image", 1, 20, &7u64),
+            inputs: vec![
+                State::Pending,
+                State::Ready(vec![estimate]),
+                State::Ready(vec![status]),
+                State::Ready(vec![]),
+                State::Ready(vec![]),
+            ],
+        };
+        let mut overlays =
+            ImageOverlays::new(Some(&json!({"projected_field_lines":{"active":true}})));
+        assert_eq!(
+            overlays.inputs(Some(&TargetIdentity::new("/robot")?)).len(),
+            5
+        );
+        let mut renders = |frame: &Frame| {
+            overlays.update(Some(frame));
+            renders_field_lines(|painter| overlays.paint(painter, time))
+        };
+        assert!(!renders(&frame));
+        frame.inputs[0] = State::Ready(vec![camera]);
+        assert!(renders(&frame));
+        frame.inputs[4] = State::Failed("associations failed".into());
+        let data = ProjectedFieldLinesOverlay::decode(time, &frame.inputs)?.unwrap();
+        assert!(ProjectedFieldLinesOverlay::warning(&data).is_some());
+        assert!(renders(&frame));
+        frame.inputs[0] = State::Failed("camera failed".into());
+        assert!(ProjectedFieldLinesOverlay::decode(time, &frame.inputs).is_err());
+        assert!(!renders(&frame));
+        Ok(())
+    }
+
+    #[test]
+    fn projection_rejects_invalid_depth_and_clips_crossing_segments() {
+        let projection = FieldProjection {
+            field_to_camera: Isometry3::from_axis_angle(vector![0.0, -FRAC_PI_2, 0.0]),
+            intrinsics: Intrinsic::default(),
+        };
+        assert!(projection.project(point![f32::NAN, 0.0, 0.0]).is_none());
+        assert!(
+            projection
+                .segment(point![-2.0, 1.0], point![-1.0, 1.0])
+                .is_none()
+        );
+        let segment = projection
+            .segment(point![-1.0, 1.0], point![1.0, 1.0])
+            .unwrap();
+        assert!(
+            segment
+                .iter()
+                .all(|p| p.inner.iter().all(|v| v.is_finite()))
+        );
+        assert_eq!(
+            projection
+                .segment(point![1.0, 1.0], point![-1.0, 1.0])
+                .unwrap(),
+            [segment[1], segment[0]]
+        );
+    }
+}
