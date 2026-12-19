@@ -5,7 +5,7 @@ use color_eyre::{
     Result,
     eyre::{WrapErr, ensure, eyre},
 };
-use coordinate_systems::{Ground, Robot};
+use coordinate_systems::{Ground, Head, LeftCameraPixel, Robot};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
@@ -23,7 +23,7 @@ use motion_inference::{
         KickInferenceService, WALK_INFERENCE_SERVICE, WalkInferenceService,
     },
 };
-use projection::camera_matrix::CameraMatrix;
+use projection::CameraMatrix;
 use ros_z::{
     Message, Service,
     cache::Cache,
@@ -35,6 +35,7 @@ use ros_z::{
     service::ServiceClient,
     time::{Clock, Time},
 };
+use ros2::sensor_msgs::camera_info::CameraInfo;
 use types::{
     field_dimensions::FieldDimensions,
     filtered_game_controller_state::FilteredGameControllerState,
@@ -104,10 +105,22 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .cache(1)
         .build()
         .await?;
-    let camera_matrix = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+    let head_to_left_camera_pixel = node
+        .subscriber::<CameraMatrix<Head, LeftCameraPixel>>("head_to_left_camera_pixel")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
         .cache(1)
-        .with_stamp(|wrapper: &TimeWrapper<CameraMatrix>| wrapper.time)
+        .build()
+        .await?;
+    let camera_info = node
+        .subscriber::<CameraInfo>("inputs/camera_info")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
+        .cache(1)
         .build()
         .await?;
     let ground_to_robot = node
@@ -208,7 +221,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut motion_state = MotionState {
         head_motion: HeadMotionState::default(),
         field_dimensions,
-        camera_matrix,
+        head_to_left_camera_pixel,
+        camera_info,
         ground_to_robot,
         game_controller_state,
         walk_inference_client,
@@ -357,7 +371,8 @@ fn prioritize_damping(
 struct MotionState {
     head_motion: HeadMotionState,
     field_dimensions: Cache<FieldDimensions>,
-    camera_matrix: Cache<TimeWrapper<CameraMatrix>>,
+    head_to_left_camera_pixel: Cache<CameraMatrix<Head, LeftCameraPixel>>,
+    camera_info: Cache<CameraInfo>,
     ground_to_robot: Cache<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
     game_controller_state: Cache<FilteredGameControllerState>,
     walk_inference_client: ServiceClient<WalkInferenceService>,
@@ -614,11 +629,11 @@ impl MotionState {
             joint_limits,
             HeadMotionInputs {
                 ground_to_robot: self.ground_to_robot.get_latest().as_deref(),
-                camera_matrix: self
-                    .camera_matrix
+                head_to_left_camera_pixel: self.head_to_left_camera_pixel.get_latest().as_deref(),
+                image_size: self
+                    .camera_info
                     .get_latest()
-                    .as_deref()
-                    .map(|camera| &camera.inner),
+                    .map(|info| vector![info.width as f32, info.height as f32]),
                 field_width: self.field_dimensions.get_latest().map(|field| field.width),
                 global_field_side: self
                     .game_controller_state

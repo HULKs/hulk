@@ -189,7 +189,7 @@ mod tests {
     use crate::test_support::parameters;
     use coordinate_systems::{Camera, Pixel};
     use linear_algebra::{Point2, point};
-    use projection::intrinsic::Intrinsic;
+    use projection::Pinhole;
     use serde::Deserialize;
 
     #[test]
@@ -199,7 +199,7 @@ mod tests {
             generation: 0,
             source: VisualAssociationSource::Tracking,
             robot_to_camera: Isometry3::identity(),
-            camera_intrinsic: Intrinsic::default(),
+            camera_intrinsic: Pinhole::default(),
             associations: vec![FieldMarkAssociation {
                 detection: point![10.0, 20.0],
                 field_point: point![1.0, 0.0, 0.0],
@@ -243,7 +243,7 @@ mod tests {
         #[derive(Deserialize)]
         struct RecordedFrame {
             robot_to_camera: Isometry3<Robot, Camera>,
-            intrinsics: Intrinsic,
+            intrinsics: Pinhole,
             roll: f64,
             pitch: f64,
             detections: Vec<Detection>,
@@ -300,7 +300,7 @@ mod tests {
             generation: 0,
             source: VisualAssociationSource::Global,
             robot_to_camera: Isometry3::identity(),
-            camera_intrinsic: Intrinsic::default(),
+            camera_intrinsic: Pinhole::default(),
             associations: vec![
                 FieldMarkAssociation {
                     field_point: point![0.0, 0.0, 2.0],

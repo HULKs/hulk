@@ -1,7 +1,7 @@
-use coordinate_systems::{Field, Ground, Pixel};
+use coordinate_systems::{Field, Ground, LeftCameraPixel};
 use geometry::line_segment::LineSegment;
 use linear_algebra::{Isometry2, distance};
-use projection::{Error as ProjectionError, Projection, camera_matrix::CameraMatrix};
+use projection::{CameraMatrix, Error as ProjectionError};
 use types::field_dimensions::{FieldDimensions, Half, Side};
 
 use crate::{
@@ -63,11 +63,14 @@ impl LineType {
 pub struct Measurement<Frame> {
     pub line_type: LineType,
     pub line_segment: LineSegment<Frame>,
-    pub camera_matrix: CameraMatrix,
+    pub camera_matrix: CameraMatrix<Ground, LeftCameraPixel>,
     pub field_to_ground: Isometry2<Field, Ground>,
 }
 
-pub fn line_segment_error(expected: LineSegment<Pixel>, drawn: LineSegment<Pixel>) -> (f32, f32) {
+pub fn line_segment_error(
+    expected: LineSegment<LeftCameraPixel>,
+    drawn: LineSegment<LeftCameraPixel>,
+) -> (f32, f32) {
     let t_0 = expected.projection_factor(drawn.0);
     let intersection_0 = expected.0 + (expected.1 - expected.0) * t_0;
 
@@ -97,7 +100,7 @@ impl From<Residuals> for Vec<f32> {
 
 impl CalculateResiduals for Residuals {
     type Error = ProjectionError;
-    type Measurement = Measurement<Pixel>;
+    type Measurement = Measurement<LeftCameraPixel>;
 
     fn calculate_from(
         parameters: &Corrections,

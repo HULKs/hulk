@@ -1,6 +1,7 @@
 use std::{boxed::Box, future::Future, pin::Pin};
 use std::{sync::Arc, time::Duration};
 
+use camera_lookup::ground_camera_at;
 use color_eyre::Result;
 use filtering::{
     kalman_filter::KalmanFilter, multivariate_normal_distribution::MultivariateNormalDistribution,
@@ -8,13 +9,14 @@ use filtering::{
 use geometry::rectangle::Rectangle;
 use hsl_network_messages::PlayerNumber;
 use itertools::{chain, iproduct};
+use kinematics::robot_kinematics::RobotKinematics;
 use na::Matrix2;
 use nalgebra as na;
 use serde::{Deserialize, Serialize};
 
-use coordinate_systems::{Field, Ground, Robot};
+use coordinate_systems::{Field, Ground, Head, LeftCameraPixel as Pixel, Robot};
 use linear_algebra::{IntoFramed, Isometry2, Isometry3, Point2, point};
-use projection::{Projection, camera_matrix::CameraMatrix};
+use projection::CameraMatrix;
 use ros_z::{prelude::*, qos::QosDurability, time::Time};
 use ros_z_streams::CreateFutureMapBuilder;
 use tokio::task::block_in_place;
@@ -78,10 +80,19 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .cache(1)
         .build()
         .await?;
-    let camera_matrix_cache = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+    let head = node
+        .subscriber::<CameraMatrix<Head, Pixel>>("head_to_left_camera_pixel")
+        .qos(QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
+        })
         .cache(10)
-        .with_stamp(|wrapper| wrapper.time)
+        .build()
+        .await?;
+    let kinematics = node
+        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .cache(10)
+        .with_stamp(|w| w.time)
         .build()
         .await?;
     let player_number_cache = node
@@ -174,7 +185,10 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                     let mut outputs = Vec::new();
                     for (detection_time, (detected_objects,)) in item.persistent {
                         let detected_objects = detected_objects.unwrap_or_default();
-                        let camera_matrix = camera_matrix_cache.get_nearest(detection_time);
+                        let camera_matrix = ground_camera_at(&head, &kinematics, &ground, detection_time)
+                            .filter(|(stamp, _)| {
+                                stamp.abs_diff(detection_time) <= MAX_GROUND_POSE_TIME_DISTANCE
+                            });
                         let current_odometry_to_last_odometry =
                             current_odometry_to_last_odometry_cache.get_nearest(detection_time);
                         let ground_to_field = ground_to_field_at(detection_time);
@@ -183,7 +197,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             detection_time,
                             parameters,
                             &detected_objects,
-                            camera_matrix.as_ref().map(|wrapper| &wrapper.inner),
+                            camera_matrix.as_ref().map(|(_, matrix)| matrix),
                             current_odometry_to_last_odometry.as_ref().map(Arc::as_ref),
                         );
 
@@ -292,7 +306,7 @@ impl ObstacleFilter {
         detection_time: Time,
         parameters: &ObstacleFilterParameters,
         detected_objects: &[Object<RobocupObjectLabel>],
-        camera_matrix: Option<&CameraMatrix>,
+        camera_matrix: Option<&CameraMatrix<Ground, Pixel>>,
         current_odometry_to_last_odometry: Option<&na::Isometry2<f32>>,
     ) {
         let current_odometry_to_last_odometry = current_odometry_to_last_odometry
@@ -537,7 +551,7 @@ impl ObstacleFilter {
 fn measured_object_positions(
     parameters: &ObstacleFilterParameters,
     detected_objects: &[Object<RobocupObjectLabel>],
-    camera_matrix: &CameraMatrix,
+    camera_matrix: &CameraMatrix<Ground, Pixel>,
 ) -> impl Iterator<Item = (ObstacleKind, Point2<Ground>, na::Vector2<f32>)> {
     detected_objects.iter().filter_map(|detected_object| {
         let Object {

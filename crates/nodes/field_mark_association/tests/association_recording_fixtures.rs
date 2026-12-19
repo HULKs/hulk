@@ -1,11 +1,11 @@
-use coordinate_systems::{Camera, Local, Robot};
+use coordinate_systems::{Camera, Ground, Head, Local, Robot};
 use field_mark_association::{
     AssociationInput, AssociationResult, FieldMarkAssociationParameters, GlobalAssociationInput,
     GlobalLocalizerParameters, associate_global_visual_features, associate_visual_features,
     find_detected_visual_features,
 };
 use linear_algebra::{IntoTransform, Isometry3, Rotation3};
-use projection::camera_matrix::CameraMatrix;
+use projection::{CameraMatrix, Pinhole};
 use ros_z::time::Time;
 use serde::Deserialize;
 use types::{
@@ -30,9 +30,17 @@ fn fixtures() -> Vec<AssociationFixture> {
 #[derive(Debug, Deserialize)]
 struct AssociationFixture {
     name: String,
-    camera_matrix: CameraMatrix,
+    camera_matrix: RecordedCamera,
     detections: Vec<Object<RobocupObjectLabel>>,
     expected: Vec<ExpectedAssociation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordedCamera {
+    ground_to_robot: Isometry3<Ground, Robot>,
+    robot_to_head: Isometry3<Robot, Head>,
+    head_to_camera: Isometry3<Head, Camera>,
+    intrinsics: Pinhole,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,8 +64,10 @@ fn real_recording_global_association_rejects_excessive_uncertainty() {
                         .euler_angles();
                     Rotation3::from_euler_angles(roll, pitch, 0.0)
                 },
-                robot_to_camera: robot_to_camera(&fixture.camera_matrix),
-                camera_intrinsic: fixture.camera_matrix.intrinsics,
+                robot_to_camera_pixel: &CameraMatrix::new(
+                    robot_to_camera(&fixture.camera_matrix),
+                    fixture.camera_matrix.intrinsics,
+                ),
                 field_dimensions: &FieldDimensions::SPL_2025,
                 parameters: config,
                 heading: None,
@@ -112,9 +122,11 @@ fn real_recording_tracking_fixtures_match_all_expected_landmarks() {
                 },
                 attitude: None,
                 visual_features: &features,
-                robot_to_camera: robot_to_camera(&fixture.camera_matrix),
+                robot_to_camera_pixel: &CameraMatrix::new(
+                    robot_to_camera(&fixture.camera_matrix),
+                    fixture.camera_matrix.intrinsics,
+                ),
                 tracking: Some(&estimate),
-                camera_intrinsic: fixture.camera_matrix.intrinsics,
                 field_dimensions: &FieldDimensions::SPL_2025,
                 time: Time::from_nanos(0),
             },
@@ -157,11 +169,11 @@ fn association_key(detection: [f32; 2], landmark: [f32; 2]) -> [i32; 4] {
         .map(|value| (value * 1000.0).round() as i32)
 }
 
-fn robot_to_camera(camera: &CameraMatrix) -> Isometry3<Robot, Camera> {
+fn robot_to_camera(camera: &RecordedCamera) -> Isometry3<Robot, Camera> {
     camera.head_to_camera * camera.robot_to_head
 }
 
 // Use Ground as Local for this recording because the two frames share a horizontal plane.
-fn robot_to_local(camera: &CameraMatrix) -> Isometry3<Robot, Local> {
+fn robot_to_local(camera: &RecordedCamera) -> Isometry3<Robot, Local> {
     camera.ground_to_robot.inverse().inner.framed_transform()
 }

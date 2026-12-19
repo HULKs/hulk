@@ -48,9 +48,10 @@ pub(crate) fn preprocess(
 
 /// Use the tilt at exposure. The fit needs no prior position or standing height.
 fn camera_to_level(input: GlobalAssociationInput<'_>) -> Option<UnitQuaternion<f32>> {
-    if !input.camera_intrinsic.is_valid()
-        || !input
-            .robot_to_camera
+    let camera = input.robot_to_camera_pixel;
+    if !camera.intrinsic.is_valid()
+        || !camera
+            .extrinsic
             .inner
             .to_homogeneous()
             .iter()
@@ -64,7 +65,7 @@ fn camera_to_level(input: GlobalAssociationInput<'_>) -> Option<UnitQuaternion<f
     {
         return None;
     }
-    Some((input.robot_to_ground * input.robot_to_camera.rotation().inverse()).inner)
+    Some((input.robot_to_ground * camera.extrinsic.rotation().inverse()).inner)
 }
 
 fn project_detections(
@@ -73,14 +74,15 @@ fn project_detections(
     prepared: &PreparedAssociation,
 ) -> Vec<Detection> {
     let config = input.parameters;
+    let camera = input.robot_to_camera_pixel;
     let pixel_rays = [
-        (rotation * Vector3::x()) / input.camera_intrinsic.focals.x,
-        (rotation * Vector3::y()) / input.camera_intrinsic.focals.y,
+        (rotation * Vector3::x()) / camera.intrinsic.focals.x,
+        (rotation * Vector3::y()) / camera.intrinsic.focals.y,
     ];
     let pixel_z_sigma = config.detection_pixel_sigma * pixel_rays[0].z.hypot(pixel_rays[1].z);
     let gate_sigma = config.mahalanobis_gate.sqrt();
     let project_detection = |feature: &FilteredDetection| {
-        let ray = rotation * input.camera_intrinsic.bearing(feature.pixel).inner;
+        let ray = rotation * camera.bearing(feature.pixel).inner;
         let ray_z_sigma = pixel_z_sigma + config.imu_tilt_sigma * ray.xy().norm();
         if !ray.iter().all(|x| x.is_finite())
             || -ray.z
@@ -156,9 +158,10 @@ impl<'a> Search<'a> {
         observation_count: usize,
     ) -> Option<Self> {
         let config = input.parameters;
+        let camera = input.robot_to_camera_pixel;
         let body_offset_z = (input.robot_to_ground.inner.cast::<f64>()
-            * input
-                .robot_to_camera
+            * camera
+                .extrinsic
                 .inner
                 .inverse()
                 .translation
@@ -175,8 +178,8 @@ impl<'a> Search<'a> {
             observation_count,
             camera: GravityCamera::new(
                 rotation.cast::<f64>().to_rotation_matrix().into_inner(),
-                input.camera_intrinsic.focals.cast(),
-                input.camera_intrinsic.optical_center.inner.coords.cast(),
+                camera.intrinsic.focals.cast(),
+                camera.intrinsic.optical_center.inner.coords.cast(),
                 f64::from(config.min_reprojection_depth),
             )?,
             body_offset_z,

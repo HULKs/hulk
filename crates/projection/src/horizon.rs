@@ -1,75 +1,71 @@
-use coordinate_systems::{Camera, Ground, Pixel};
-use linear_algebra::{Isometry3, Point2, Vector2, Vector3, point, vector};
+use coordinate_systems::{Ground, LeftCameraPixel};
+use linear_algebra::{Isometry3, Point2, Vector2, Vector3, vector};
+use nalgebra::RealField;
 use serde::{Deserialize, Serialize};
 
-use crate::intrinsic::Intrinsic;
+use crate::{Pinhole, PixelFrame};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize, ros_z::Message)]
-pub struct Horizon {
-    pub vanishing_point: Point2<Pixel>,
-    pub normal: Vector2<Pixel>,
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(bound(serialize = "D: Serialize", deserialize = "D: Deserialize<'de>"))]
+pub struct Horizon<To: PixelFrame = LeftCameraPixel, D: RealField + Copy = f32> {
+    pub vanishing_point: Point2<To, D>,
+    pub normal: Vector2<To, D>,
 }
 
-impl Horizon {
-    pub const ABOVE_IMAGE: Horizon = Self {
-        vanishing_point: point![0.0, 0.0],
-        normal: vector![0.0, -1.0],
-    };
-
-    pub fn is_above_with_margin(&self, point: Point2<Pixel>, margin: f32) -> bool {
-        let horizon_y = self.y_at_x(point.x());
-        horizon_y + margin < point.y()
-    }
-
-    pub fn horizon_y_maximum(&self) -> f32 {
-        self.y_at_x(0.0).max(self.y_at_x(640.0))
-    }
-
-    pub fn horizon_y_minimum(&self) -> f32 {
-        self.y_at_x(0.0).min(self.y_at_x(640.0))
-    }
-
-    pub fn y_at_x(&self, x: f32) -> f32 {
+impl<To: PixelFrame, D: RealField + Copy> Horizon<To, D> {
+    pub fn y_at_x(&self, x: D) -> D {
         -self.normal.x() * (x - self.vanishing_point.x()) / self.normal.y()
             + self.vanishing_point.y()
     }
 
-    fn find_vanishing_point(
-        ground_to_camera: Isometry3<Ground, Camera>,
-        intrinsics: &Intrinsic,
-    ) -> Option<Point2<Pixel>> {
-        let camera_front = Vector3::z_axis();
-        let ground_front = ground_to_camera.inverse() * camera_front;
-        let ground_front = vector![ground_front.x(), ground_front.y(), 0.0].try_normalize(0.001)?;
-
-        let vanishing_point = ground_to_camera * ground_front;
-        let vanishing_point_image = intrinsics.transform(vanishing_point);
-
-        Some(Vector2::wrap(vanishing_point_image.xy().inner).as_point())
-    }
-
-    fn find_horizon_normal(
-        ground_to_camera: Isometry3<Ground, Camera>,
-        intrinsics: &Intrinsic,
-    ) -> Option<Vector2<Pixel>> {
-        let up = Vector3::z_axis();
-        let up_in_camera = ground_to_camera * up;
-        let horizon_normal_camera: Vector3<Camera> =
-            vector![up_in_camera.x(), up_in_camera.y(), 0.0].try_normalize(0.001)?;
-        let horizon_normal_image = intrinsics.transform(horizon_normal_camera).inner;
-
-        Some(Vector2::wrap(horizon_normal_image.xy()))
-    }
-
     pub fn from_parameters(
-        ground_to_camera: Isometry3<Ground, Camera>,
-        intrinsics: &Intrinsic,
+        ground_to_camera: Isometry3<Ground, To::Camera, D>,
+        intrinsics: &Pinhole<To, D>,
     ) -> Option<Self> {
-        let vanishing_point = Self::find_vanishing_point(ground_to_camera, intrinsics)?;
-        let normal = Self::find_horizon_normal(ground_to_camera, intrinsics)?;
+        let up = ground_to_camera * Vector3::z_axis();
+        // A vertical or absent horizon cannot be represented by y_at_x.
+        if up.y().abs() <= D::default_epsilon() {
+            return None;
+        }
+
+        // Project the optical axis onto the ground plane in camera coordinates.
+        let forward = vector![
+            -up.x() * up.z(),
+            -up.y() * up.z(),
+            up.x() * up.x() + up.y() * up.y()
+        ];
+        let vanishing_point = intrinsics.project(forward).ok()?;
+
+        // Horizon bearings satisfy up · K⁻¹ [x, y, 1] = 0.
+        let normal = Vector2::wrap(up.inner.xy().component_div(&intrinsics.focals));
+        if normal.y() == D::zero() || !normal.inner.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         Some(Self {
             vanishing_point,
             normal,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::assert_abs_diff_eq;
+    use linear_algebra::point;
+    use nalgebra::UnitQuaternion;
+
+    use super::*;
+
+    #[test]
+    fn horizon_bearings_are_horizontal_with_pitch_roll_and_unequal_focals() {
+        let intrinsics =
+            Pinhole::<LeftCameraPixel>::new(nalgebra::vector![480.0, 620.0], point![315.0, 245.0]);
+        let extrinsic = Isometry3::from(UnitQuaternion::from_euler_angles(1.2, 0.0, 0.3));
+        let horizon = Horizon::from_parameters(extrinsic, &intrinsics).expect("visible horizon");
+
+        for x in [0.0, 315.0, 640.0] {
+            let bearing = intrinsics.bearing(point![x, horizon.y_at_x(x)]);
+            assert_abs_diff_eq!((extrinsic.inverse() * bearing).z(), 0.0, epsilon = 1e-6);
+        }
     }
 }

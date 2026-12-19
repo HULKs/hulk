@@ -14,10 +14,7 @@ use nalgebra::Matrix4;
 use nalgebra::{Isometry3, Matrix2, Matrix6, SMatrix, SVector, Vector2, Vector3, Vector6};
 use ros_z::time::Time;
 use std::time::Duration;
-use types::{
-    camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
-    visual_odometry::VisualOdometer,
-};
+use types::{odometry::KinematicOdometryDelta, visual_odometry::VisualOdometer};
 use types::{visual_localization::VisualAssociationSource, visual_odometry::VisualOdometryDelta};
 
 fn ms(value: i64) -> Time {
@@ -169,7 +166,7 @@ fn observation_jacobians_match_left_group_perturbations() {
     s.clone_pose_covariance(LEG);
     s.clone_pose_covariance(CAMERA);
     s.leg = Some((ms(0), s.robot_to_local));
-    s.camera = Some((ms(0), CameraGeometry::default(), s.robot_to_local));
+    s.camera = Some((ms(0), RobotCamera::default(), s.robot_to_local));
     let delta = Isometry3::new(
         Vector3::new(0.2, -0.04, 0.05),
         Vector3::new(0.05, 0.12, -0.2),
@@ -269,7 +266,7 @@ fn assert_valid_covariance(covariance: &Covariance) {
 #[test]
 fn clone_covariance_and_interleaved_stream_gaps() {
     let mut s = filter(Isometry3::translation(1., 2., 0.5));
-    let camera = Some(CameraGeometry::default());
+    let camera = Some(RobotCamera::default());
     s.predict(ms(5), &rest(), linear_algebra::Vector3::zeros())
         .unwrap();
     s.observe_visual_odometry(camera_sample(5, 0, 1, Isometry3::identity()), camera);
@@ -408,7 +405,7 @@ fn acquired_tracker() -> (Tracking, Localization3dParameters) {
     motion.filter.accelerometer_bias.inner.x = 0.1;
     motion.filter.observe_visual_odometry(
         camera_sample(0, 0, 1, Isometry3::identity()),
-        Some(CameraGeometry::default()),
+        Some(RobotCamera::default()),
     );
     tracker.motion = Some(motion);
 
@@ -540,7 +537,7 @@ fn relative_motion_observations_recover_injected_bias() {
     let gyro = Vector3::new(0.015, -0.012, 0.018);
     let accel = Vector3::new(0.12, -0.08, 0.16);
     let mut truth = filter(Isometry3::identity());
-    let camera = Some(CameraGeometry::default());
+    let camera = Some(RobotCamera::default());
     let mut previous = Isometry3::identity();
     s.observe_visual_odometry(camera_sample(0, 0, 0, previous), camera);
     for i in 1..=1800 {

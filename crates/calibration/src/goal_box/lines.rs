@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use coordinate_systems::{Ground, Pixel};
+use coordinate_systems::{Ground, LeftCameraPixel};
 use geometry::line_segment::LineSegment;
 use linear_algebra::Point2;
-use projection::{Projection, camera_matrix::CameraMatrix};
+use projection::CameraMatrix;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Lines<Frame> {
@@ -12,8 +12,11 @@ pub struct Lines<Frame> {
     pub connecting_line: LineSegment<Frame>,
 }
 
-impl Lines<Pixel> {
-    pub fn project_to_ground(&self, matrix: &CameraMatrix) -> Result<Lines<Ground>, LinesError> {
+impl Lines<LeftCameraPixel> {
+    pub fn project_to_ground(
+        &self,
+        matrix: &CameraMatrix<Ground, LeftCameraPixel>,
+    ) -> Result<Lines<Ground>, LinesError> {
         Ok(Lines {
             border_line: project_line_and_map_error(matrix, self.border_line, "border line")?,
             goal_box_line: project_line_and_map_error(matrix, self.goal_box_line, "goal box line")?,
@@ -36,8 +39,8 @@ pub enum LinesError {
 }
 
 fn project_line_and_map_error(
-    matrix: &CameraMatrix,
-    line: LineSegment<Pixel>,
+    matrix: &CameraMatrix<Ground, LeftCameraPixel>,
+    line: LineSegment<LeftCameraPixel>,
     which: &str,
 ) -> Result<LineSegment<Ground>, LinesError> {
     Ok(LineSegment(
@@ -47,8 +50,8 @@ fn project_line_and_map_error(
 }
 
 fn project_point_and_map_error(
-    matrix: &CameraMatrix,
-    point: Point2<Pixel>,
+    matrix: &CameraMatrix<Ground, LeftCameraPixel>,
+    point: Point2<LeftCameraPixel>,
     which: String,
 ) -> Result<Point2<Ground>, LinesError> {
     matrix

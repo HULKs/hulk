@@ -2,10 +2,10 @@
 
 use std::f32::consts::TAU;
 
-use coordinate_systems::{Ground, Head, Pixel, Robot};
+use coordinate_systems::{Ground, Head, LeftCameraPixel, Robot};
 use kinematics::{forward::head_to_robot, joints::head::HeadJoints};
 use linear_algebra::{Isometry3, Point2, Point3, Vector2, Vector3, point};
-use projection::camera_matrix::CameraMatrix;
+use projection::CameraMatrix;
 use types::{motion_command::ImageRegion, parameters::ImageRegionParameters};
 
 // Numerical tolerances for solving and checking look-at geometry.
@@ -17,30 +17,23 @@ pub(crate) struct LookAtTarget {
     pub(crate) image_region: ImageRegion,
 }
 
-pub(crate) struct LookAtGeometry {
-    pub(crate) camera_matrix: CameraMatrix,
+pub(crate) struct LookAtGeometry<'a> {
+    pub(crate) head_to_left_camera_pixel: &'a CameraMatrix<Head, LeftCameraPixel>,
+    pub(crate) image_size: Vector2<LeftCameraPixel>,
     pub(crate) ground_to_robot: Isometry3<Ground, Robot>,
 }
 
-impl LookAtGeometry {
+impl LookAtGeometry<'_> {
     fn validate(&self) -> Result<(), LookAtError> {
-        let camera = &self.camera_matrix;
-        let valid = camera
+        let camera = self.head_to_left_camera_pixel;
+        let valid = self
             .image_size
             .inner
             .iter()
-            .chain(camera.intrinsics.focals.iter())
             .all(|value| value.is_finite() && *value > 0.0)
-            && camera
-                .intrinsics
-                .optical_center
-                .inner
-                .coords
-                .iter()
-                .all(|value| value.is_finite())
+            && camera.intrinsic.is_valid()
             && valid_transform(self.ground_to_robot)
-            && valid_transform(camera.head_to_camera)
-            && (camera.correction_in_robot.inner.quaternion().norm_squared() - 1.0).abs() < 1e-5;
+            && valid_transform(camera.extrinsic);
         if !valid {
             return Err(LookAtError::InvalidGeometry);
         }
@@ -70,7 +63,7 @@ pub(crate) enum LookAtError {
 /// Returned angles are unconstrained: joint control owns mechanical limits.
 pub(crate) fn look_at(
     target: &LookAtTarget,
-    geometry: &LookAtGeometry,
+    geometry: &LookAtGeometry<'_>,
     parameters: &ImageRegionParameters,
     reference_position: HeadJoints<f32>,
 ) -> Result<HeadJoints<f32>, LookAtError> {
@@ -82,11 +75,7 @@ pub(crate) fn look_at(
         return Err(LookAtError::InvalidReferencePosition);
     }
     geometry.validate()?;
-    let pixel = requested_pixel(
-        target.image_region,
-        parameters,
-        geometry.camera_matrix.image_size,
-    );
+    let pixel = requested_pixel(target.image_region, parameters, geometry.image_size);
     let RayGeometry {
         pivot_target,
         camera_origin,
@@ -124,8 +113,8 @@ pub(crate) fn look_at(
 fn requested_pixel(
     region: ImageRegion,
     parameters: &ImageRegionParameters,
-    image_size: Vector2<Pixel>,
-) -> Point2<Pixel> {
+    image_size: Vector2<LeftCameraPixel>,
+) -> Point2<LeftCameraPixel> {
     let normalized = match region {
         ImageRegion::Center => parameters.center,
         ImageRegion::Bottom => parameters.bottom,
@@ -149,21 +138,18 @@ fn valid_transform<From, To>(transform: Isometry3<From, To>) -> bool {
 
 fn ray_geometry(
     target: Point3<Ground>,
-    pixel: Point2<Pixel>,
-    geometry: &LookAtGeometry,
+    pixel: Point2<LeftCameraPixel>,
+    geometry: &LookAtGeometry<'_>,
 ) -> RayGeometry {
-    let camera = &geometry.camera_matrix;
-    let target_in_robot = camera.correction_in_robot * (geometry.ground_to_robot * target);
+    let target_in_robot = geometry.ground_to_robot * target;
     // K1's pitch pivot lies on the yaw axis, so its position is independent of yaw.
     let pivot = head_to_robot(&HeadJoints::default()).translation();
     let pivot_target = target_in_robot - pivot;
-    let camera_to_head = camera.head_to_camera.inverse();
-    let camera_origin = camera_to_head.translation();
-    let camera_ray = (camera_to_head * camera.intrinsics.bearing(pixel)).normalize();
+    let (camera_origin, camera_ray) = geometry.head_to_left_camera_pixel.ray(pixel);
     RayGeometry {
         pivot_target,
         camera_origin,
-        camera_ray,
+        camera_ray: camera_ray.normalize(),
     }
 }
 
@@ -229,15 +215,18 @@ fn nearest_equivalent(angle: f32, reference_angle: f32) -> f32 {
 fn frames_target(
     candidate_position: HeadJoints<f32>,
     target: Point3<Ground>,
-    pixel: Point2<Pixel>,
-    geometry: &LookAtGeometry,
+    pixel: Point2<LeftCameraPixel>,
+    geometry: &LookAtGeometry<'_>,
 ) -> bool {
-    let camera = &geometry.camera_matrix;
-    let camera_target =
-        camera.ground_to_camera_at(&candidate_position, geometry.ground_to_robot) * target;
+    let camera = geometry.head_to_left_camera_pixel;
+    let ground_to_camera =
+        camera.extrinsic * head_to_robot(&candidate_position).inverse() * geometry.ground_to_robot;
+    let camera_target = ground_to_camera * target;
     if camera_target.z() <= MINIMUM_DISTANCE {
         return false;
     }
-    let projected = camera.intrinsics.project(camera_target.coords());
-    (projected - pixel).norm() <= MAXIMUM_PIXEL_ERROR
+    camera
+        .intrinsic
+        .project(camera_target.coords())
+        .is_ok_and(|projected| (projected - pixel).norm() <= MAXIMUM_PIXEL_ERROR)
 }

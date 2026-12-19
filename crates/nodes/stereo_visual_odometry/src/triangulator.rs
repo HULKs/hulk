@@ -2,8 +2,9 @@ use color_eyre::{
     Result,
     eyre::{bail, ensure},
 };
+use coordinate_systems::LeftCameraPixel;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
-use projection::intrinsic::Intrinsic;
+use projection::Pinhole;
 use ros2::sensor_msgs::camera_info::CameraInfo;
 
 use crate::feature_extractor::{CurrentLeft, CurrentRight, FrameFeatures, FrameKeypoints, Matches};
@@ -37,18 +38,14 @@ impl StereoTriangulator {
         let baseline = projection_x(left) - projection_x(right);
         ensure!(baseline.abs() > CAMERA_EPSILON, "stereo baseline is zero");
 
-        let intrinsics = Intrinsic::from(left);
+        let intrinsics = Pinhole::<LeftCameraPixel>::try_from(left)?;
         let fx = intrinsics.focals.x;
         let fy = intrinsics.focals.y;
         let cx = intrinsics.optical_center.x();
         let cy = intrinsics.optical_center.y();
         let baseline = baseline.abs() as f32;
         ensure!(
-            fx.is_finite()
-                && fy.is_finite()
-                && cx.is_finite()
-                && cy.is_finite()
-                && baseline.is_finite(),
+            baseline.is_finite(),
             "stereo camera calibration contains non-finite values"
         );
 

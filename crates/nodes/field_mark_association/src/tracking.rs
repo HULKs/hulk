@@ -1,10 +1,8 @@
-use coordinate_systems::{Camera, Field, Pixel, Robot};
+use coordinate_systems::{Field, LeftCameraPixel, Pixel, Robot};
 use linear_algebra::{Isometry3, Point2, Point3};
-use nalgebra::{
-    Matrix2, Matrix2x3, Matrix2x6, Matrix3, Matrix3x6, Matrix6, SMatrix, SVector, Vector3,
-};
+use nalgebra::{Matrix2, Matrix2x6, Matrix3, Matrix3x6, Matrix6, SMatrix, SVector, Vector3};
 use ndarray::Array2;
-use projection::intrinsic::Intrinsic;
+use projection::CameraMatrix;
 use types::visual_localization::{FieldMarkAssociation, VisualAssociationSource};
 
 use crate::{
@@ -43,9 +41,10 @@ pub(crate) fn associate(
 ) -> Result<AssociationResult, TrackingFailure> {
     let estimate = input.tracking.ok_or(Miss)?;
     if prepared.detections.is_empty()
-        || !input.camera_intrinsic.is_valid()
+        || !input.robot_to_camera_pixel.intrinsic.is_valid()
         || !input
-            .robot_to_camera
+            .robot_to_camera_pixel
+            .extrinsic
             .inner
             .to_homogeneous()
             .iter()
@@ -73,8 +72,7 @@ pub(crate) fn associate(
         .map(|point| {
             project_landmark(
                 field_to_robot * point.xy.extend(0.0),
-                input.robot_to_camera,
-                input.camera_intrinsic,
+                input.robot_to_camera_pixel,
                 &noise,
             )
         })
@@ -419,23 +417,12 @@ fn certify(
 
 fn project_landmark(
     point_robot: Point3<Robot>,
-    robot_to_camera: Isometry3<Robot, Camera>,
-    intrinsic: Intrinsic,
+    robot_to_camera_pixel: &CameraMatrix<Robot, LeftCameraPixel>,
     noise: &PredictionNoise,
 ) -> Option<Prediction> {
-    let camera = robot_to_camera * point_robot;
-    if camera.z() <= 0.0 || !camera.coords().inner.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let pixel = intrinsic.project(camera.coords());
-    let projection = Matrix2x3::new(
-        intrinsic.focals.x / camera.z(),
-        0.0,
-        -intrinsic.focals.x * camera.x() / camera.z().powi(2),
-        0.0,
-        intrinsic.focals.y / camera.z(),
-        -intrinsic.focals.y * camera.y() / camera.z().powi(2),
-    );
+    let (pixel, projection) = robot_to_camera_pixel
+        .project_with_jacobian(point_robot)
+        .ok()?;
     let inverse_point = |p: Vector3<f32>| {
         Matrix3x6::from_columns(&[
             p.cross(&Vector3::x()),
@@ -446,14 +433,14 @@ fn project_landmark(
             -Vector3::z(),
         ])
     };
-    // For a right-local pose error, J_camera = R_rc [skew(point_robot), -I].
-    let jacobian = projection
-        * robot_to_camera.inner.rotation.to_rotation_matrix().matrix()
-        * inverse_point(point_robot.coords().inner);
+    // For a right-local pose error, J_robot = [skew(point_robot), -I].
+    let jacobian = projection * inverse_point(point_robot.coords().inner);
     let jacobian = jacobian.cast::<f64>();
     let covariance =
         jacobian * noise.pose * jacobian.transpose() + Matrix2::identity() * noise.pixel_variance;
-    (pixel.coords().inner.iter().all(|x| x.is_finite()) && covariance.iter().all(|x| x.is_finite()))
+    covariance
+        .iter()
+        .all(|x| x.is_finite())
         .then_some(Prediction {
             pixel,
             covariance,

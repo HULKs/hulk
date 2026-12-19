@@ -10,7 +10,7 @@ use color_eyre::{
 use linear_algebra::{IntoTransform, point, vector};
 use localization_3d::ekf::State;
 use nalgebra::{Isometry3, Vector2};
-use projection::intrinsic::Intrinsic;
+use projection::Pinhole;
 use ros_z::{
     prelude::*,
     time::{Clock, Time},
@@ -38,7 +38,7 @@ fn image() -> VisualLocalizationFrame {
         generation: 0,
         source: VisualAssociationSource::Tracking,
         robot_to_camera: Isometry3::rotation(nalgebra::Vector3::x() * PI).framed_transform(),
-        camera_intrinsic: Intrinsic::new(Vector2::repeat(400.0), point![320.0, 240.0]),
+        camera_intrinsic: Pinhole::new(Vector2::repeat(400.0), point![320.0, 240.0]),
         associations,
     }
 }
