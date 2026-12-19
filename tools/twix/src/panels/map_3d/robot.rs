@@ -1,4 +1,6 @@
-use super::{RobotKinematics, convert_point};
+use super::{
+    RobotKinematics, Settings, ViewerData, convert_point, robot_to_display, transform_from_isometry,
+};
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
 use kinematics::{forward::compute_robot_kinematics, joints::Joints};
 use nalgebra::Isometry3;
@@ -151,6 +153,28 @@ pub(super) fn setup(
             MeshMaterial3d(material.clone()),
             Transform::default(),
         ));
+    }
+}
+
+pub(super) fn update(
+    data: Res<ViewerData>,
+    settings: Res<Settings>,
+    mut links: Query<(&RobotLink, &mut Transform, &mut Visibility)>,
+) {
+    let robot_to_display = robot_to_display(&data).filter(|_| settings.robot);
+    let kinematics = data
+        .robot_kinematics
+        .as_ref()
+        .map(|sample| &sample.value.inner);
+
+    for (link, mut transform, mut visibility) in &mut links {
+        let Some(robot_to_display) = robot_to_display else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Visible;
+        let link_to_robot = kinematics.map_or(link.fallback, link.link_to_robot);
+        *transform = transform_from_isometry(robot_to_display * link_to_robot);
     }
 }
 
