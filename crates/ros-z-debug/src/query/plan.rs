@@ -184,6 +184,26 @@ impl Source {
         Self(sources.into_iter().collect())
     }
 
+    fn alternatives(&self) -> Result<&[TopicSource]> {
+        if self.0.is_empty() || self.0.len() > 32 {
+            return Err(query_error("invalid source alternatives"));
+        }
+        Ok(&self.0)
+    }
+
+    /// Resolve every alternative against the selected target before submission.
+    pub fn resolve_topics(&mut self, target: &TargetIdentity) -> Result<()> {
+        let topics = self
+            .alternatives()?
+            .iter()
+            .map(|source| TopicReference::new(&source.topic)?.resolve(target))
+            .collect::<Result<Vec<_>>>()?;
+        for (source, topic) in self.0.iter_mut().zip(topics) {
+            source.topic = topic;
+        }
+        Ok(())
+    }
+
     pub fn select(&self, selection: Selection, at: Expr<Option<Time>>) -> SelectionExpr {
         SelectionExpr {
             source: self.clone(),
@@ -584,11 +604,7 @@ impl QueryPlan {
 
     pub fn resolve_topics(&mut self, namespace: &str) -> Result<()> {
         self.validate()?;
-        let identity = TargetIdentity::new(namespace)?;
-        map_sources(&mut self.root, &mut |source| {
-            source.topic = TopicReference::new(&source.topic)?.resolve(&identity)?;
-            Ok(())
-        })
+        resolve_node_topics(&mut self.root, &TargetIdentity::new(namespace)?)
     }
 
     /// Evaluate with bounded output and at most 65,536 candidate eligibility checks,
@@ -1209,10 +1225,7 @@ fn validate_node(node: &Node, remaining: &mut usize) -> Result<Kind> {
         }
     };
     let source = |source: &Source| -> Result<()> {
-        if source.0.is_empty() || source.0.len() > 32 {
-            return Err(query_error("invalid source alternatives"));
-        }
-        for source in &source.0 {
+        for source in source.alternatives()? {
             TopicReference::new(&source.topic)?;
         }
         Ok(())
@@ -1351,7 +1364,7 @@ fn visit_source_groups(node: &Node, f: &mut impl FnMut(&Source)) {
     }
 }
 
-fn map_sources(node: &mut Node, f: &mut impl FnMut(&mut TopicSource) -> Result<()>) -> Result<()> {
+fn resolve_node_topics(node: &mut Node, target: &TargetIdentity) -> Result<()> {
     match node {
         Node::Cursor => {}
         Node::Select {
@@ -1360,32 +1373,26 @@ fn map_sources(node: &mut Node, f: &mut impl FnMut(&mut TopicSource) -> Result<(
             required,
             ..
         } => {
-            for source in &mut source.0 {
-                f(source)?;
-            }
-            map_sources(at, f)?;
+            source.resolve_topics(target)?;
+            resolve_node_topics(at, target)?;
             for input in required {
-                for source in &mut input.source.0 {
-                    f(source)?;
-                }
+                input.source.resolve_topics(target)?;
             }
         }
-        Node::Time(node) | Node::Min(node) => map_sources(node, f)?,
+        Node::Time(node) | Node::Min(node) => resolve_node_topics(node, target)?,
         Node::Available(nodes) => {
             for node in nodes {
-                map_sources(node, f)?;
+                resolve_node_topics(node, target)?;
             }
         }
         Node::OrElse(a, b) => {
-            map_sources(a, f)?;
-            map_sources(b, f)?;
+            resolve_node_topics(a, target)?;
+            resolve_node_topics(b, target)?;
         }
         Node::Attach { primary, inputs } => {
-            map_sources(primary, f)?;
+            resolve_node_topics(primary, target)?;
             for input in inputs {
-                for source in &mut input.source.0 {
-                    f(source)?;
-                }
+                input.source.resolve_topics(target)?;
             }
         }
     }
