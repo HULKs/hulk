@@ -91,11 +91,6 @@ generate_coordinate_system!(
     NormalizedField,
     /// 3D coordinate system centered on the left camera.
     LeftCamera,
-    /// 3D Intrinsic coordinate system of the camera.
-    ///
-    /// Origin: center of the camera model
-    /// X axis pointing right, Y axis pointing down, Z axis pointing forward
-    NormalizedDeviceCoordinates,
     /// 2D coordinate system of the left camera image.
     ///
     /// Origin: top left corner of the image
