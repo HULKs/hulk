@@ -6,12 +6,13 @@ pub mod intrinsic;
 use nalgebra::{Matrix2, matrix};
 use thiserror::Error;
 
-use crate::camera_matrix::CameraMatrix;
 use coordinate_systems::{Camera, Ground, Pixel, Robot};
 use linear_algebra::{Isometry3, Point2, Point3, Vector2, Vector3, point, vector};
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("invalid camera parameters or non-finite projection")]
+    InvalidProjection,
     #[error("position is too close to the camera to calculate")]
     TooClose,
     #[error("position is behind the camera")]
@@ -51,7 +52,7 @@ pub trait Projection {
     fn robot_to_pixel(&self, robot_coordinates: Point3<Robot>) -> Result<Point2<Pixel>, Error>;
 }
 
-impl Projection for CameraMatrix {
+impl Projection for camera_matrix::CameraMatrix {
     fn is_above_horizon(&self, pixel: Point2<Pixel>, plane_height: f32) -> bool {
         let bearing = self.bearing(pixel);
         let bearing_in_ground = self.ground_to_camera.inverse() * bearing;
@@ -172,4 +173,17 @@ impl Projection for CameraMatrix {
     fn bearing(&self, pixel_coordinates: Point2<Pixel>) -> Vector3<Camera> {
         self.intrinsics.bearing(pixel_coordinates)
     }
+}
+
+mod typed_intrinsic;
+use coordinate_systems::{LeftCamera, LeftCameraPixel};
+pub use typed_intrinsic::{IntrinsicModel, Pinhole};
+
+/// Associates image coordinates with the optical frame they are measured in.
+pub trait PixelFrame: Copy {
+    type Camera: Copy + Send + Sync + 'static;
+}
+
+impl PixelFrame for LeftCameraPixel {
+    type Camera = LeftCamera;
 }
