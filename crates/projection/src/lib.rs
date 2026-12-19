@@ -31,17 +31,16 @@
 //! Given input covariance `cov`, compute `j * cov * j.transpose()`. Calibration,
 //! pose and any specified plane height are held fixed.
 
-mod typed_camera_matrix;
-mod typed_camera_projection;
-mod typed_horizon;
-mod typed_intrinsic;
-
+mod camera_matrix;
+mod camera_projection;
+mod horizon;
+mod intrinsic;
+pub use camera_matrix::CameraMatrix;
+pub use camera_projection::InverseCameraProjection;
 use coordinate_systems::{LeftCamera, LeftCameraPixel};
+pub use horizon::Horizon;
+pub use intrinsic::{IntrinsicModel, Pinhole};
 use thiserror::Error;
-pub use typed_camera_matrix::CameraMatrix;
-pub use typed_camera_projection::InverseCameraProjection;
-pub use typed_horizon::Horizon;
-pub use typed_intrinsic::{IntrinsicModel, Pinhole};
 
 /// Associates image coordinates with the optical frame they are measured in.
 pub trait PixelFrame: Copy {
