@@ -1,6 +1,6 @@
 use coordinate_systems::LeftCameraPixel;
 use linear_algebra::{Point2, Vector2, Vector3, point, vector};
-use nalgebra::RealField;
+use nalgebra::{Matrix2x3, RealField};
 use ros2::sensor_msgs::camera_info::CameraInfo;
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,24 @@ impl<To: PixelFrame, D: RealField + Copy> Pinhole<To, D> {
 
     pub fn project(&self, ray: Vector3<To::Camera, D>) -> Result<Point2<To, D>, Error> {
         Ok(self.project_with_inverse_depth(ray)?.0)
+    }
+
+    /// Projects a camera-frame ray and differentiates (u, v) with respect to (X, Y, Z).
+    pub fn project_with_jacobian(
+        &self,
+        ray: Vector3<To::Camera, D>,
+    ) -> Result<(Point2<To, D>, Matrix2x3<D>), Error> {
+        let (pixel, inverse_depth) = self.project_with_inverse_depth(ray)?;
+        let fx = self.focals.x * inverse_depth;
+        let fy = self.focals.y * inverse_depth;
+        let jacobian = nalgebra::matrix![
+            fx, D::zero(), -fx * (ray.x() * inverse_depth);
+            D::zero(), fy, -fy * (ray.y() * inverse_depth);
+        ];
+        if !jacobian.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidProjection);
+        }
+        Ok((pixel, jacobian))
     }
 
     fn project_with_inverse_depth(
