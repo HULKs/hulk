@@ -26,6 +26,7 @@ use twix_visualization::{
     zoom_and_pan::ZoomAndPanTransform,
 };
 use types::nv12_image::Nv12Image;
+#[cfg(test)]
 use uuid::Uuid;
 
 mod image_overlay;
@@ -135,9 +136,9 @@ impl ImagePanel {
                         && old.binding.topic == binding.topic
                         && old.binding.generation == binding.generation =>
                 {
-                    std::mem::replace(&mut old.render_cache, RenderedImageCache::new())
+                    std::mem::take(&mut old.render_cache)
                 }
-                _ => RenderedImageCache::new(),
+                _ => RenderedImageCache::default(),
             };
             Ok(Some(ObservedImage {
                 observation,
@@ -174,10 +175,10 @@ impl ImagePanel {
                 }
             }
             State::Ready(None) => {
-                observed.render_cache.clear();
+                observed.render_cache = RenderedImageCache::default();
                 self.overlays.clear();
             }
-            State::Failed(error) => observed.render_cache.error = Some(error),
+            State::Failed(error) => observed.render_cache.error = Some(ImageError::Query(error)),
             State::Pending => {}
         }
     }
@@ -239,13 +240,9 @@ impl Panel for ImagePanel {
             }
             self.overlays.ui(ui);
             self.refresh(&context);
-            let sample = self
-                .observation
-                .as_ref()
-                .ok()
-                .and_then(Option::as_ref)
-                .and_then(|observed| observed.render_cache.sample.as_ref());
-            if let Some(sample) = sample {
+            if let Ok(Some(observed)) = &self.observation
+                && let Some(DisplayedImage { sample, .. }) = &observed.render_cache.displayed
+            {
                 ui.label(format_image_time(sample.time()))
                     .on_hover_text("Capture time of the displayed image");
                 ui.label(&sample.type_info.name)
@@ -255,14 +252,10 @@ impl Panel for ImagePanel {
     }
 
     fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
-        if self.topic.is_empty() {
-            ui.label("Enter an image topic.");
-            return;
-        }
         let observed = match &self.observation {
             Ok(Some(observed)) => observed,
             Ok(None) => {
-                ui.label("No observation.");
+                ui.label("Enter an image topic.");
                 return;
             }
             Err(error) => {
@@ -271,9 +264,9 @@ impl Panel for ImagePanel {
             }
         };
         if let Some(error) = &observed.render_cache.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.colored_label(ui.visuals().error_fg_color, error.message());
         }
-        let Some(texture) = &observed.render_cache.texture else {
+        let Some(DisplayedImage { texture, sample }) = &observed.render_cache.displayed else {
             ui.label("Waiting for first sample.");
             return;
         };
@@ -292,14 +285,12 @@ impl Panel for ImagePanel {
                 max: point![width as f32, height as f32],
             },
         );
-        if let Some(sample) = &observed.render_cache.sample {
-            let image_rect = eframe::egui::Rect::from_min_max(
-                painter.transform_world_to_pixel(point![0.0, 0.0]),
-                painter.transform_world_to_pixel(point![width as f32, height as f32]),
-            );
-            self.overlays
-                .paint(&painter.with_clip_rect(image_rect), sample.time());
-        }
+        let image_rect = eframe::egui::Rect::from_min_max(
+            painter.transform_world_to_pixel(point![0.0, 0.0]),
+            painter.transform_world_to_pixel(point![width as f32, height as f32]),
+        );
+        self.overlays
+            .paint(&painter.with_clip_rect(image_rect), sample.time());
         if let Some(position) = response.hover_pos() {
             let pixel = painter.transform_pixel_to_world(position);
             response.on_hover_text_at_pointer(format!("x: {:.1}, y: {:.1}", pixel.x(), pixel.y()));
@@ -341,52 +332,69 @@ fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
     }
 }
 
+struct DisplayedImage {
+    sample: SampleIdentity,
+    texture: TextureHandle,
+}
+
+#[derive(Default)]
 struct RenderedImageCache {
-    sample: Option<SampleIdentity>,
-    failed: Option<SampleIdentity>,
-    texture: Option<TextureHandle>,
-    error: Option<String>,
-    texture_name: String,
+    displayed: Option<DisplayedImage>,
+    error: Option<ImageError>,
+}
+
+enum ImageError {
+    Query(String),
+    Decode(SampleIdentity, String),
+}
+
+impl ImageError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Query(message) | Self::Decode(_, message) => message,
+        }
+    }
 }
 
 impl RenderedImageCache {
-    fn clear(&mut self) {
-        self.sample = None;
-        self.failed = None;
-        self.texture = None;
-        self.error = None;
+    fn failed(&self, sample: &Sample) -> bool {
+        matches!(&self.error, Some(ImageError::Decode(old, _)) if old.matches(sample))
     }
 
-    fn new() -> Self {
-        Self {
-            sample: None,
-            failed: None,
-            texture: None,
-            error: None,
-            texture_name: format!("twix-image-{}", Uuid::new_v4().simple()),
-        }
+    fn is_displayed(&self, sample: &Sample) -> bool {
+        self.displayed
+            .as_ref()
+            .is_some_and(|old| old.sample.matches(sample))
     }
 
     fn refresh(&mut self, context: &Context, sample: &Sample) -> bool {
-        if self.sample.as_ref().is_some_and(|old| old.matches(sample)) {
+        if self.is_displayed(sample) {
             self.error = None;
             return true;
         }
-        if self.failed.as_ref().is_some_and(|old| old.matches(sample)) {
+        if self.failed(sample) {
             return false;
         }
         match decode_color_image(sample) {
             Ok(image) => {
-                self.sample = Some(sample.into());
-                self.failed = None;
+                if let Some(displayed) = &mut self.displayed {
+                    displayed.texture.set(image, TextureOptions::NEAREST);
+                    displayed.sample = sample.into();
+                } else {
+                    self.displayed = Some(DisplayedImage {
+                        sample: sample.into(),
+                        texture: context.load_texture(
+                            &sample.topic.name,
+                            image,
+                            TextureOptions::NEAREST,
+                        ),
+                    });
+                }
                 self.error = None;
-                self.texture =
-                    Some(context.load_texture(&self.texture_name, image, TextureOptions::NEAREST));
                 true
             }
             Err(error) => {
-                self.failed = Some(sample.into());
-                self.error = Some(error.to_string());
+                self.error = Some(ImageError::Decode(sample.into(), error.to_string()));
                 false
             }
         }
@@ -481,35 +489,47 @@ mod tests {
     #[test]
     fn image_cache_preserves_good_texture_and_reuses_selected_publication() {
         let sample = |id, width| {
-            let mut value = image(id, [255, 0, 0]);
-            value.width = width;
+            let value = RosImage {
+                width,
+                height: 1,
+                step: 3,
+                encoding: "rgb8".into(),
+                data: vec![255, 0, 0],
+                ..Default::default()
+            };
             raw_sample("/image", id, id as i64, id as i64, &value)
         };
         let context = Context::default();
-        let mut cache = RenderedImageCache::new();
+        let mut cache = RenderedImageCache::default();
         let good = sample(1, 1);
+        assert!(!cache.is_displayed(&good));
         let payload = Arc::downgrade(&good.record.data);
         assert!(cache.refresh(&context, &good));
+        assert!(cache.is_displayed(&good));
         drop(good);
         assert!(
             payload.upgrade().is_none(),
             "texture cache must retain identity, not the wire payload"
         );
-        let texture = cache.texture.as_ref().unwrap().id();
+        let texture = cache.displayed.as_ref().unwrap().texture.id();
         assert!(cache.refresh(&context, &sample(1, 1)));
-        assert_eq!(cache.texture.as_ref().unwrap().id(), texture);
+        assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
         let bad = sample(2, 0);
         let payload = Arc::downgrade(&bad.record.data);
         assert!(!cache.refresh(&context, &bad));
+        assert!(cache.failed(&bad));
         drop(bad);
         assert!(
             payload.upgrade().is_none(),
             "failed images must not retain payload buffers either"
         );
-        assert_eq!(cache.texture.as_ref().unwrap().id(), texture);
+        assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
         assert!(cache.error.is_some());
         assert!(cache.refresh(&context, &sample(1, 1)));
         assert!(cache.error.is_none());
+        assert!(cache.refresh(&context, &sample(3, 1)));
+        assert!(cache.is_displayed(&sample(3, 1)));
+        assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
     }
 
     fn image(time: u64, pixel: [u8; 3]) -> RosImage {
@@ -710,7 +730,13 @@ mod tests {
         };
         assert_eq!(frame.primary.record.time, time);
         assert!(matches!(frame.inputs.last(), Some(State::Ready(records)) if records.is_empty()));
-        let texture = observed.render_cache.texture.as_ref().unwrap().id();
+        let texture = observed
+            .render_cache
+            .displayed
+            .as_ref()
+            .unwrap()
+            .texture
+            .id();
         panel.refresh(&context);
         assert_eq!(
             panel
@@ -720,9 +746,10 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .render_cache
-                .texture
+                .displayed
                 .as_ref()
                 .unwrap()
+                .texture
                 .id(),
             texture
         );
