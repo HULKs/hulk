@@ -5600,7 +5600,6 @@ dependencies = [
  "booster",
  "color-eyre",
  "kinematics",
- "linear_algebra",
  "ros-z",
  "ros-z-streams",
 ]
