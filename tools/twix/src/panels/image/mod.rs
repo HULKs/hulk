@@ -31,7 +31,7 @@ use uuid::Uuid;
 mod image_overlay;
 mod inputs;
 mod overlays;
-use inputs::SampleIdentity;
+use super::sample::SampleIdentity;
 
 pub const DEFAULT_IMAGE_TOPIC: &str = "inputs/left_image";
 
@@ -246,9 +246,9 @@ impl Panel for ImagePanel {
                 .and_then(Option::as_ref)
                 .and_then(|observed| observed.render_cache.sample.as_ref());
             if let Some(sample) = sample {
-                ui.label(format_image_time(sample.time))
+                ui.label(format_image_time(sample.time()))
                     .on_hover_text("Capture time of the displayed image");
-                ui.label(sample.type_name())
+                ui.label(&sample.type_info.name)
                     .on_hover_text("Subscribed image type");
             }
         });
@@ -298,7 +298,7 @@ impl Panel for ImagePanel {
                 painter.transform_world_to_pixel(point![width as f32, height as f32]),
             );
             self.overlays
-                .paint(&painter.with_clip_rect(image_rect), sample.time);
+                .paint(&painter.with_clip_rect(image_rect), sample.time());
         }
         if let Some(position) = response.hover_pos() {
             let pixel = painter.transform_pixel_to_world(position);
@@ -342,8 +342,8 @@ fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
 }
 
 struct RenderedImageCache {
-    sample: Option<SampleIdentity<'static>>,
-    failed: Option<SampleIdentity<'static>>,
+    sample: Option<SampleIdentity>,
+    failed: Option<SampleIdentity>,
     texture: Option<TextureHandle>,
     error: Option<String>,
     texture_name: String,
@@ -368,17 +368,16 @@ impl RenderedImageCache {
     }
 
     fn refresh(&mut self, context: &Context, sample: &Sample) -> bool {
-        let identity = SampleIdentity::from(sample);
-        if self.sample.as_ref().is_some_and(|old| *old == identity) {
+        if self.sample.as_ref().is_some_and(|old| old.matches(sample)) {
             self.error = None;
             return true;
         }
-        if self.failed.as_ref().is_some_and(|old| *old == identity) {
+        if self.failed.as_ref().is_some_and(|old| old.matches(sample)) {
             return false;
         }
         match decode_color_image(sample) {
             Ok(image) => {
-                self.sample = Some(identity.into_owned());
+                self.sample = Some(sample.into());
                 self.failed = None;
                 self.error = None;
                 self.texture =
@@ -386,7 +385,7 @@ impl RenderedImageCache {
                 true
             }
             Err(error) => {
-                self.failed = Some(identity.into_owned());
+                self.failed = Some(sample.into());
                 self.error = Some(error.to_string());
                 false
             }
@@ -412,9 +411,9 @@ fn format_image_time(time: Time) -> String {
 mod tests {
     use super::*;
     use crate::backend::RobotBackend;
+    pub(super) use crate::panels::tests::raw_sample;
     use eframe::egui::Color32;
-    use ros_z::{message::WireEncoder, time::Time};
-    use ros_z_debug::query::{RawRecord, TopicInfo};
+    use ros_z::time::Time;
     use std::{
         sync::{
             Arc,
@@ -427,31 +426,6 @@ mod tests {
         object_detection::{Object, RobocupObjectLabel},
         time_wrapper::TimeWrapper,
     };
-
-    pub(super) fn raw_sample<T: Message>(
-        topic: &str,
-        id: u64,
-        time: i64,
-        source_time: i64,
-        value: &T,
-    ) -> Sample {
-        Sample {
-            topic: TopicInfo {
-                name: topic.into(),
-                type_info: T::type_info(),
-                schema: None,
-                error: None,
-            },
-            record: Arc::new(RawRecord {
-                publication: None,
-                id,
-                time: Time::from_nanos(time),
-                source_time: Time::from_nanos(source_time),
-                log_time: None,
-                data: T::Codec::serialize(value).unwrap().into(),
-            }),
-        }
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nv12_image_uses_publication_source_time() {
