@@ -9,6 +9,7 @@ mod state;
 mod tests;
 
 use crate::ImuBiasEstimate;
+pub(crate) use state::RobotCamera;
 pub use state::State;
 use state::*;
 

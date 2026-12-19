@@ -5,6 +5,7 @@ members = [
   "crates/argument_parsers",
   "crates/bevyhavior_simulator",
   "crates/booster",
+  "crates/camera_lookup",
   "crates/coordinate_systems",
   "crates/egui_bevy",
   "crates/filtering",
@@ -125,6 +126,7 @@ button_event_bridge = { path = "crates/nodes/button_event_bridge" }
 button_event_handler = { path = "crates/nodes/button_event_handler" }
 bytemuck = "1"
 byteorder = "1.5.0"
+camera_lookup = { path = "crates/camera_lookup" }
 camera_matrix_calculator = { path = "crates/nodes/camera_matrix_calculator" }
 cdr = "0.2.4"
 chrono = "0.4.39"

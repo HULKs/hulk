@@ -3,6 +3,7 @@ use crate::test_support::{global_config, parameters};
 use crate::{DetectedVisualFeature, DetectedVisualFeatures, features::filter_detections};
 use linear_algebra::point;
 use ndarray::array;
+use projection::Pinhole;
 use types::field_dimensions::FieldDimensions;
 use types::object_detection::RobocupObjectLabel;
 
@@ -556,7 +557,7 @@ fn single_prior_covariance_matches_finite_differences() {
     });
     let covariance = factor * factor.transpose();
     let robot_to_camera = Isometry3::wrap(pose([0.15, 0.07, 0.08], [3.0, 0.05, -0.1]).inverse());
-    let intrinsic = Intrinsic::new(vector![430.0, 520.0], point![320.0, 240.0]);
+    let intrinsic = Pinhole::new(vector![430.0, 520.0], point![320.0, 240.0]);
     let point = point![0.5, -0.3, 0.0];
     let parameters = parameters();
     let floor = covariance_floor(Isometry3::wrap(field_pose.cast()), &parameters);
@@ -566,8 +567,7 @@ fn single_prior_covariance_matches_finite_differences() {
     };
     let projected = project_landmark(
         Isometry3::<Robot, Field>::wrap(field_pose).inverse() * point,
-        robot_to_camera,
-        intrinsic,
+        &CameraMatrix::new(robot_to_camera, intrinsic),
         &noise,
     )
     .unwrap();

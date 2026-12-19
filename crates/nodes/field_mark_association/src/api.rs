@@ -1,6 +1,6 @@
-use coordinate_systems::{Camera, Field, Ground, ImuReference, Robot};
-use linear_algebra::{Isometry3, Orientation2, Orientation3, Rotation3};
-use projection::intrinsic::Intrinsic;
+use coordinate_systems::{Field, Ground, ImuReference, LeftCameraPixel, Robot};
+use linear_algebra::{Orientation2, Orientation3, Rotation3};
+use projection::CameraMatrix;
 use ros_z::time::Time;
 pub use types::localization::HeadingConstraint;
 use types::{
@@ -55,8 +55,7 @@ pub struct AssociationInput<'a> {
     pub attitude: Option<Orientation3<ImuReference>>,
     pub tracking: Option<&'a PoseEstimate<Robot, Field>>,
     pub visual_features: &'a DetectedVisualFeatures,
-    pub robot_to_camera: Isometry3<Robot, Camera>,
-    pub camera_intrinsic: Intrinsic,
+    pub robot_to_camera_pixel: &'a CameraMatrix<Robot, LeftCameraPixel>,
     pub field_dimensions: &'a FieldDimensions,
     pub time: Time,
 }
@@ -66,8 +65,7 @@ pub struct GlobalAssociationInput<'a> {
     pub visual_features: &'a DetectedVisualFeatures,
     /// Rotation that levels the robot at exposure time without applying its heading.
     pub robot_to_ground: Rotation3<Robot, Ground>,
-    pub robot_to_camera: Isometry3<Robot, Camera>,
-    pub camera_intrinsic: Intrinsic,
+    pub robot_to_camera_pixel: &'a CameraMatrix<Robot, LeftCameraPixel>,
     pub field_dimensions: &'a FieldDimensions,
     pub parameters: &'a GlobalLocalizerParameters,
     pub heading: Option<HeadingConstraint>,
@@ -129,8 +127,7 @@ impl AssociationMap {
             GlobalAssociationInput {
                 visual_features: input.visual_features,
                 robot_to_ground: Rotation3::from_euler_angles(roll, pitch, 0.0),
-                robot_to_camera: input.robot_to_camera,
-                camera_intrinsic: input.camera_intrinsic,
+                robot_to_camera_pixel: input.robot_to_camera_pixel,
                 field_dimensions: input.field_dimensions,
                 parameters: &parameters.global_localizer,
                 heading,
@@ -179,15 +176,17 @@ pub fn associate_global_visual_features(
 mod tests {
     use super::*;
     use crate::{DetectedVisualFeature, test_support::parameters};
-    use linear_algebra::point;
+    use coordinate_systems::Camera;
+    use linear_algebra::{Isometry3, point};
     use nalgebra::{Matrix6, vector};
+    use projection::Pinhole;
     use types::object_detection::RobocupObjectLabel;
 
     #[test]
     fn only_a_tracking_miss_allows_global_recovery() {
         let field = FieldDimensions::SPL_2025;
         let map = LandmarkMap::new(&field);
-        let intrinsic = Intrinsic::new(vector![500.0, 500.0], point![320.0, 240.0]);
+        let intrinsic = Pinhole::new(vector![500.0, 500.0], point![320.0, 240.0]);
         let robot_to_camera =
             Isometry3::<Robot, Camera>::wrap(nalgebra::Isometry3::rotation(vector![
                 std::f32::consts::PI,
@@ -201,7 +200,7 @@ mod tests {
                     let point = map.landmarks[id].xy;
                     let camera = robot_to_camera * point![point.x(), point.y(), -1.0];
                     DetectedVisualFeature {
-                        pixel: intrinsic.project(camera.coords()),
+                        pixel: intrinsic.project(camera.coords()).unwrap(),
                         confidence: 0.95,
                     }
                 })
@@ -224,8 +223,7 @@ mod tests {
             attitude: Some(Orientation3::from_euler_angles(0.0, 0.0, 0.0)),
             tracking: Some(&miss),
             visual_features: &features,
-            robot_to_camera,
-            camera_intrinsic: intrinsic,
+            robot_to_camera_pixel: &CameraMatrix::new(robot_to_camera, intrinsic),
             field_dimensions: &field,
             time: Time::from_nanos(1),
         };

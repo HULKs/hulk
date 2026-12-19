@@ -2394,6 +2394,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "camera_lookup"
+version = "0.1.0"
+dependencies = [
+ "coordinate_systems",
+ "kinematics",
+ "linear_algebra",
+ "projection",
+ "ros-z",
+ "types",
+]
+
+[[package]]
 name = "camera_matrix_calculator"
 version = "0.1.0"
 dependencies = [
@@ -5910,6 +5922,7 @@ name = "localization-3d"
 version = "0.1.0"
 dependencies = [
  "booster",
+ "camera_lookup",
  "color-eyre",
  "coordinate_systems",
  "field_mark_association",

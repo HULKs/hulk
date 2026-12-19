@@ -167,12 +167,14 @@ fn tracking_uses_raw_image_features_even_when_their_rays_reach_the_horizon() {
         0.0
     ]));
     let observe = |field: Point2<Field>| {
-        let pixel = intrinsic().project(
-            (robot_to_camera
-                * Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast()).inverse()
-                * field.extend(0.0))
-            .coords(),
-        );
+        let pixel = intrinsic()
+            .project(
+                (robot_to_camera
+                    * Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast()).inverse()
+                    * field.extend(0.0))
+                .coords(),
+            )
+            .unwrap();
         // A shared camera height error can explain the elevation residuals. The observed rays are
         // horizontal, though, so they never hit the ground.
         DetectedVisualFeature {
@@ -198,7 +200,8 @@ fn tracking_uses_raw_image_features_even_when_their_rays_reach_the_horizon() {
     });
     geometry.covariance[(5, 5)] = 0.25_f64.powi(2);
     let mut input = input(&features, &geometry);
-    input.robot_to_camera = robot_to_camera;
+    let camera = CameraMatrix::new(robot_to_camera, intrinsic());
+    input.robot_to_camera_pixel = &camera;
     assert!(
         solver::preprocess(global_input(input, &global_config()))
             .unwrap()
