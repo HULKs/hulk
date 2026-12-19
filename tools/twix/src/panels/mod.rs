@@ -1,6 +1,10 @@
 mod audio;
 mod behavior_tree;
+#[allow(dead_code)]
+mod field_markings;
 mod image;
+#[allow(dead_code)]
+mod localized_image;
 mod map;
 mod map_observation;
 mod parameter;
@@ -52,6 +56,10 @@ mod tests {
                 data: T::Codec::serialize(value).unwrap().into(),
             }),
         }
+    }
+
+    pub(super) fn sample<T: Message>(topic: &str, id: u64, time: i64, value: &T) -> Sample {
+        raw_sample(topic, id, time, time, value)
     }
 
     pub(super) fn tracking_estimate(time: i64, x: f64) -> LocalizationEstimate {
