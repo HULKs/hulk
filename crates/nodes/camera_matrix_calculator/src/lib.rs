@@ -60,11 +60,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let camera_matrix_pub = node
-        .publisher::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .publisher::<CameraMatrix>("camera_matrix")
         .build()
         .await?;
     let camera_geometry_pub = node
-        .publisher::<TimeWrapper<CameraGeometry>>("camera_geometry")
+        .publisher::<CameraGeometry>("camera_geometry")
         .build()
         .await?;
 
@@ -89,28 +89,14 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             &camera_info,
             ground.as_ref().and_then(|ground| ground.inner.as_ref()),
         );
-        camera_geometry_pub
-            .publish(
-                time_stamp,
-                &TimeWrapper {
-                    time: time_stamp,
-                    inner: geometry,
-                },
-            )
-            .await?;
+        camera_geometry_pub.publish(time_stamp, &geometry).await?;
 
         let Some(camera_matrix) = matrix else {
             continue;
         };
 
         camera_matrix_pub
-            .publish(
-                time_stamp,
-                &TimeWrapper {
-                    time: time_stamp,
-                    inner: camera_matrix,
-                },
-            )
+            .publish(time_stamp, &camera_matrix)
             .await?;
     }
 }
