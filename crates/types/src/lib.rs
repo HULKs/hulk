@@ -5,7 +5,6 @@ pub mod ball_position;
 pub mod behavior_tree;
 pub mod bounding_box;
 pub mod buttons;
-pub mod camera_geometry;
 pub mod controller_input;
 pub mod fall_detection;
 pub mod fall_down_state;
