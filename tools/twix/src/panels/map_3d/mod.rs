@@ -20,11 +20,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
     camera_geometry::CameraGeometry, field_dimensions::FieldDimensions,
-    localization::LocalizationStatus, time_wrapper::TimeWrapper, world_state::BallState,
+    localization::LocalizationStatus, time_wrapper::TimeWrapper,
+    visual_localization::VisualLocalizationFrame as FieldMarkAssociations, world_state::BallState,
 };
 
 use super::{
-    localized_image::{POSE_WINDOW, camera_at, geometry_input, localization_at},
+    localized_image::{
+        POSE_WINDOW, associations_input, camera_at, geometry_input, localization_at,
+    },
     map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, samples},
     sample::{source, timed_input},
 };
@@ -34,6 +37,7 @@ use crate::{
 };
 use transforms::*;
 
+mod associations;
 mod ball;
 mod camera;
 mod field;
@@ -47,6 +51,7 @@ struct Settings {
     field: bool,
     robot: bool,
     camera: bool,
+    associations: bool,
     ball: bool,
 }
 
@@ -56,6 +61,7 @@ impl Default for Settings {
             field: true,
             robot: true,
             camera: true,
+            associations: false,
             ball: true,
         }
     }
@@ -68,12 +74,14 @@ struct ViewerData {
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
     camera_geometry: Option<CameraGeometry>,
     camera_frame: Option<Sample>,
+    field_mark_associations: Option<Arc<SampleRecord<TimeWrapper<FieldMarkAssociations>>>>,
     ball: Option<BallState>,
 }
 
 struct Slots {
     kinematics: [usize; 2],
     geometry: Option<usize>,
+    associations: Option<usize>,
     ball: Option<usize>,
 }
 
@@ -132,13 +140,18 @@ impl Observations {
             },
         };
         let kinematics = [before, after].map(|input| push(&mut inputs, input));
-        let geometry = if settings.camera {
+        let geometry = if settings.camera || settings.associations {
             let geometry = geometry_input()?;
             if settings.camera {
                 primary =
                     camera_anchor(live, &[inputs[ESTIMATE].clone(), geometry.clone()], primary)?;
             }
             Some(push(&mut inputs, geometry))
+        } else {
+            None
+        };
+        let associations = if settings.associations {
+            Some(push(&mut inputs, associations_input()?))
         } else {
             None
         };
@@ -159,6 +172,7 @@ impl Observations {
             slots: Slots {
                 kinematics,
                 geometry,
+                associations,
                 ball,
             },
             camera: settings.camera,
@@ -189,6 +203,15 @@ impl ViewerData {
         let camera_geometry = slots
             .geometry
             .and_then(|slot| camera_at(samples(frame, slot).ok()?, time).ok()?);
+        let field_mark_associations = slots.associations.and_then(|slot| {
+            let status = status?;
+            input::<TimeWrapper<FieldMarkAssociations>>(frame, slot)
+                .ok()?
+                .filter(|record| {
+                    record.value.inner.epoch == status.epoch
+                        && record.value.inner.generation == status.generation
+                })
+        });
         let ball = slots
             .ball
             .and_then(|slot| input::<Option<BallState>>(frame, slot).unwrap_or_default())
@@ -202,6 +225,7 @@ impl ViewerData {
             robot_kinematics,
             camera_geometry,
             camera_frame,
+            field_mark_associations,
             ball,
         })
     }
@@ -258,6 +282,7 @@ impl Panel for Map3DPanel {
                             },
                         ),
                         (camera::update_camera_image, camera::update_camera_viewport).chain(),
+                        associations::update,
                     ),
                 );
             widget.bevy_app.finish();
@@ -280,6 +305,7 @@ impl Panel for Map3DPanel {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
             ui.checkbox(&mut self.settings.camera, "Camera");
+            ui.checkbox(&mut self.settings.associations, "Associations");
             ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
@@ -305,6 +331,7 @@ impl Panel for Map3DPanel {
         if self.observations.as_ref().is_none_or(|observations| {
             binding_changed
                 || observations.camera != self.settings.camera
+                || observations.slots.associations.is_some() != self.settings.associations
                 || observations.slots.ball.is_some() != self.settings.ball
                 || observations.live != Observations::live(&context)
         }) {
