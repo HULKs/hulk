@@ -1,20 +1,17 @@
 use std::time::Duration;
 
+use color_eyre::eyre::eyre;
 use coordinate_systems::{Field, Ground, Robot};
 use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
 use linear_algebra::{Isometry2, Isometry3, point, vector};
-use ros_z::{
-    qos::{QosDurability, QosProfile},
-    time::Time,
-};
+use ros_z::time::Time;
 use ros_z_debug::{
-    ObservationPolicy, RetentionPolicy, TopicObservation,
+    RetentionPolicy, TopicObservation,
     query::{TimeEncoding, TimeProjection},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use types::{
-    field_dimensions::FieldDimensions,
     localization::{
         LocalizationEstimate, LocalizationState, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
         project_ground_to_field,
@@ -22,6 +19,8 @@ use types::{
     time_wrapper::TimeWrapper,
 };
 
+use self::observation::MapData;
+use super::map_observation::MapObservation;
 use crate::{
     backend::RobotBackend,
     panel::{Panel, PanelCreationContext, PanelUiContext},
@@ -31,11 +30,10 @@ use twix_visualization::{
     zoom_and_pan::ZoomAndPanTransform,
 };
 
-use self::layer::{EnabledLayer, Layer};
+use self::layer::EnabledLayer;
 
 mod layer;
 mod layers;
-#[allow(dead_code)]
 mod observation;
 
 struct GroundToField {
@@ -70,10 +68,6 @@ impl GroundToField {
         }
     }
 
-    fn latest(&self) -> Option<Isometry2<Ground, Field>> {
-        self.project(&self.localization.latest()?.value)
-    }
-
     fn nearest(&self, time: Time) -> Option<Isometry2<Ground, Field>> {
         let estimate = self.localization.get_nearest(time)?;
         if estimate.value.time.abs_diff(time) > MAX_GROUND_POSE_TIME_DISTANCE {
@@ -98,45 +92,11 @@ enum PlotType {
     Ground,
 }
 
-trait GenericLayer {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    );
-}
-
-impl<T: Layer<Field>> GenericLayer for EnabledLayer<T, Field> {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        _ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    ) {
-        self.paint_or_disable(painter, field_dimensions)
-    }
-}
-
-impl<T: Layer<Ground>> GenericLayer for EnabledLayer<T, Ground> {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    ) {
-        self.paint_or_disable(
-            &painter.transform_painter(ground_to_field.inverse()),
-            field_dimensions,
-        )
-    }
-}
-
 pub struct MapPanel {
     current_plot_type: PlotType,
 
-    field_dimensions: TopicObservation<FieldDimensions>,
-    ground_to_field: GroundToField,
+    observations: Result<MapObservation, String>,
+    data: MapData,
     zoom_and_pan: ZoomAndPanTransform,
 
     field: EnabledLayer<layers::Field, Field>,
@@ -172,21 +132,7 @@ impl Panel for MapPanel {
         let obstacle_filter = EnabledLayer::new(context.backend.clone(), context.value, false);
         let voronoi_cells = EnabledLayer::new(context.backend.clone(), context.value, false);
 
-        let runtime_handle = context.backend.runtime_handle().clone();
-        let _runtime_context = runtime_handle.enter();
-        let field_dimensions = context
-            .backend
-            .observer()
-            .observe_typed("field_dimensions")
-            .expect("failed to construct field_dimensions observer")
-            .policy(
-                ObservationPolicy::default().with_subscriber_qos(QosProfile {
-                    durability: QosDurability::TransientLocal,
-                    ..Default::default()
-                }),
-            )
-            .spawn();
-        let ground_to_field = GroundToField::new(&context.backend);
+        let observations = MapData::observe(&context).map_err(|error| error.to_string());
 
         let current_plot_type = context
             .value
@@ -201,8 +147,8 @@ impl Panel for MapPanel {
 
         Self {
             current_plot_type,
-            field_dimensions,
-            ground_to_field,
+            observations,
+            data: MapData::default(),
             zoom_and_pan,
             field,
             ball_search_heatmap,
@@ -264,17 +210,43 @@ impl Panel for MapPanel {
             });
     }
 
-    fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
-        let field_dimensions: FieldDimensions = match self.field_dimensions.latest().as_deref() {
-            Some(sample_record) => sample_record.value,
+    fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
+        let binding_changed = self
+            .observations
+            .as_ref()
+            .is_ok_and(|observation| !observation.is_bound(&context));
+        if binding_changed {
+            self.data = MapData::default();
+        }
+        if binding_changed || self.observations.is_err() {
+            self.observations = MapData::observe(&context).map_err(|error| error.to_string());
+        }
+        let result = match &mut self.observations {
+            Ok(observation) => observation.update(false, MapData::from_frame),
+            Err(error) => Err(eyre!("{error}")),
+        };
+        match result {
+            Ok(Some(data)) => self.data = data,
+            Ok(None) => {}
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+            }
+        }
+        let field_dimensions = match self.data.field_dimensions {
+            Some(dimensions) => dimensions,
             None => {
                 ui.label("no response for field dimensions");
                 return;
             }
         };
 
-        let ground_to_field = self.ground_to_field.latest().unwrap_or_default();
-        let (response, mut painter) = match self.current_plot_type {
+        let field_visible =
+            self.current_plot_type == PlotType::Field || self.data.ground_to_field.is_some();
+        let ground_visible =
+            self.current_plot_type == PlotType::Ground || self.data.ground_to_field.is_some();
+        // Without localization we can draw the origin in Ground but not the field pose.
+        let ground_to_field = self.data.ground_to_field.unwrap_or_default();
+        let (response, mut field_painter) = match self.current_plot_type {
             PlotType::Field => {
                 let width = field_dimensions.width;
                 let length = field_dimensions.length;
@@ -300,38 +272,42 @@ impl Panel for MapPanel {
                 (response, painter.transform_painter(ground_to_field))
             }
         };
-        self.zoom_and_pan.apply(ui, &mut painter, &response);
+        self.zoom_and_pan.apply(ui, &mut field_painter, &response);
+        let ground_painter = field_painter.transform_painter(ground_to_field.inverse());
 
         // draw largest layers first so they don't obscure smaller ones
-        self.field
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-
-        self.ball_search_heatmap
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.path_obstacles
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.obstacles
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.path
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.robot_pose
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.odometry
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_percepts
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_position
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_filter
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.obstacle_filter
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.voronoi_cells
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
+        if field_visible {
+            self.field.paint(&field_painter, &field_dimensions);
+            self.ball_search_heatmap
+                .paint(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.path_obstacles
+                .paint(&ground_painter, &field_dimensions);
+            self.obstacles.paint(&ground_painter, &field_dimensions);
+            self.path.paint(&ground_painter, &field_dimensions);
+            self.robot_pose.paint(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.odometry.paint(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.ball_percepts.paint(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.ball_position.paint(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.ball_filter.paint(&ground_painter, &field_dimensions);
+            self.obstacle_filter
+                .paint(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.voronoi_cells.paint(&field_painter, &field_dimensions);
+        }
     }
 }
 
-#[allow(dead_code)]
 fn ground_to_field_at(
     estimate: &LocalizationEstimate,
     status: &LocalizationStatus,
