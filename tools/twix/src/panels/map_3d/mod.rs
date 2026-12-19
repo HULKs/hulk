@@ -371,3 +371,109 @@ fn position_camera_once(
         camera.last_anchor_depth = -(transform.translation.length() as f64);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::{
+        map_observation::DisplayedFrame,
+        tests::{sample, tracking_estimate, tracking_status},
+    };
+    use linear_algebra::{Isometry2, point};
+    use ros_z::time::Time;
+    use ros_z_debug::query::plan::{State, Value as PlanValue};
+
+    fn frame(time: i64, x: f64) -> Frame {
+        let estimate = tracking_estimate(time, x);
+        let status = tracking_status(time);
+        let ball = Some(BallState {
+            ball_in_field: point![x as f32, 1.0],
+            ..BallState::new_at_center(Isometry2::identity())
+        });
+        Frame {
+            primary: sample("/image", time as u64, time, &RosImage::default()),
+            inputs: vec![
+                State::Ready(vec![]),
+                State::Ready(vec![sample("/status", 2, time, &status)]),
+                State::Ready(vec![sample("/estimate", 3, time, &estimate)]),
+                State::Ready(vec![]),
+                State::Ready(vec![]),
+                State::Ready(vec![sample("/ball", 4, time, &ball)]),
+            ],
+        }
+    }
+
+    #[test]
+    fn seeks_replace_the_scene_only_with_a_resolved_frame() -> Result<()> {
+        let slots = Slots {
+            kinematics: [3, 4],
+            geometry: None,
+            associations: None,
+            ball: Some(5),
+        };
+        let mut cached = DisplayedFrame::default();
+        let mut apply =
+            |state| cached.update(&state, |frame| ViewerData::from_frame(frame, &slots));
+        let ready = |frame| State::Ready(PlanValue::Frames(vec![frame]));
+        let t = 1_000_000_000;
+        let first = frame(t, 3.0);
+        let at = |time| {
+            let value = TimeWrapper {
+                time: Time::from_nanos(time),
+                inner: RobotKinematics::default(),
+            };
+            vec![sample("/robot_kinematics", time as u64, time, &value)]
+        };
+        let mut corrupt = at(t);
+        Arc::get_mut(&mut corrupt[0].record).unwrap().data = Default::default();
+        for (before, after, expected) in [
+            (at(0), vec![], Some(0)),
+            (vec![], at(t + 1), Some(t + 1)),
+            (at(t - 1), at(t + 2), Some(t - 1)),
+            (at(t - 2), at(t + 1), Some(t + 1)),
+            (at(t - 1), at(t + 1), Some(t - 1)),
+            (corrupt, at(t + 1), Some(t + 1)),
+            (vec![], vec![], None),
+        ] {
+            let mut candidate = first.clone();
+            candidate.inputs[3] = State::Ready(before);
+            candidate.inputs[4] = State::Ready(after);
+            let data = apply(ready(candidate))?.unwrap();
+            let selected = data
+                .robot_kinematics
+                .as_ref()
+                .map(|record| record.value.time);
+            assert_eq!(selected, expected.map(Time::from_nanos));
+        }
+        assert!(apply(ready(first.clone()))?.is_none());
+        assert!(apply(State::Pending)?.is_none());
+        assert!(apply(State::Failed("query failed".into())).is_err());
+        let next = frame(10, 1.0);
+        let mut incomplete = next.clone();
+        incomplete.inputs[ESTIMATE] = State::Pending;
+        assert!(apply(ready(incomplete)).is_err());
+        let mut malformed = next.clone();
+        let mut status = samples(&next, STATUS)?[0].clone();
+        Arc::make_mut(&mut status.record).data = Default::default();
+        malformed.inputs[STATUS] = State::Ready(vec![status]);
+        assert!(apply(ready(malformed)).is_err());
+        assert!(apply(ready(first))?.is_none());
+        let data = apply(ready(next.clone()))?.unwrap();
+        assert!(data.robot_kinematics.is_none());
+        assert_eq!(data.localization.unwrap().inner.translation.x, 1.0);
+        assert_eq!(data.ball.unwrap().ball_in_field.x(), 1.0);
+        assert!(Arc::ptr_eq(
+            &data.camera_frame.unwrap().record,
+            &next.primary.record
+        ));
+        let mut without_pose = frame(20, 2.0);
+        without_pose.inputs[ESTIMATE] = State::Ready(vec![]);
+        let data = apply(ready(without_pose))?.unwrap();
+        assert!(data.localization.is_none());
+
+        let empty = State::Ready(PlanValue::Frames(vec![]));
+        assert!(apply(empty.clone())?.unwrap().camera_frame.is_none());
+        assert!(apply(empty)?.is_none());
+        Ok(())
+    }
+}
