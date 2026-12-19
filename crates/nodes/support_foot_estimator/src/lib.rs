@@ -42,9 +42,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let robot_kinematics_cache = node
-        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .subscriber::<RobotKinematics>("robot_kinematics")
         .cache(10)
-        .with_stamp(|wrapper| wrapper.time)
         .build()
         .await?;
     let fall_detection_cache = node
@@ -72,11 +71,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
 
         let imu_source_time = imu_state.source_time;
 
-        let maybe_robot_kinematics_wrapper = robot_kinematics_cache.get_nearest(imu_source_time);
+        let maybe_robot_kinematics = robot_kinematics_cache.get_nearest(imu_source_time);
         let maybe_fall_detection = fall_detection_cache.get_nearest(imu_source_time);
 
-        let (Some(robot_kinematics_wrapper), Some(fall_detection)) =
-            (maybe_robot_kinematics_wrapper, maybe_fall_detection)
+        let (Some(robot_kinematics), Some(fall_detection)) =
+            (maybe_robot_kinematics, maybe_fall_detection)
         else {
             continue;
         };
@@ -85,7 +84,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             &parameters,
             imu_state.roll_pitch_yaw.x(),
             imu_state.roll_pitch_yaw.y(),
-            &robot_kinematics_wrapper.inner,
+            &robot_kinematics,
             last_support_foot,
         );
 

@@ -31,7 +31,7 @@ pub(super) struct Processor {
     committed: Option<Time>,
     late: u64,
     last_foot: Option<Time>,
-    latest_feet: Option<TimeWrapper<RobotKinematics>>,
+    latest_feet: Option<(Time, RobotKinematics)>,
     updated: bool,
     measurements: usize,
 }
@@ -104,10 +104,10 @@ impl Processor {
         }
         if self.tracker.motion.is_none()
             && let Some(imu) = imu
-            && let Some(feet) = &self.latest_feet
-            && time.abs_diff(feet.time) <= p.timing.startup_kinematics_freshness
+            && let Some((feet_time, feet)) = &self.latest_feet
+            && time.abs_diff(*feet_time) <= p.timing.startup_kinematics_freshness
         {
-            let pose = initial_robot_to_local_from_imu(&imu, &feet.inner)
+            let pose = initial_robot_to_local_from_imu(&imu, feet)
                 .inner
                 .cast::<f64>();
             if pose.to_homogeneous().iter().all(|v| v.is_finite()) {
@@ -127,12 +127,12 @@ impl Processor {
             || self
                 .last_foot
                 .is_none_or(|last| time.abs_diff(last) >= UNSUPPORTED_FOOT_INTERVAL))
-            && let Some(feet) = &self.latest_feet
-            && feet.time == time
+            && let Some((feet_time, feet)) = &self.latest_feet
+            && *feet_time == time
         {
             let feet = [
-                feet.inner.left_leg.sole_to_robot.inner.translation.vector,
-                feet.inner.right_leg.sole_to_robot.inner.translation.vector,
+                feet.left_leg.sole_to_robot.inner.translation.vector,
+                feet.right_leg.sole_to_robot.inner.translation.vector,
             ];
             motion
                 .filter
@@ -165,7 +165,6 @@ impl Processor {
                 .chain(imu.linear_acceleration.inner.iter())
                 .all(|v| v.is_finite())
         });
-        let feet = feet.filter(|feet| feet.time == time);
         self.measurements += [
             imu.is_some(),
             objects.is_some(),
@@ -177,7 +176,7 @@ impl Processor {
         .filter(|present| *present)
         .count();
         if let Some(feet) = feet {
-            self.latest_feet = Some(feet);
+            self.latest_feet = Some((time, feet));
         }
         self.advance(time, imu, p);
         self.observe_legs(time, legs);
@@ -284,10 +283,7 @@ mod tests {
     }
 
     fn feed(processor: &mut Processor, time: Time, now: Time, imu: Option<ImuState>, feet: bool) {
-        let feet = feet.then(|| TimeWrapper {
-            time,
-            inner: RobotKinematics::default(),
-        });
+        let feet = feet.then(RobotKinematics::default);
         let inputs = (imu, None, None, None, feet);
         let _ = processor.process(time, now, inputs, &parameters(), || None, |_, _, _| None);
     }

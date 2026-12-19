@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use types::fall_detection::{FallDetection, Posture};
 use types::odometry::KinematicOdometryDelta;
-use types::time_wrapper::TimeWrapper;
 
 const DELTA_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const MAX_SAMPLE_GAP: Duration = Duration::from_millis(100);
@@ -45,7 +44,7 @@ pub struct EstimatorInput<'a> {
     pub time: Time,
     /// Robot attitude at the encoder timestamp.
     pub imu_state: &'a ImuState,
-    pub robot_kinematics: Option<&'a TimeWrapper<RobotKinematics>>,
+    pub robot_kinematics: Option<(Time, &'a RobotKinematics)>,
     pub fall_detection: Option<&'a FallDetection>,
 }
 
@@ -70,17 +69,15 @@ impl OdometryEstimator {
         parameters: &Parameters,
     ) -> Option<Pose2<Odometry>> {
         self.delta = None;
-        let Some(robot_kinematics) = input.robot_kinematics else {
+        let Some((time, robot_kinematics)) = input.robot_kinematics else {
             self.clear_contact_tracking();
             return None;
         };
-        let time = robot_kinematics.time;
         // Ignore late or duplicate readings without moving the reference pose.
         if self.last_kinematics_time.is_some_and(|last| time <= last) {
             return None;
         }
         self.last_kinematics_time = Some(time);
-        let robot_kinematics = &robot_kinematics.inner;
         if !input
             .imu_state
             .roll_pitch_yaw
@@ -343,11 +340,8 @@ mod tests {
         kinematics_with_heights(left_x, -0.02, right_x, 0.0)
     }
 
-    fn sample(milliseconds: i64, inner: RobotKinematics) -> TimeWrapper<RobotKinematics> {
-        TimeWrapper {
-            time: Time::from_nanos(milliseconds * 1_000_000),
-            inner,
-        }
+    fn sample(milliseconds: i64, inner: RobotKinematics) -> (Time, RobotKinematics) {
+        (Time::from_nanos(milliseconds * 1_000_000), inner)
     }
 
     fn kinematics_with_heights(
@@ -373,13 +367,13 @@ mod tests {
 
     fn input<'a>(
         imu_state: &'a ImuState,
-        feet: &'a TimeWrapper<RobotKinematics>,
+        feet: &'a (Time, RobotKinematics),
         fall_detection: Option<&'a FallDetection>,
     ) -> EstimatorInput<'a> {
         EstimatorInput {
-            time: feet.time,
+            time: feet.0,
             imu_state,
-            robot_kinematics: Some(feet),
+            robot_kinematics: Some((feet.0, &feet.1)),
             fall_detection,
         }
     }
@@ -527,7 +521,7 @@ mod tests {
                 EstimatorInput {
                     time: Time::from_nanos(imu_ms * 1_000_000),
                     imu_state: &imu,
-                    robot_kinematics: Some(&feet),
+                    robot_kinematics: Some((feet.0, &feet.1)),
                     fall_detection: Some(&ready),
                 },
                 &parameters,
@@ -577,9 +571,9 @@ mod tests {
                 let feet = sample(milliseconds, feet);
                 let pose = estimator.update(
                     EstimatorInput {
-                        time: feet.time,
+                        time: feet.0,
                         imu_state: &imu(yaw),
-                        robot_kinematics: valid.then_some(&feet),
+                        robot_kinematics: valid.then_some((feet.0, &feet.1)),
                         fall_detection: state,
                     },
                     &parameters,
@@ -661,7 +655,7 @@ mod tests {
                     EstimatorInput {
                         time: Time::from_nanos(milliseconds * 1_000_000),
                         imu_state: &imu,
-                        robot_kinematics: valid.then_some(&feet),
+                        robot_kinematics: valid.then_some((feet.0, &feet.1)),
                         fall_detection: Some(state),
                     },
                     &parameters,
