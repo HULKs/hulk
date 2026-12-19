@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use linear_algebra::{IntoTransform, Vector3, point};
 use nalgebra::{Isometry3, Vector2};
-use projection::intrinsic::Intrinsic;
+use projection::Pinhole;
 use types::visual_localization::{
     FieldMarkAssociation, VisualAssociationSource, VisualLocalizationFrame,
 };
@@ -89,7 +89,7 @@ pub(crate) fn image() -> VisualLocalizationFrame {
         source: VisualAssociationSource::Global,
         robot_to_camera: Isometry3::rotation(nalgebra::Vector3::x() * std::f32::consts::PI)
             .framed_transform(),
-        camera_intrinsic: Intrinsic::new(Vector2::repeat(400.), point![320., 240.]),
+        camera_intrinsic: Pinhole::new(Vector2::repeat(400.), point![320., 240.]),
         associations: [(-0.5, -0.4), (0.5, -0.4), (0.5, 0.4), (-0.5, 0.4)]
             .map(|(x, y)| FieldMarkAssociation {
                 detection: point![320. + 400. * x, 240. - 400. * y],

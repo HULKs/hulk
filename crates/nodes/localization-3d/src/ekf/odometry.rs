@@ -2,10 +2,7 @@ use nalgebra::{
     Isometry3, Matrix1, Matrix2, Matrix3, Matrix6, Rotation2, SMatrix, Vector2, Vector3, Vector6,
     vector,
 };
-use types::{
-    camera_geometry::CameraGeometry, odometry::KinematicOdometryDelta,
-    visual_odometry::VisualOdometer,
-};
+use types::{odometry::KinematicOdometryDelta, visual_odometry::VisualOdometer};
 
 use super::{
     CHI_SQUARED_1D_999, CHI_SQUARED_2D_99, CHI_SQUARED_3D_999, CHI_SQUARED_6D_99, lie, state::*,
@@ -156,7 +153,7 @@ impl State {
     fn visual_odometry_model(
         &self,
         sample: &VisualOdometer,
-        camera: &CameraGeometry,
+        camera: &RobotCamera,
     ) -> Option<(SMatrix<f64, 6, DIM>, Vector6<f64>)> {
         let (previous_time, previous, _) = self.camera.as_ref()?;
         let delta = sample.delta.as_ref()?;
@@ -166,18 +163,18 @@ impl State {
         {
             return None;
         }
-        let measured = previous.robot_to_camera.inner.cast::<f64>().inverse()
+        let measured = previous.extrinsic.inner.cast::<f64>().inverse()
             * delta
                 .current_left_camera_to_previous_left_camera
                 .cast::<f64>()
-            * camera.robot_to_camera.inner.cast::<f64>();
+            * camera.extrinsic.inner.cast::<f64>();
         self.camera_model(measured)
     }
 
     pub(crate) fn observe_visual_odometry(
         &mut self,
         sample: VisualOdometer,
-        camera: Option<CameraGeometry>,
+        camera: Option<RobotCamera>,
     ) {
         if sample.time != self.time || self.camera_epoch > sample.epoch {
             return;
