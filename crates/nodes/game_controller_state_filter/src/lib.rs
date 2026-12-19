@@ -428,7 +428,9 @@ fn next_filtered_state(
     ) {
         (_, _, true) => State::Stop,
         (State::Stop, game_state, false) => State::from_game_state(game_state),
-        (State::Finished, GameState::Initial, _) => State::Initial,
+        (State::Finished, game_state @ (GameState::Initial | GameState::Ready), _) => {
+            State::from_game_state(game_state)
+        }
         (State::Finished, _, _) => match game_controller_state.game_phase {
             GamePhase::PenaltyShootout { .. } => State::Set,
             _ => State::Finished,
