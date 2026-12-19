@@ -10032,6 +10032,7 @@ version = "0.19.5"
 dependencies = [
  "ball_filter",
  "behavior_node",
+ "camera_lookup",
  "chrono",
  "clap",
  "color-eyre",
@@ -10046,6 +10047,7 @@ dependencies = [
  "geometry",
  "hulk_widgets",
  "image",
+ "kinematics",
  "linear_algebra",
  "log",
  "nalgebra 0.34.2",
