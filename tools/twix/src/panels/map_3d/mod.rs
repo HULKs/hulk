@@ -1,4 +1,4 @@
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
 use color_eyre::Result;
@@ -11,19 +11,20 @@ use linear_algebra::Isometry3;
 use ros_z_debug::{
     SampleRecord,
     query::{
-        Cursor, TimeProjection, decode_record,
-        plan::{Frame, InputSpec, Selection},
+        Cursor, TimeEncoding, TimeProjection, decode_record,
+        plan::{self, Expr, Frame, InputSpec, Sample, Selection, Source},
     },
 };
+use ros2::sensor_msgs::image::Image as RosImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
-    field_dimensions::FieldDimensions, localization::LocalizationStatus, time_wrapper::TimeWrapper,
-    world_state::BallState,
+    camera_geometry::CameraGeometry, field_dimensions::FieldDimensions,
+    localization::LocalizationStatus, time_wrapper::TimeWrapper, world_state::BallState,
 };
 
 use super::{
-    localized_image::{POSE_WINDOW, localization_at},
+    localized_image::{POSE_WINDOW, camera_at, geometry_input, localization_at},
     map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, samples},
     sample::{source, timed_input},
 };
@@ -34,6 +35,7 @@ use crate::{
 use transforms::*;
 
 mod ball;
+mod camera;
 mod field;
 
 mod robot;
@@ -44,6 +46,7 @@ mod transforms;
 struct Settings {
     field: bool,
     robot: bool,
+    camera: bool,
     ball: bool,
 }
 
@@ -52,6 +55,7 @@ impl Default for Settings {
         Self {
             field: true,
             robot: true,
+            camera: true,
             ball: true,
         }
     }
@@ -62,11 +66,14 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Robot, Field>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    camera_geometry: Option<CameraGeometry>,
+    camera_frame: Option<Sample>,
     ball: Option<BallState>,
 }
 
 struct Slots {
     kinematics: [usize; 2],
+    geometry: Option<usize>,
     ball: Option<usize>,
 }
 
@@ -76,7 +83,27 @@ fn push(inputs: &mut Vec<InputSpec>, input: InputSpec) -> usize {
     slot
 }
 
+fn camera_anchor(
+    live: bool,
+    required: &[InputSpec],
+    fallback: Expr<Option<Sample>>,
+) -> Result<Expr<Option<Sample>>> {
+    let images = Source::from(source::<RosImage>(
+        "inputs/left_image",
+        TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?,
+    ));
+    let image = if live {
+        let candidate = images.latest_within(plan::cursor(), Duration::from_millis(500), required);
+        // Turn pending or failed inputs into a missing time so or_else can use the pose.
+        images.exact(plan::available([candidate.effective_time()]).min())
+    } else {
+        images.latest(plan::cursor())
+    };
+    Ok(image.or_else(fallback))
+}
+
 struct Observations {
+    camera: bool,
     slots: Slots,
     live: bool,
     frame: MapObservation,
@@ -94,7 +121,7 @@ impl Observations {
     }
 
     fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
-        let (primary, mut inputs) = base_inputs(POSE_WINDOW)?;
+        let (mut primary, mut inputs) = base_inputs(POSE_WINDOW)?;
         let live = Self::live(context);
         let before =
             timed_input::<TimeWrapper<RobotKinematics>>("robot_kinematics", Selection::latest())?;
@@ -105,6 +132,16 @@ impl Observations {
             },
         };
         let kinematics = [before, after].map(|input| push(&mut inputs, input));
+        let geometry = if settings.camera {
+            let geometry = geometry_input()?;
+            if settings.camera {
+                primary =
+                    camera_anchor(live, &[inputs[ESTIMATE].clone(), geometry.clone()], primary)?;
+            }
+            Some(push(&mut inputs, geometry))
+        } else {
+            None
+        };
         let ball = if settings.ball {
             let source = source::<Option<BallState>>("ball_state", TimeProjection::SourceTime);
             Some(push(
@@ -119,7 +156,12 @@ impl Observations {
         };
         Ok(Self {
             live,
-            slots: Slots { kinematics, ball },
+            slots: Slots {
+                kinematics,
+                geometry,
+                ball,
+            },
+            camera: settings.camera,
             frame: MapObservation::new(context, primary.attach(inputs))?,
         })
     }
@@ -144,17 +186,34 @@ impl ViewerData {
             .into_iter()
             .flatten()
             .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
+        let camera_geometry = slots
+            .geometry
+            .and_then(|slot| camera_at(samples(frame, slot).ok()?, time).ok()?);
         let ball = slots
             .ball
             .and_then(|slot| input::<Option<BallState>>(frame, slot).unwrap_or_default())
             .and_then(|record| record.value);
+        let camera_frame = (frame.primary.topic.type_info
+            == <RosImage as ros_z::Message>::type_info())
+        .then(|| frame.primary.clone());
         Ok(Self {
             field_dimensions: input(frame, DIMENSIONS).unwrap_or_default(),
             localization,
             robot_kinematics,
+            camera_geometry,
+            camera_frame,
             ball,
         })
     }
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct MapGizmos;
+
+fn setup_map_gizmos(app: &mut App) {
+    let mut config = GizmoConfig::default();
+    config.line.width = 1.0;
+    app.insert_gizmo_config(MapGizmos, config);
 }
 
 pub struct Map3DPanel {
@@ -177,6 +236,7 @@ impl Panel for Map3DPanel {
             let mut widget = BevyWidget::new(render_state);
             widget
                 .bevy_app
+                .add_plugins(setup_map_gizmos)
                 .insert_resource(ViewerData::default())
                 .insert_resource(settings.clone())
                 .insert_resource(GlobalAmbientLight {
@@ -184,7 +244,10 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup, robot::setup, ball::setup))
+                .add_systems(
+                    Startup,
+                    (field::setup, robot::setup, camera::setup, ball::setup),
+                )
                 .add_systems(
                     Update,
                     (
@@ -194,6 +257,7 @@ impl Panel for Map3DPanel {
                                 data.is_changed() || settings.is_changed()
                             },
                         ),
+                        (camera::update_camera_image, camera::update_camera_viewport).chain(),
                     ),
                 );
             widget.bevy_app.finish();
@@ -215,6 +279,7 @@ impl Panel for Map3DPanel {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
+            ui.checkbox(&mut self.settings.camera, "Camera");
             ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
@@ -239,6 +304,7 @@ impl Panel for Map3DPanel {
         }
         if self.observations.as_ref().is_none_or(|observations| {
             binding_changed
+                || observations.camera != self.settings.camera
                 || observations.slots.ball.is_some() != self.settings.ball
                 || observations.live != Observations::live(&context)
         }) {
