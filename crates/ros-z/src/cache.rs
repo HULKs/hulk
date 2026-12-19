@@ -7,29 +7,26 @@
 //!
 //! Two indexing strategies are available, selected at build time:
 //!
-//! - **[`ZenohStamp`](crate::cache::ZenohStamp)** (default) — indexes by the
-//!   Zenoh transport timestamp (`uhlc::Timestamp` → [`crate::time::Time`]). Zero-config;
-//!   works for any message type as long as timestamping is enabled in the Zenoh
-//!   config (already enabled in the ros-z default config).
-//! - **[`ExtractorStamp`](crate::cache::ExtractorStamp)** — indexes by a
-//!   user-supplied closure that extracts a [`crate::time::Time`] from each deserialized
-//!   message. Required for `header.stamp` / sensor capture time alignment.
+//! - **[`SourceStamp`]** (default) - indexes by the source time in the ROS-Z
+//!   attachment.
+//! - **[`ExtractorStamp`]** - indexes by a user-supplied closure, for example
+//!   to use `header.stamp` from the message instead.
+//!
+//! Query bounds must use the same timeline as the indexed timestamps.
 //!
 //! # Example
 //!
 //! ```rust,ignore
 //! use ros_z::prelude::*;
-//! use ros_z::time::Time;
 //! use std::time::Duration;
 //!
 //! # async fn example() -> ros_z::Result<()> {
 //! let context = ContextBuilder::default().build().await?;
 //! let node = context.create_node("cache_demo").build().await?;
-//!
-//! // Zero-config: indexed by Zenoh transport timestamp
 //! let cache = node.subscriber::<String>("/chatter").cache(200).build().await?;
 //!
-//! let now = Time::from_wallclock(std::time::SystemTime::now());
+//! // Publishers must use this context's clock timeline for these query bounds.
+//! let now = context.clock().now();
 //! let window = cache.get_interval(now - Duration::from_millis(100), now);
 //! # Ok(())
 //! # }
@@ -39,24 +36,19 @@ use parking_lot::RwLock;
 use std::collections::{BTreeMap, VecDeque};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::{debug, error};
 
 use crate::Result;
 use crate::message::{SerdeCdrCodec, WireDecoder};
-use crate::pubsub::SubscriberBuilder;
+use crate::pubsub::{Received, SubscriberBuilder};
 use crate::time::Time;
 
 // ---------------------------------------------------------------------------
 // Stamp strategy markers
 // ---------------------------------------------------------------------------
 
-/// Index by the Zenoh transport timestamp (`uhlc::Timestamp` → [`crate::time::Time`]).
-///
-/// This is the default stamp strategy. It works for any message type without
-/// any configuration. If the incoming [`zenoh::sample::Sample`] carries no
-/// timestamp (timestamping disabled on the peer), the cache falls back to
-/// the current wallclock time at receive time and logs a one-time warning.
-pub struct ZenohStamp;
+/// Index by the ROS-Z attachment source time.
+pub struct SourceStamp;
 
 /// Index by an application-supplied extractor closure.
 ///
@@ -77,8 +69,6 @@ pub struct CacheInner<T> {
     entries: BTreeMap<Time, VecDeque<Arc<T>>>,
     capacity: usize,
     len: usize,
-    /// Guards against logging the missing-timestamp warning more than once.
-    warned_no_ts: bool,
 }
 
 impl<T> CacheInner<T> {
@@ -87,7 +77,6 @@ impl<T> CacheInner<T> {
             entries: BTreeMap::new(),
             capacity,
             len: 0,
-            warned_no_ts: false,
         }
     }
 
@@ -264,10 +253,7 @@ impl<T> Cache<T> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// let window = cache.get_interval(
-    ///     Time::from_wallclock(std::time::SystemTime::now()) - Duration::from_millis(100),
-    ///     Time::from_wallclock(std::time::SystemTime::now()),
-    /// );
+    /// let window = cache.get_interval(camera_stamp - Duration::from_millis(100), camera_stamp);
     /// ```
     pub fn get_interval<TStart, TEnd>(&self, t_start: TStart, t_end: TEnd) -> Vec<Arc<T>>
     where
@@ -289,7 +275,7 @@ impl<T> Cache<T> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// let latest = cache.get_before(Time::from_wallclock(std::time::SystemTime::now()));
+    /// let latest = cache.get_before(camera_stamp);
     /// ```
     pub fn get_before<TStamp>(&self, t: TStamp) -> Option<Arc<T>>
     where
@@ -399,8 +385,8 @@ impl<T> Cache<T> {
 ///
 /// Created by `node.subscriber::<T>(topic).cache(capacity)`.
 /// Use [`with_stamp`](CacheBuilder::with_stamp) to switch from the default
-/// Zenoh transport timestamp to an application-level extractor.
-pub struct CacheBuilder<T, S = SerdeCdrCodec<T>, Stamp = ZenohStamp> {
+/// ROS-Z attachment source time to an application-level extractor.
+pub struct CacheBuilder<T, S = SerdeCdrCodec<T>, Stamp = SourceStamp> {
     pub(crate) sub_builder: SubscriberBuilder<T, S>,
     capacity: usize,
     stamp: Stamp,
@@ -414,7 +400,7 @@ where
     ///
     /// `capacity` is the maximum number of messages retained by the cache. A
     /// capacity of `0` keeps the subscriber alive but stores no messages. By
-    /// default, samples are indexed by their Zenoh transport timestamp; call
+    /// default, samples are indexed by their ROS-Z attachment source time; call
     /// [`CacheBuilder::with_stamp`] to use an application-level timestamp such
     /// as `header.stamp` instead.
     ///
@@ -437,12 +423,12 @@ where
     }
 }
 
-impl<T, S> CacheBuilder<T, S, ZenohStamp> {
+impl<T, S> CacheBuilder<T, S, SourceStamp> {
     pub(crate) fn new(sub_builder: SubscriberBuilder<T, S>, capacity: usize) -> Self {
         Self {
             sub_builder,
             capacity,
-            stamp: ZenohStamp,
+            stamp: SourceStamp,
         }
     }
 
@@ -471,66 +457,16 @@ impl<T, S> CacheBuilder<T, S, ZenohStamp> {
     }
 }
 
-impl<T, S> CacheBuilder<T, S, ZenohStamp>
+impl<T, S> CacheBuilder<T, S, SourceStamp>
 where
     T: Send + Sync + 'static,
     S: for<'a> WireDecoder<Input<'a> = &'a [u8], Output = T> + 'static,
 {
     pub async fn build(self) -> Result<Cache<T>> {
-        self.build_with_stamp_async().await
-    }
-
-    async fn build_with_stamp_async(self) -> Result<Cache<T>> {
-        let CacheBuilder {
-            sub_builder,
-            capacity,
-            ..
-        } = self;
-        let inner = Arc::new(RwLock::new(CacheInner::<T>::new(capacity)));
-        let inner_cb = inner.clone();
-
-        let raw_subscriber = sub_builder.raw().build().await?;
-        let mut raw_subscriber_task = raw_subscriber;
-        let task = tokio::spawn(async move {
-            loop {
-                let sample = match raw_subscriber_task.recv().await {
-                    Ok(sample) => sample,
-                    Err(error) => {
-                        tracing::error!("[CACHE] Failed to receive raw sample: {}", error);
-                        break;
-                    }
-                };
-                let payload = sample.payload().to_bytes();
-                match S::deserialize(&payload) {
-                    Ok(message) => {
-                        let stamp = match sample.timestamp() {
-                            Some(ts) => Time::from_wallclock(ts.get_time().to_system_time()),
-                            None => {
-                                let mut guard = inner_cb.write();
-                                if !guard.warned_no_ts {
-                                    warn!(
-                                        "[CACHE] Incoming sample has no Zenoh timestamp; \
-                                         falling back to current wallclock time. \
-                                         Enable timestamping in the Zenoh config to avoid this."
-                                    );
-                                    guard.warned_no_ts = true;
-                                }
-                                drop(guard);
-                                Time::from_wallclock(std::time::SystemTime::now())
-                            }
-                        };
-                        inner_cb.write().insert(stamp, message);
-                    }
-                    Err(e) => tracing::error!("[CACHE] Failed to deserialize message: {}", e),
-                }
-            }
-        });
-
-        debug!("[CACHE] ZenohStamp cache ready");
-        Ok(Cache {
-            inner,
-            _raw_subscriber_task: task,
+        build_cache(self.sub_builder, self.capacity, |received| {
+            received.source_time
         })
+        .await
     }
 }
 
@@ -555,46 +491,52 @@ where
     O: Into<Time> + 'static,
 {
     pub async fn build(self) -> Result<Cache<T>> {
-        self.build_with_stamp_async().await
-    }
-
-    async fn build_with_stamp_async(self) -> Result<Cache<T>> {
-        let CacheBuilder {
-            sub_builder,
-            capacity,
-            stamp: ExtractorStamp(extractor, _),
-        } = self;
-        let inner = Arc::new(RwLock::new(CacheInner::<T>::new(capacity)));
-        let inner_cb = inner.clone();
-
-        let raw_subscriber = sub_builder.raw().build().await?;
-        let mut raw_subscriber_task = raw_subscriber;
-        let task = tokio::spawn(async move {
-            loop {
-                let sample = match raw_subscriber_task.recv().await {
-                    Ok(sample) => sample,
-                    Err(error) => {
-                        tracing::error!("[CACHE] Failed to receive raw sample: {}", error);
-                        break;
-                    }
-                };
-                let payload = sample.payload().to_bytes();
-                match S::deserialize(&payload) {
-                    Ok(message) => {
-                        let stamp = extractor(&message).into();
-                        inner_cb.write().insert(stamp, message);
-                    }
-                    Err(e) => tracing::error!("[CACHE] Failed to deserialize message: {}", e),
-                }
-            }
-        });
-
-        debug!("[CACHE] ExtractorStamp cache ready");
-        Ok(Cache {
-            inner,
-            _raw_subscriber_task: task,
+        let ExtractorStamp(extractor, _) = self.stamp;
+        build_cache(self.sub_builder, self.capacity, move |received| {
+            extractor(received.message()).into()
         })
+        .await
     }
+}
+
+async fn build_cache<T, S>(
+    sub_builder: SubscriberBuilder<T, S>,
+    capacity: usize,
+    stamp: impl Fn(&Received<T>) -> Time + Send + 'static,
+) -> Result<Cache<T>>
+where
+    T: Send + Sync + 'static,
+    S: for<'a> WireDecoder<Input<'a> = &'a [u8], Output = T> + 'static,
+{
+    let mut subscriber = sub_builder.raw().build().await?;
+    let inner = Arc::new(RwLock::new(CacheInner::<T>::new(capacity)));
+    let task_inner = inner.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let sample = match subscriber.recv().await {
+                Ok(sample) => sample,
+                Err(error) => {
+                    error!("[CACHE] Failed to receive raw sample: {}", error);
+                    break;
+                }
+            };
+            let received = match Received::decode_sample::<S>(&sample) {
+                Ok(received) => received,
+                Err(error) => {
+                    error!(key_expr = %sample.key_expr(), ?error, "[CACHE] Dropping invalid ROS-Z sample");
+                    continue;
+                }
+            };
+            let stamp = stamp(&received);
+            task_inner.write().insert(stamp, received.into_message());
+        }
+    });
+
+    debug!("[CACHE] Cache ready");
+    Ok(Cache {
+        inner,
+        _raw_subscriber_task: task,
+    })
 }
 
 #[cfg(test)]
@@ -609,6 +551,19 @@ mod tests {
 
         assert_eq!(inner.len(), 0);
         assert!(inner.is_empty());
+    }
+
+    #[test]
+    fn cache_inner_capacity_one_keeps_newest_stamp_not_latest_arrival() {
+        let mut inner = CacheInner::new(1);
+        let newest = Time::from_nanos(2);
+        inner.insert(newest, "newer");
+        inner.insert(Time::from_nanos(1), "older");
+
+        let (stamp, message) = inner.get_latest_with_stamp().unwrap();
+        assert_eq!(stamp, newest);
+        assert_eq!(*message, "newer");
+        assert_eq!(inner.len(), 1);
     }
 
     #[test]
