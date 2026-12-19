@@ -1,59 +1,53 @@
+use crate::panels::sample::timed_input;
 use std::time::Duration;
 
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{Color32, Pos2, Stroke};
 use linear_algebra::point;
-use projection::Horizon;
+use projection::camera_matrix::CameraMatrix;
 use ros_z::time::Time;
-use ros_z_debug::query::{TimeProjection, plan::Selection};
+use ros_z_debug::query::plan::Selection;
 use twix_visualization::twix_painter::TwixPainter;
+use types::time_wrapper::TimeWrapper;
 
 use super::{
     super::{
         image_overlay::ImageOverlay,
-        inputs::{OverlayInput, OverlayInputs},
+        inputs::{OverlayInput, OverlayInputs, untracked},
     },
-    camera::{GroundTransform, camera_inputs, endpoints, ground_at, robot_camera_at},
+    camera::{CameraSample, projected_camera_at},
 };
-
-const MAX_GAP: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 pub(in crate::panels::image) struct HorizonOverlay {
-    horizon: Option<Horizon>,
+    sample: Option<CameraSample>,
 }
 
 impl ImageOverlay for HorizonOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        let [calibration, kinematics] = camera_inputs(MAX_GAP);
-        vec![
-            calibration,
-            kinematics,
-            OverlayInput::new::<GroundTransform>(
-                "ground_to_robot",
-                Selection::Bracket { max_gap: MAX_GAP },
-                TimeProjection::SourceTime,
-            ),
-        ]
+    fn inputs(&self) -> Result<Vec<OverlayInput>, Report> {
+        let camera = timed_input::<TimeWrapper<CameraMatrix>>(
+            "camera_matrix",
+            Selection::Bracket {
+                max_gap: Duration::from_millis(100),
+            },
+        )?;
+        Ok(vec![untracked(camera)])
     }
 
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
-        self.horizon = None;
-        let Some(camera) = robot_camera_at(inputs, time, MAX_GAP)? else {
-            return Ok(());
-        };
-        self.horizon = inputs
-            .decode::<GroundTransform>(2, time)?
-            .as_ref()
-            .and_then(endpoints)
-            .and_then(|samples| ground_at(samples, time, MAX_GAP))
-            .and_then(|ground| (camera * ground).horizon());
+        self.sample = None;
+        self.sample = inputs
+            .decode(0, time)?
+            .and_then(|records| projected_camera_at(&records, time));
         Ok(())
     }
 
     fn image_overlay(&self, painter: &TwixPainter<Pixel>) {
-        let Some(horizon) = self.horizon else {
+        let Some(camera_matrix) = &self.sample else {
+            return;
+        };
+        let Some(horizon) = camera_matrix.horizon else {
             return;
         };
 

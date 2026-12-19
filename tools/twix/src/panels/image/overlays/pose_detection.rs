@@ -1,3 +1,4 @@
+use crate::panels::sample::timed_input;
 use std::sync::Arc;
 
 use color_eyre::Report;
@@ -14,7 +15,7 @@ use types::{
 
 use super::super::{
     image_overlay::ImageOverlay,
-    inputs::{OverlayInput, OverlayInputs},
+    inputs::{OverlayInput, OverlayInputs, tracked},
 };
 
 const POSE_SKELETON_KEYPOINT_LINE_MAPPING: [(usize, usize); 16] = [
@@ -57,8 +58,9 @@ impl Default for PoseDetectionOverlay {
 type Detections = TimeWrapper<Vec<Pose<YOLOObjectLabel>>>;
 
 impl ImageOverlay for PoseDetectionOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        vec![OverlayInput::wrapped::<Detections>("detected_poses", Selection::Exact).prefer_frame()]
+    fn inputs(&self) -> Result<Vec<OverlayInput>, Report> {
+        let poses = timed_input::<Detections>("detected_poses", Selection::Exact)?;
+        Ok(vec![tracked(poses)])
     }
 
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {

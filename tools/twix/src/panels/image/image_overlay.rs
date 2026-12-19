@@ -17,7 +17,7 @@ use twix_visualization::twix_painter::TwixPainter;
 pub(super) trait ImageOverlay {
     fn dropdown_ui(&mut self, _ui: &mut Ui) {}
     fn reset_settings(&mut self) {}
-    fn inputs(&self) -> Vec<OverlayInput>;
+    fn inputs(&self) -> Result<Vec<OverlayInput>, Report>;
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report>;
     fn image_overlay(&self, painter: &TwixPainter<Pixel>);
 }
@@ -99,9 +99,11 @@ impl ImageOverlays {
             entry.clear();
             let start = inputs.len();
             if supported && entry.enabled {
-                for input in entry.overlay.inputs() {
-                    let prefer_frame = input.prefer_frame;
-                    let spec = input.into_spec(namespace)?;
+                for input in entry.overlay.inputs()? {
+                    let prefer_frame = input.tracked;
+                    let mut spec = input.spec;
+                    spec.source
+                        .resolve_topics(&ros_z_debug::TargetIdentity::new(namespace)?)?;
                     if prefer_frame {
                         preferences.push(spec.source.clone());
                     }

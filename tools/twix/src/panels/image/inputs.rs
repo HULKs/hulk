@@ -3,10 +3,10 @@
 use color_eyre::{Report, eyre::bail};
 use ros_z::{Message, time::Time};
 use ros_z_debug::{
-    SampleRecord, TargetIdentity, TopicReference,
+    SampleRecord,
     query::{
-        TemporalMatch, TimeEncoding, TimeProjection, decode_record,
-        plan::{InputSpec, Sample, Selection, State, TopicSource},
+        TemporalMatch, decode_record,
+        plan::{InputSpec, Sample, State},
     },
 };
 use std::sync::Arc;
@@ -14,42 +14,21 @@ use std::sync::Arc;
 use crate::panels::sample::InputIdentity;
 
 pub(super) struct OverlayInput {
-    pub source: TopicSource,
-    pub selection: Selection,
-    pub prefer_frame: bool,
+    pub spec: InputSpec,
+    pub tracked: bool,
 }
 
-impl OverlayInput {
-    pub fn wrapped<T: Message>(topic: &str, selection: Selection) -> Self {
-        Self::new::<T>(
-            topic,
-            selection,
-            TimeProjection::field(".time", TimeEncoding::RosZTime).expect("overlay timestamp"),
-        )
+pub(super) fn tracked(spec: InputSpec) -> OverlayInput {
+    OverlayInput {
+        spec,
+        tracked: true,
     }
+}
 
-    pub fn new<T: Message>(topic: &str, selection: Selection, projection: TimeProjection) -> Self {
-        let mut source = TopicSource::new(topic, projection);
-        source.expected_type = Some(T::type_info());
-        Self {
-            source,
-            selection,
-            prefer_frame: false,
-        }
-    }
-
-    pub fn prefer_frame(mut self) -> Self {
-        self.prefer_frame = true;
-        self
-    }
-
-    pub fn into_spec(mut self, namespace: &str) -> Result<InputSpec, Report> {
-        self.source.topic =
-            TopicReference::new(&self.source.topic)?.resolve(&TargetIdentity::new(namespace)?)?;
-        Ok(InputSpec {
-            source: self.source.into(),
-            selection: self.selection,
-        })
+pub(super) fn untracked(spec: InputSpec) -> OverlayInput {
+    OverlayInput {
+        spec,
+        tracked: false,
     }
 }
 

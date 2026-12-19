@@ -1,3 +1,5 @@
+use crate::panels::sample::source;
+use ros_z_debug::query::plan::InputSpec;
 use std::sync::Arc;
 
 use color_eyre::Report;
@@ -13,7 +15,7 @@ use types::object_detection::{Object, RobocupObjectLabel};
 
 use super::super::{
     image_overlay::ImageOverlay,
-    inputs::{OverlayInput, OverlayInputs},
+    inputs::{OverlayInput, OverlayInputs, tracked},
 };
 
 use super::prediction_colors;
@@ -35,15 +37,11 @@ impl Default for ObjectDetectionOverlay {
 type Detections = Vec<Object<RobocupObjectLabel>>;
 
 impl ImageOverlay for ObjectDetectionOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        vec![
-            OverlayInput::new::<Detections>(
-                "detected_objects",
-                Selection::Exact,
-                TimeProjection::SourceTime,
-            )
-            .prefer_frame(),
-        ]
+    fn inputs(&self) -> Result<Vec<OverlayInput>, Report> {
+        Ok(vec![tracked(InputSpec {
+            source: source::<Detections>("detected_objects", TimeProjection::SourceTime).into(),
+            selection: Selection::Exact,
+        })])
     }
 
     fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
