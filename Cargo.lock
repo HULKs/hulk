@@ -2449,12 +2449,13 @@ version = "0.1.0"
 dependencies = [
  "color-eyre",
  "coordinate_systems",
- "futures-util",
  "kinematics",
  "linear_algebra",
  "projection",
  "ros-z",
  "ros2",
+ "tokio",
+ "tracing",
  "types",
 ]
 

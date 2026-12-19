@@ -4,7 +4,7 @@ use hsl_network_messages::PlayerNumber;
 use ros_z::Message;
 use serde::{Deserialize, Serialize};
 
-use coordinate_systems::{Camera, Field, Ground, NormalizedField, NormalizedPixel, Pixel, Robot};
+use coordinate_systems::{Camera, Field, Ground, NormalizedField, NormalizedPixel, Pixel};
 use linear_algebra::{Point2, Vector2, Vector3};
 
 use crate::motion_command::MotionCommand;
@@ -225,22 +225,12 @@ pub struct ObstacleFilterParameters {
     pub goal_post_obstacle_radius: f32,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, ros_z::Message)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ros_z::Message)]
 pub struct CameraMatrixParameters {
+    /// Camera mounting pitch in degrees.
     pub camera_to_head_pitch: f32,
-    pub correction_in_robot: Vector3<Robot>,
+    /// Roll, pitch and yaw in radians.
     pub correction_in_camera: Vector3<Camera>,
-    pub synchronization: CameraMatrixSynchronization,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, ros_z::Message)]
-#[serde(deny_unknown_fields)]
-pub struct CameraMatrixSynchronization {
-    /// Maximum gap between ground and kinematics timestamps (seconds and nanoseconds).
-    pub max_ground_time_distance: Duration,
-    /// Restart the node after changing either cache size.
-    pub ground_cache_capacity: usize,
-    pub camera_info_cache_capacity: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ros_z::Message)]

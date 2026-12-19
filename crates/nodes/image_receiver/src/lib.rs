@@ -29,44 +29,39 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .publisher::<Nv12Image>("inputs/right_image")
         .build()
         .await?;
+    let camera_info_qos = QosProfile {
+        durability: QosDurability::TransientLocal,
+        ..Default::default()
+    };
     let camera_info_pub = node
         .publisher::<CameraInfo>("inputs/camera_info")
-        .qos(QosProfile {
-            durability: QosDurability::TransientLocal,
-            ..Default::default()
-        })
+        .qos(camera_info_qos)
         .build()
         .await?;
     let stereo_camera_info_pub = node
         .publisher::<StereoCameraInfo>("inputs/stereo_camera_info")
-        .qos(QosProfile {
-            durability: QosDurability::TransientLocal,
-            ..Default::default()
-        })
+        .qos(camera_info_qos)
         .build()
         .await?;
     let mut receiver = X5Receiver::new(X5_ADDRESS);
     let camera_info = receiver.camera_info.recv().await;
+    let timestamp = node.clock().now();
     let stereo_camera_info = StereoCameraInfo {
         left: camera_info.left_camera_info(),
         right: camera_info.right_camera_info(),
     };
 
-    let mut camera_info_timer = node.clock().interval(Duration::from_secs(1));
+    camera_info_pub
+        .publish(timestamp, &stereo_camera_info.left)
+        .await?;
+    stereo_camera_info_pub
+        .publish(timestamp, &stereo_camera_info)
+        .await?;
 
     loop {
         let (side, frame) = tokio::select! {
             frame = receiver.left.recv() => (Side::Left, frame),
             frame = receiver.right.recv() => (Side::Right, frame),
-            _ = camera_info_timer.tick() => {
-                camera_info_pub
-                    .publish(node.clock().now(), &stereo_camera_info.left)
-                    .await?;
-                stereo_camera_info_pub
-                    .publish(node.clock().now(), &stereo_camera_info)
-                    .await?;
-                continue
-            }
         };
 
         let capture_time = Duration::from_nanos(frame.header.timestamp_nanoseconds);
