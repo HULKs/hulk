@@ -10030,6 +10030,7 @@ version = "0.19.6"
 dependencies = [
  "ball_filter",
  "behavior_node",
+ "bevy",
  "camera_lookup",
  "chrono",
  "clap",
@@ -10038,6 +10039,7 @@ dependencies = [
  "coordinate_systems",
  "dirs",
  "eframe",
+ "egui_bevy",
  "egui_extras",
  "egui_material_icons",
  "egui_plot",
