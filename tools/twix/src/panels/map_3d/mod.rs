@@ -22,7 +22,10 @@ use crate::{
     repaint::ObservationContext,
 };
 
+use kinematics::robot_kinematics::RobotKinematics;
 mod field;
+#[allow(dead_code)]
+mod robot;
 mod transforms;
 use transforms::*;
 
