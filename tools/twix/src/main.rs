@@ -11,8 +11,9 @@ use configuration::{
     keys::KeybindAction,
 };
 use eframe::{
-    App, CreationContext, Frame, NativeOptions, Storage,
+    App, CreationContext, Frame, NativeOptions, Renderer, Storage,
     egui::{CentralPanel, Layout, Panel as EguiPanel, Ui},
+    egui_wgpu::{WgpuConfiguration, WgpuSetup},
     emath::Align,
     run_native,
 };
@@ -112,6 +113,13 @@ impl TwixApp {
     ) -> Self {
         let namespace_editor = backend.namespace();
         let graph_repaint = ObservationRepaint::graph(&backend, creation_context.egui_ctx.clone());
+        if let Some(render_state) = &creation_context.wgpu_render_state
+            && supports_bevy(&render_state.device)
+        {
+            creation_context.egui_ctx.data_mut(|data| {
+                data.insert_temp(panel::render_state_id(), render_state.clone());
+            });
+        }
 
         let layout = TwixLayout::load(
             creation_context.storage,
@@ -267,6 +275,29 @@ fn setup_logger() -> Result<()> {
     Ok(())
 }
 
+// Bevy's 3D pipeline needs nine storage buffers per shader stage, one above WGPU's default.
+const BEVY_STORAGE_BUFFERS: u32 = 9;
+
+fn supports_bevy(device: &eframe::wgpu::Device) -> bool {
+    device.limits().max_storage_buffers_per_shader_stage >= BEVY_STORAGE_BUFFERS
+}
+
+fn wgpu_configuration() -> WgpuConfiguration {
+    let mut config = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        let previous = setup.device_descriptor.clone();
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = previous(adapter);
+            let available = adapter.limits().max_storage_buffers_per_shader_stage;
+            descriptor
+                .required_limits
+                .max_storage_buffers_per_shader_stage = BEVY_STORAGE_BUFFERS.min(available);
+            descriptor
+        });
+    }
+    config
+}
+
 fn main() -> eframe::Result<()> {
     color_eyre::install().expect("failed to install color-eyre");
     setup_logger().expect("failed to setup logger");
@@ -308,7 +339,11 @@ fn main() -> eframe::Result<()> {
 
     run_native(
         "Twix",
-        NativeOptions::default(),
+        NativeOptions {
+            renderer: Renderer::Wgpu,
+            wgpu_options: wgpu_configuration(),
+            ..Default::default()
+        },
         Box::new(move |creation_context| {
             egui_extras::install_image_loaders(&creation_context.egui_ctx);
             egui_material_icons::initialize(&creation_context.egui_ctx);
