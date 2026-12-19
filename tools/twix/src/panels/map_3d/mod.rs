@@ -11,7 +11,7 @@ use linear_algebra::Isometry3;
 use ros_z_debug::{
     SampleRecord,
     query::{
-        Cursor, decode_record,
+        Cursor, TimeProjection, decode_record,
         plan::{Frame, InputSpec, Selection},
     },
 };
@@ -19,12 +19,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
     field_dimensions::FieldDimensions, localization::LocalizationStatus, time_wrapper::TimeWrapper,
+    world_state::BallState,
 };
 
 use super::{
     localized_image::{POSE_WINDOW, localization_at},
     map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, samples},
-    sample::timed_input,
+    sample::{source, timed_input},
 };
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
@@ -32,6 +33,7 @@ use crate::{
 };
 use transforms::*;
 
+mod ball;
 mod field;
 
 mod robot;
@@ -42,6 +44,7 @@ mod transforms;
 struct Settings {
     field: bool,
     robot: bool,
+    ball: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +52,7 @@ impl Default for Settings {
         Self {
             field: true,
             robot: true,
+            ball: true,
         }
     }
 }
@@ -58,10 +62,12 @@ struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Robot, Field>>,
     robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
+    ball: Option<BallState>,
 }
 
 struct Slots {
     kinematics: [usize; 2],
+    ball: Option<usize>,
 }
 
 fn push(inputs: &mut Vec<InputSpec>, input: InputSpec) -> usize {
@@ -87,7 +93,7 @@ impl Observations {
             == Cursor::Live
     }
 
-    fn new(context: &impl ObservationContext, _settings: &Settings) -> Result<Self> {
+    fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
         let (primary, mut inputs) = base_inputs(POSE_WINDOW)?;
         let live = Self::live(context);
         let before =
@@ -99,9 +105,21 @@ impl Observations {
             },
         };
         let kinematics = [before, after].map(|input| push(&mut inputs, input));
+        let ball = if settings.ball {
+            let source = source::<Option<BallState>>("ball_state", TimeProjection::SourceTime);
+            Some(push(
+                &mut inputs,
+                InputSpec {
+                    source: source.into(),
+                    selection: Selection::latest(),
+                },
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             live,
-            slots: Slots { kinematics },
+            slots: Slots { kinematics, ball },
             frame: MapObservation::new(context, primary.attach(inputs))?,
         })
     }
@@ -126,10 +144,15 @@ impl ViewerData {
             .into_iter()
             .flatten()
             .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
+        let ball = slots
+            .ball
+            .and_then(|slot| input::<Option<BallState>>(frame, slot).unwrap_or_default())
+            .and_then(|record| record.value);
         Ok(Self {
             field_dimensions: input(frame, DIMENSIONS).unwrap_or_default(),
             localization,
             robot_kinematics,
+            ball,
         })
     }
 }
@@ -161,12 +184,12 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(Startup, (field::setup, robot::setup))
+                .add_systems(Startup, (field::setup, robot::setup, ball::setup))
                 .add_systems(
                     Update,
                     (
                         position_camera_once,
-                        (field::update, robot::update).run_if(
+                        (field::update, robot::update, ball::update).run_if(
                             |data: Res<ViewerData>, settings: Res<Settings>| {
                                 data.is_changed() || settings.is_changed()
                             },
@@ -192,6 +215,7 @@ impl Panel for Map3DPanel {
         ui.menu_button("Layers", |ui| {
             ui.checkbox(&mut self.settings.field, "Field");
             ui.checkbox(&mut self.settings.robot, "Robot");
+            ui.checkbox(&mut self.settings.ball, "Ball");
         });
     }
 
@@ -214,7 +238,9 @@ impl Panel for Map3DPanel {
                 .insert_resource(ViewerData::default());
         }
         if self.observations.as_ref().is_none_or(|observations| {
-            binding_changed || observations.live != Observations::live(&context)
+            binding_changed
+                || observations.slots.ball.is_some() != self.settings.ball
+                || observations.live != Observations::live(&context)
         }) {
             self.observations = match Observations::new(&context, &self.settings) {
                 Ok(observations) => Some(observations),
