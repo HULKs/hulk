@@ -40,6 +40,10 @@ impl RobotCommand {
                         "non-finite motor command for {joint:?}"
                     );
                     command.position = command.position.clamp(minimum, maximum);
+                    command.torque = command.torque.clamp(
+                        -joint_limits.maximum_torque[joint],
+                        joint_limits.maximum_torque[joint],
+                    );
                 }
                 Ok(Self::Custom { joints_command })
             }
