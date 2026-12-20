@@ -1,0 +1,6 @@
+/output/
+/.venv/
+/.ruff_cache/
+/.pytest_cache/
+*.blend[0-9]*
+__pycache__/
