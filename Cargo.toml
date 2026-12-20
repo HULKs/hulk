@@ -3,7 +3,6 @@ members = [
   "crates/aliveness",
   "crates/approx_derive",
   "crates/argument_parsers",
-  "crates/bevy_mujoco",
   "crates/bevyhavior_simulator",
   "crates/booster",
   "crates/coordinate_systems",
@@ -80,7 +79,6 @@ members = [
   "crates/ros-z-streams",
   "crates/ros2",
   "crates/search_heatmap",
-  "crates/simulation_message",
   "crates/twix_visualization",
   "crates/types",
   "crates/voronoi",
@@ -255,7 +253,6 @@ serde_json = "1.0.138"
 serial_test = "3.0"
 sha2 = "0.10.8"
 simba = "0.9.0"
-simulation_message = { path = "crates/simulation_message" }
 smallvec = "1.14.0"
 splines = { version = "=4.2.0", features = ["serde"] }
 stereo_visual_odometry = { path = "crates/nodes/stereo_visual_odometry" }
@@ -267,7 +264,6 @@ tempfile = "3.17.0"
 thiserror = "2.0.11"
 time_to_reach_kick_position = { path = "crates/nodes/time_to_reach_kick_position" }
 tokio = { version = "1.47.1", features = ["full"] }
-tokio-tungstenite = "0.26.1"
 tokio-util = "0.7.13"
 toml = "1.1.8"
 tracing = "0.1.41"
@@ -280,7 +276,6 @@ uuid = { version = "1.12.1", features = ["v4"] }
 visual_kick_ball_selector = { path = "crates/nodes/visual_kick_ball_selector" }
 voronoi = { path = "crates/voronoi" }
 walkdir = "2"
-wgpu = "30.0.1"
 whistle_detection = { path = "crates/nodes/whistle_detection" }
 whistle_filter = { path = "crates/nodes/whistle_filter" }
 world_state_composer = { path = "crates/nodes/world_state_composer" }
