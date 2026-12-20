@@ -1,0 +1,16 @@
+[project]
+name = "robot-models"
+version = "0.1.0"
+description = "Build, validate and render HULKs robot models"
+requires-python = "==3.13.*"
+dependencies = ["bpy==5.3.0", "numpy"]
+
+[project.scripts]
+models = "robot_models.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[build-system]
+requires = ["uv_build>=0.9.17,<0.10"]
+build-backend = "uv_build"
