@@ -40,7 +40,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         Ok(())
     })?;
     let robot_kinematics_sub = node
-        .subscriber::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .subscriber::<RobotKinematics>("robot_kinematics")
         .build()
         .await?;
     let robot_to_ground_cache = node
@@ -72,8 +72,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let parameters_snapshot = parameters.snapshot();
         let parameters = parameters_snapshot.typed();
 
-        let timed_robot_kinematics = robot_kinematics_sub.recv().await?;
-        let time_stamp = timed_robot_kinematics.time;
+        let kinematics = robot_kinematics_sub.recv_with_metadata().await?;
+        let time_stamp = kinematics.source_time;
         let Some(camera_info) = camera_info_cache.get_latest() else {
             continue;
         };
@@ -85,7 +85,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
             });
         let (geometry, matrix) = compute_cameras(
             parameters,
-            &timed_robot_kinematics.inner,
+            &kinematics,
             &camera_info,
             ground.as_ref().and_then(|ground| ground.inner.as_ref()),
         );

@@ -26,7 +26,6 @@ use kinematics::{
 use linear_algebra::Isometry3;
 use ros_z::prelude::*;
 use ros_z_streams::CreateAnnouncingPublisher;
-use types::time_wrapper::TimeWrapper;
 
 pub fn run_boxed(ctx: Arc<Context>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
     Box::pin(run(ctx))
@@ -39,7 +38,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let robot_kinematics_pub = node
-        .announcing_publisher::<TimeWrapper<RobotKinematics>>("robot_kinematics")
+        .announcing_publisher::<RobotKinematics>("robot_kinematics")
         .await?;
 
     loop {
@@ -51,11 +50,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         let measured_positions = serial_motor_states.positions();
         let robot_kinematics = compute_robot_kinematics(&measured_positions);
 
-        let message = TimeWrapper {
-            time: serial_motor_states.source_time,
-            inner: robot_kinematics,
-        };
-        pending.publish(&message).await?;
+        pending.publish(&robot_kinematics).await?;
     }
 }
 
