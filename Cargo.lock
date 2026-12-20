@@ -5653,7 +5653,6 @@ dependencies = [
  "linear_algebra",
  "ros-z",
  "ros-z-streams",
- "tokio",
 ]
 
 [[package]]
