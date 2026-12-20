@@ -6,7 +6,6 @@ members = [
   "crates/bevy_mujoco",
   "crates/bevyhavior_simulator",
   "crates/booster",
-  "crates/calibration",
   "crates/coordinate_systems",
   "crates/egui_bevy",
   "crates/filtering",
@@ -142,7 +141,6 @@ detection = { path = "crates/nodes/detection" }
 dirs = "6.0.0"
 eframe = { version = "0.37.0", features = ["persistence", "wgpu"] }
 egui = { version = "0.37.0", features = ["persistence"] }
-egui_bevy = { path = "crates/egui_bevy" }
 egui_extras = { version = "0.37.0", features = ["image"] }
 egui_material_icons = { version = "0.9.0", default-features = false, features = [
   "outline",
@@ -181,7 +179,6 @@ kornia-3d = { git = "https://github.com/oleflb/kornia-rs", rev = "7659356f10fbaf
 kornia-algebra = { git = "https://github.com/oleflb/kornia-rs", rev = "7659356f10fbafcf75bd82bd7f41fe786b4ec34e" }
 lazy_static = "1.5.0"
 led_handler = { path = "crates/nodes/led_handler" }
-levenberg-marquardt = "0.15.0"
 linear_algebra = { path = "crates/linear_algebra" }
 linear_sum_assignment = { path = "crates/linear_sum_assignment" }
 localization-3d = { path = "crates/nodes/localization-3d" }
