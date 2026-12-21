@@ -1,4 +1,117 @@
-use super::*;
+use std::time::Duration;
+
+use coordinate_systems::{Field, Ground};
+use hsl_network_messages::PlayerNumber;
+use linear_algebra::Isometry2;
+use ros_z::time::Time;
+use search_heatmap::{Heatmap, SearchArea, SearchVoronoiCache, SearchVoronoiSelection};
+use types::{
+    ball_position::BallPosition, field_dimensions::FieldDimensions,
+    parameters::SearchSuggestorParameters, players::Players, time_wrapper::TimeWrapper,
+    world_state::PlayerState,
+};
+
+use crate::{
+    priority::{BallSightingStreak, observe_local_ball},
+    selection::{
+        active_minimum_search_priority, ground_to_field_is_finite, search_area_for_player,
+    },
+    team::{TeammateFreshness, search_voronoi_selection_from_teammates, update_from_player_states},
+    validation::validate_search_suggestor_parameters,
+};
+
+#[test]
+fn confirms_on_three_new_sightings_instead_of_three_filter_outputs() {
+    use linear_algebra::{Vector2, point};
+
+    let field = FieldDimensions::SPL_2025;
+    let mut sightings = BallSightingStreak::default();
+    let mut last_ball_position = None;
+    let mut current_ball_position = None;
+    for (millis, x, confirms) in [
+        (30, 0.0, false),
+        (30, 0.1, false),
+        (60, 0.2, false),
+        (30, 0.1, false),
+        (60, 0.3, false),
+        (90, 0.4, true),
+        (120, 0.5, true),
+    ] {
+        let sighting = observe_local_ball(
+            Some(BallPosition {
+                position: point![x, 0.0],
+                velocity: Vector2::zeros(),
+                last_seen: Time::from_nanos(millis * 1_000_000),
+            }),
+            Some(Isometry2::identity()),
+            field,
+            &mut last_ball_position,
+            &mut current_ball_position,
+        );
+        assert_eq!(
+            sightings.observe(sighting),
+            confirms.then_some(point![x, 0.0])
+        );
+    }
+}
+
+#[test]
+fn invalid_local_estimates_clear_the_current_ball_and_preserve_the_last_sighting() {
+    use linear_algebra::{Vector2, point};
+
+    let field = FieldDimensions::SPL_2025;
+    let valid = BallPosition {
+        position: point![1.0, 0.0],
+        velocity: Vector2::zeros(),
+        last_seen: Time::from_nanos(10),
+    };
+    let expected = Some((point![1.0, 0.0], valid.last_seen));
+    for position in [
+        point![f32::NAN, 0.0],
+        point![0.0, f32::INFINITY],
+        point![field.length, 0.0],
+    ] {
+        let mut current = expected.map(|(position, _)| position);
+        let mut last = expected;
+        let sighting = observe_local_ball(
+            Some(BallPosition {
+                position,
+                last_seen: Time::from_nanos(20),
+                ..valid
+            }),
+            Some(Isometry2::identity()),
+            field,
+            &mut last,
+            &mut current,
+        );
+        assert_eq!(sighting, None);
+        assert_eq!(current, None);
+        assert_eq!(last, expected);
+    }
+}
+
+#[test]
+fn missing_ball_gaps_and_jumps_restart_the_sighting_count() {
+    use linear_algebra::point;
+
+    let mut sightings = BallSightingStreak::default();
+    let at = |millis: i64, x| Some((point![x, 0.0], Time::from_nanos(millis * 1_000_000)));
+    for sighting in [
+        at(30, 0.0),
+        at(60, 0.0),
+        None,
+        at(60, 0.0),
+        at(90, 0.0),
+        at(120, 0.0),
+        at(400, 0.0),
+        at(430, 0.0),
+        at(460, 3.0),
+        at(490, 3.0),
+    ] {
+        assert_eq!(sightings.observe(sighting), None);
+    }
+    assert_eq!(sightings.observe(at(520, 3.0)), Some(point![3.0, 0.0]));
+}
 
 #[test]
 fn search_partition_excludes_assigned_goalkeeper_and_keeps_its_search_independent() {
@@ -9,7 +122,6 @@ fn search_partition_excludes_assigned_goalkeeper_and_keeps_its_search_independen
     let field_pose = Isometry2::<Ground, Field>::new(vector![-1.0, 0.0], 0.0);
     let keeper_pose = Isometry2::<Ground, Field>::new(vector![-4.0, 0.0], 0.0);
     let other_pose = Isometry2::<Ground, Field>::new(vector![3.0, 0.0], 0.0);
-    // Use a non-default keeper number to exercise the actual role assignment.
     let mut states = Players::new(None);
     for (number, pose) in [
         (PlayerNumber::Two, field_pose),
@@ -40,7 +152,9 @@ fn search_partition_excludes_assigned_goalkeeper_and_keeps_its_search_independen
             vec![(keeper_pose.as_pose(), PlayerNumber::Three)],
         ),
     ] {
+        let mut cache = SearchVoronoiCache::default();
         let selection = search_voronoi_selection_from_teammates(
+            &mut cache,
             field,
             18,
             Some((pose, number)),

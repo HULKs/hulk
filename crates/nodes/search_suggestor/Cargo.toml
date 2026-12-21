@@ -15,3 +15,6 @@ linear_algebra = { workspace = true }
 ros-z = { workspace = true }
 search_heatmap = { workspace = true }
 types = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
