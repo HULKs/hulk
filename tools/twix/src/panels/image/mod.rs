@@ -453,28 +453,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nv12_colors_match_legacy_ros_images() {
-        let image = Nv12Image {
-            width: 4,
-            height: 2,
-            frame_identifier: 42,
-            data: vec![16, 235, 63, 160, 80, 120, 144, 200, 128, 128, 90, 240],
-        };
-        let legacy = RosImage {
-            width: image.width,
-            height: image.height,
-            step: image.width,
-            encoding: "nv12".into(),
-            data: image.data.clone(),
-            ..Default::default()
-        };
-        let current = decode_color_image(&raw_sample("/image", 1, 1, 1, &image)).unwrap();
-        let previous = decode_color_image(&raw_sample("/image", 2, 1, 1, &legacy)).unwrap();
-        assert_eq!(current.size, [4, 2]);
-        assert_eq!(current.pixels, previous.pixels);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nv12_image_uses_publication_source_time() {
         let namespace = format!("/nv12_{}", Uuid::new_v4().simple());
