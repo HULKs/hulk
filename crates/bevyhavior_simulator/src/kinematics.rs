@@ -152,7 +152,10 @@ pub fn move_robots(
                 )
             }
             MotionCommand::StandUp => posture.posture = None,
-            MotionCommand::Damping | MotionCommand::Prepare | MotionCommand::Stand { .. } => {}
+            MotionCommand::Unstiff
+            | MotionCommand::Damping
+            | MotionCommand::Prepare
+            | MotionCommand::Stand { .. } => {}
         }
 
         head_yaw.yaw = apply_head_motion(
