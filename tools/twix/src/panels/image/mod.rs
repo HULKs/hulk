@@ -317,25 +317,28 @@ impl Panel for ImagePanel {
 }
 
 fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
-    let image = if sample.topic.type_info == Nv12Image::type_info() {
-        <Nv12Image as Message>::Codec::deserialize(&sample.record.data)?
-            .into_ros_image(Default::default())
+    if sample.topic.type_info == Nv12Image::type_info() {
+        let image = <Nv12Image as Message>::Codec::deserialize(&sample.record.data)?;
+        Ok(ColorImage::from_rgba_premultiplied(
+            [image.width as usize, image.height as usize],
+            &image.to_rgba()?,
+        ))
     } else if sample.topic.type_info == RosImage::type_info() {
-        <RosImage as Message>::Codec::deserialize(&sample.record.data)?
+        let image = <RosImage as Message>::Codec::deserialize(&sample.record.data)?;
+        if image.width == 0 || image.height == 0 {
+            bail!("image has no pixels");
+        }
+        let rgb: RgbImage = image.try_into()?;
+        Ok(ColorImage::from_rgb(
+            [rgb.width() as usize, rgb.height() as usize],
+            rgb.as_raw(),
+        ))
     } else {
         bail!(
             "unsupported image source type {}",
             sample.topic.type_info.name
-        );
-    };
-    if image.width == 0 || image.height == 0 {
-        bail!("image has no pixels");
+        )
     }
-    let rgb: RgbImage = image.try_into()?;
-    Ok(ColorImage::from_rgb(
-        [rgb.width() as usize, rgb.height() as usize],
-        rgb.as_raw(),
-    ))
 }
 
 struct RenderedImageCache {
