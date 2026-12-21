@@ -105,9 +105,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let camera_matrix = node
-        .subscriber::<TimeWrapper<CameraMatrix>>("camera_matrix")
+        .subscriber::<CameraMatrix>("camera_matrix")
         .cache(1)
-        .with_stamp(|wrapper: &TimeWrapper<CameraMatrix>| wrapper.time)
         .build()
         .await?;
     let ground_to_robot = node
@@ -357,7 +356,7 @@ fn prioritize_damping(
 struct MotionState {
     head_motion: HeadMotionState,
     field_dimensions: Cache<FieldDimensions>,
-    camera_matrix: Cache<TimeWrapper<CameraMatrix>>,
+    camera_matrix: Cache<CameraMatrix>,
     ground_to_robot: Cache<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
     game_controller_state: Cache<FilteredGameControllerState>,
     walk_inference_client: ServiceClient<WalkInferenceService>,
@@ -614,11 +613,7 @@ impl MotionState {
             joint_limits,
             HeadMotionInputs {
                 ground_to_robot: self.ground_to_robot.get_latest().as_deref(),
-                camera_matrix: self
-                    .camera_matrix
-                    .get_latest()
-                    .as_deref()
-                    .map(|camera| &camera.inner),
+                camera_matrix: self.camera_matrix.get_latest().as_deref(),
                 field_width: self.field_dimensions.get_latest().map(|field| field.width),
                 global_field_side: self
                     .game_controller_state
