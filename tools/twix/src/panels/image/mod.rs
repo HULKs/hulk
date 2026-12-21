@@ -319,26 +319,26 @@ impl Panel for ImagePanel {
 fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
     if sample.topic.type_info == Nv12Image::type_info() {
         let image = <Nv12Image as Message>::Codec::deserialize(&sample.record.data)?;
-        return Ok(ColorImage::from_rgba_premultiplied(
+        Ok(ColorImage::from_rgba_premultiplied(
             [image.width as usize, image.height as usize],
             &image.to_rgba()?,
-        ));
-    }
-    if sample.topic.type_info != RosImage::type_info() {
+        ))
+    } else if sample.topic.type_info == RosImage::type_info() {
+        let image = <RosImage as Message>::Codec::deserialize(&sample.record.data)?;
+        if image.width == 0 || image.height == 0 {
+            bail!("image has no pixels");
+        }
+        let rgb: RgbImage = image.try_into()?;
+        Ok(ColorImage::from_rgb(
+            [rgb.width() as usize, rgb.height() as usize],
+            rgb.as_raw(),
+        ))
+    } else {
         bail!(
             "unsupported image source type {}",
             sample.topic.type_info.name
-        );
+        )
     }
-    let image = <RosImage as Message>::Codec::deserialize(&sample.record.data)?;
-    if image.width == 0 || image.height == 0 {
-        bail!("image has no pixels");
-    }
-    let rgb: RgbImage = image.try_into()?;
-    Ok(ColorImage::from_rgb(
-        [rgb.width() as usize, rgb.height() as usize],
-        rgb.as_raw(),
-    ))
 }
 
 struct RenderedImageCache {
