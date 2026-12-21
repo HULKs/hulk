@@ -10,11 +10,7 @@ homepage.workspace = true
 color-eyre = { workspace = true }
 image = { workspace = true }
 nalgebra = { workspace = true }
-pyo3 = { workspace = true, optional = true }
 ros-z = { workspace = true }
 serde = { workspace = true }
 serde_bytes = { workspace = true }
 yuv = { workspace = true }
-
-[features]
-pyo3 = ["dep:pyo3"]

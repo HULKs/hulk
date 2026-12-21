@@ -55,7 +55,7 @@
   accelerometer: {
     bias: [0.0, 0.0, 0.0],
     scale: [1.0, 1.0, 1.0],
-    // K1 simulator offset. Verify the mounting position and calibration on the robot.
+    // Verify the mounting position and calibration on the robot.
     position: [0.0, 0.0, 0.0],
     noise_density: 0.3,
   },

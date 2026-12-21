@@ -3,7 +3,6 @@ use std::ops::{Index, IndexMut};
 use serde::{Deserialize, Serialize};
 
 #[repr(i8)]
-#[cfg_attr(feature = "pyo3", pyo3::pyclass(frozen, get_all))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ros_z::Message)]
 pub enum ButtonEventType {
     PressDown,
