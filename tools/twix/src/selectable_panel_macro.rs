@@ -90,9 +90,8 @@ macro_rules! impl_selectable_panel {
                 )?;
                 let kind = PanelKind::from_storage_id(&saved.kind)?;
                 Ok(kind.create($crate::panel::PanelCreationContext {
-                    backend: context.backend,
                     value: Some(&saved.state),
-                    egui_context: context.egui_context,
+                    ..context
                 }))
             }
 

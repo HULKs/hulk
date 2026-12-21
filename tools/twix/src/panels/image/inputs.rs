@@ -1,172 +1,246 @@
-//! Overlay declarations and typed decoding. Temporal selection belongs to the
-//! shared query-plan evaluator, not to the renderer.
-use color_eyre::{Report, eyre::bail};
-use ros_z::{Message, TypeInfo, time::Time};
+use std::sync::Arc;
+
+use color_eyre::{Result, eyre::bail};
+use ros_z::{Message, time::Time};
 use ros_z_debug::{
-    SampleRecord, TargetIdentity, TopicReference,
+    SampleRecord, TargetIdentity,
     query::{
-        TemporalMatch, TimeEncoding, TimeProjection, decode_record,
-        plan::{InputSpec, Sample, Selection, State, TopicSource},
+        Cursor, CursorHandle, PlanObservation, PlanSnapshot, TimeEncoding, TimeProjection,
+        TypedPlanObservation, decode_record,
+        plan::{self, Sample, Selection, Source, State, TopicSource, Value},
     },
 };
-use std::{borrow::Cow, sync::Arc};
 
-/// Borrow for comparisons; own only the small identity when caching a texture.
-#[derive(PartialEq, Eq)]
-pub(super) struct SampleIdentity<'a> {
-    topic: Cow<'a, str>,
-    type_info: Cow<'a, TypeInfo>,
-    publication: Option<([u8; 16], i64)>,
-    id: u64,
-    pub time: Time,
+use crate::{
+    panel::PanelUiContext,
+    panels::map_observation::source,
+    repaint::{ObservationRepaint, RepaintOnUpdates},
+};
+
+use crate::panels::sample::SampleIdentity;
+
+pub(super) fn wrapped() -> Result<TimeProjection> {
+    Ok(TimeProjection::field(".time", TimeEncoding::RosZTime)?)
 }
 
-impl<'a> From<&'a Sample> for SampleIdentity<'a> {
-    fn from(sample: &'a Sample) -> Self {
-        Self {
-            topic: Cow::Borrowed(&sample.topic.name),
-            type_info: Cow::Borrowed(&sample.topic.type_info),
-            publication: sample.record.publication,
-            id: sample.record.id,
-            time: sample.record.time,
+pub(super) fn topic<T: Message>(
+    context: &PanelUiContext<'_>,
+    name: &str,
+    projection: TimeProjection,
+) -> Result<TopicSource> {
+    source::<T>(
+        &TargetIdentity::new(context.backend.namespace())?,
+        name,
+        projection,
+    )
+}
+
+pub(super) enum Update {
+    Pending,
+    Changed,
+    Unchanged,
+}
+
+pub(super) struct Input {
+    cursor: CursorHandle,
+    observation: PlanObservation,
+    snapshot: Option<Arc<PlanSnapshot>>,
+    latest: Option<(TypedPlanObservation<Option<Time>>, ObservationRepaint)>,
+    _repaint: ObservationRepaint,
+}
+
+impl Input {
+    pub fn tracked<T: Message>(
+        context: &PanelUiContext<'_>,
+        name: &str,
+        projection: TimeProjection,
+        selection: Selection,
+    ) -> Result<Self> {
+        let source = topic::<T>(context, name, projection)?;
+        let mut input = Self::new(context, source.clone(), selection)?;
+        let connection = context.backend.query_connection();
+        if connection.cursor.position().cursor == Cursor::Live {
+            let latest = Source::from(source)
+                .latest(plan::cursor())
+                .effective_time()
+                .observe(connection.backend, connection.cursor)?;
+            let repaint = latest.raw().repaint_on_updates(context);
+            input.latest = Some((latest, repaint));
+        }
+        Ok(input)
+    }
+
+    pub fn watermark(&self) -> Option<Time> {
+        match self.latest.as_ref()?.0.snapshot().state {
+            State::Ready(time) => time,
+            _ => None,
         }
     }
-}
 
-impl SampleIdentity<'_> {
-    pub fn type_name(&self) -> &str {
-        &self.type_info.name
-    }
-
-    pub fn into_owned(self) -> SampleIdentity<'static> {
-        SampleIdentity {
-            topic: Cow::Owned(self.topic.into_owned()),
-            type_info: Cow::Owned(self.type_info.into_owned()),
-            publication: self.publication,
-            id: self.id,
-            time: self.time,
-        }
-    }
-}
-
-pub(super) struct OverlayInput {
-    pub source: TopicSource,
-    pub selection: Selection,
-    pub prefer_frame: bool,
-}
-
-impl OverlayInput {
-    pub fn wrapped<T: Message>(topic: &str, selection: Selection) -> Self {
-        Self::new::<T>(
-            topic,
-            selection,
-            TimeProjection::field(".time", TimeEncoding::RosZTime).expect("overlay timestamp"),
-        )
-    }
-
-    pub fn new<T: Message>(topic: &str, selection: Selection, projection: TimeProjection) -> Self {
-        let mut source = TopicSource::new(topic, projection);
-        source.expected_type = Some(T::type_info());
-        Self {
-            source,
-            selection,
-            prefer_frame: false,
-        }
-    }
-
-    pub fn prefer_frame(mut self) -> Self {
-        self.prefer_frame = true;
-        self
-    }
-
-    pub fn into_spec(mut self, namespace: &str) -> Result<InputSpec, Report> {
-        self.source.topic =
-            TopicReference::new(&self.source.topic)?.resolve(&TargetIdentity::new(namespace)?)?;
-        Ok(InputSpec {
-            source: self.source.into(),
-            selection: self.selection,
+    pub fn new(
+        context: &PanelUiContext<'_>,
+        source: TopicSource,
+        selection: Selection,
+    ) -> Result<Self> {
+        let connection = context.backend.query_connection();
+        let cursor = CursorHandle::new(connection.cursor.position().cursor);
+        let plan = Source::from(source)
+            .select(selection, plan::cursor())
+            .plan();
+        let observation = connection.backend.observe(cursor.clone(), plan)?;
+        Ok(Self {
+            cursor,
+            _repaint: observation.repaint_on_updates(context),
+            observation,
+            snapshot: None,
+            latest: None,
         })
     }
-}
 
-#[derive(Default)]
-pub(super) struct OverlayInputs {
-    states: Vec<State<Vec<Sample>>>,
-    errors: Vec<String>,
-}
-
-impl OverlayInputs {
-    pub fn update(&mut self, inputs: &[State<Vec<Sample>>]) -> bool {
-        let same = self.states.len() == inputs.len()
-            && self.states.iter().zip(inputs).all(|(a, b)| match (a, b) {
-                (State::Pending, State::Pending) => true,
-                (State::Failed(a), State::Failed(b)) => a == b,
-                (State::Ready(a), State::Ready(b)) => a
-                    .iter()
-                    .map(SampleIdentity::from)
-                    .eq(b.iter().map(SampleIdentity::from)),
-                _ => false,
-            });
-        if !same {
-            inputs.clone_into(&mut self.states);
+    pub fn request(&mut self, time: Time) -> Update {
+        self.cursor.set(Cursor::At(time));
+        let status = self.observation.status();
+        let evaluation = &status.snapshot.evaluation;
+        if !status.current
+            || matches!(evaluation.state, State::Pending)
+            || (matches!(evaluation.state, State::Ready(_)) && !evaluation.settled())
+        {
+            self.snapshot = None;
+            return Update::Pending;
         }
-        !same
+        let unchanged = self.snapshot.as_ref().is_some_and(|old| {
+            Arc::ptr_eq(old, &status.snapshot) || same_selection(old, &status.snapshot)
+        });
+        self.snapshot = Some(status.snapshot);
+        if unchanged {
+            Update::Unchanged
+        } else {
+            Update::Changed
+        }
     }
 
-    pub fn clear(&mut self) {
-        self.states.clear();
-        self.errors.clear();
+    pub fn samples(&self) -> Result<&[Sample]> {
+        match self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| &snapshot.evaluation.state)
+        {
+            Some(State::Ready(Value::Records(samples))) => Ok(samples),
+            Some(State::Failed(error)) => bail!("{error}"),
+            _ => bail!("overlay samples not ready"),
+        }
     }
 
-    pub fn begin_prepare(&mut self) {
-        self.errors.clear();
+    pub fn single<T: Message>(&self) -> Result<Option<Arc<SampleRecord<T>>>> {
+        decode_single(self.samples()?)
     }
+}
 
-    pub fn errors(&self) -> impl Iterator<Item = &str> {
-        self.errors
+fn same_selection(old: &PlanSnapshot, new: &PlanSnapshot) -> bool {
+    // Interpolation changes with the image time even when both endpoints stay the same.
+    if old.revision != new.revision {
+        return false;
+    }
+    match (&old.evaluation.state, &new.evaluation.state) {
+        (State::Ready(Value::Records(a)), State::Ready(Value::Records(b))) => a
             .iter()
-            .map(String::as_str)
-            .chain(self.states.iter().filter_map(|state| match state {
-                State::Failed(error) => Some(error.as_str()),
-                _ => None,
-            }))
+            .map(SampleIdentity::from)
+            .eq(b.iter().map(SampleIdentity::from)),
+        _ => false,
+    }
+}
+
+// A candidate may never reach the screen. Only replace decoded data when its texture is painted.
+pub(super) struct Display<T> {
+    update: Option<Time>,
+    displayed: Option<(Time, Result<Option<T>, String>)>,
+}
+
+impl<T> Default for Display<T> {
+    fn default() -> Self {
+        Self {
+            update: None,
+            displayed: None,
+        }
+    }
+}
+
+impl<T> Display<T> {
+    pub fn ready(&mut self, time: Time, updates: impl IntoIterator<Item = Update>) -> bool {
+        let mut changed = false;
+        let mut ready = true;
+        for update in updates {
+            match update {
+                Update::Changed => changed = true,
+                Update::Unchanged => {}
+                Update::Pending => ready = false,
+            }
+        }
+        if !ready {
+            self.update = None;
+        } else if changed {
+            self.update = Some(time);
+        }
+        ready
     }
 
-    pub fn decode<T: Message>(
+    pub fn get(
         &mut self,
-        slot: usize,
         time: Time,
-    ) -> Result<Option<TemporalMatch<Arc<SampleRecord<T>>>>, Report> {
-        let result = (|| {
-            let Some(state) = self.states.get(slot) else {
-                return Ok(None);
-            };
-            let records = match state {
-                State::Pending => return Ok(None),
-                State::Failed(error) => bail!(error.clone()),
-                State::Ready(records) => records,
-            };
-            Ok(match records.as_slice() {
-                [] => None,
-                [one] => {
-                    let sample = decode_record(&one.record, &one.topic)?;
-                    Some(if one.record.time == time {
-                        TemporalMatch::Exact(sample)
-                    } else {
-                        TemporalMatch::Before(sample)
-                    })
-                }
-                [before, after] => Some(TemporalMatch::Bracket {
-                    before: decode_record(&before.record, &before.topic)?,
-                    after: decode_record(&after.record, &after.topic)?,
-                }),
-                _ => bail!("overlay expected a single match or bracket"),
-            })
-        })();
-        if let Err(error) = &result {
-            self.errors.push(format!("{error:#}"));
+        decode: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<&T>> {
+        if self.update == Some(time) {
+            self.update = None;
+            self.displayed = Some((time, decode().map_err(|error| format!("{error:#}"))));
         }
-        result
+        match &self.displayed {
+            Some((shown, value)) if *shown == time => match value {
+                Ok(value) => Ok(value.as_ref()),
+                Err(error) => bail!("{error}"),
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+fn decode_single<T: Message>(samples: &[Sample]) -> Result<Option<Arc<SampleRecord<T>>>> {
+    match samples {
+        [] => Ok(None),
+        [sample] => Ok(Some(decode_record(&sample.record, &sample.topic)?)),
+        _ => bail!("expected a single overlay sample"),
+    }
+}
+
+pub(super) struct Detector<T> {
+    detections: Input,
+    display: Display<Arc<SampleRecord<T>>>,
+}
+
+impl<T: Message> Detector<T> {
+    pub fn new(
+        context: &PanelUiContext<'_>,
+        name: &str,
+        projection: TimeProjection,
+    ) -> Result<Self> {
+        Ok(Self {
+            detections: Input::tracked::<T>(context, name, projection, Selection::Exact)?,
+            display: Display::default(),
+        })
+    }
+
+    pub fn watermark(&self) -> Option<Time> {
+        self.detections.watermark()
+    }
+
+    pub fn ready(&mut self, time: Time) -> bool {
+        self.display.ready(time, [self.detections.request(time)])
+    }
+
+    pub fn get(&mut self, time: Time) -> Result<Option<&T>> {
+        Ok(self
+            .display
+            .get(time, || self.detections.single())?
+            .map(|record| &record.value))
     }
 }
 
@@ -175,38 +249,38 @@ mod tests {
     use super::{super::tests::raw_sample, *};
 
     #[test]
-    fn optional_decode_errors_remain_visible_and_identity_changes_invalidate_inputs() {
+    fn decode_errors_remain_visible_and_publication_changes_identity() {
         let sample = raw_sample("/input", 1, 10, 20, &7u64);
-        let mut inputs = OverlayInputs::default();
-        assert!(inputs.update(&[State::Ready(vec![sample.clone()])]));
-        assert!(!inputs.update(&[State::Ready(vec![sample.clone()])]));
-        assert!(
-            inputs
-                .decode::<u32>(0, Time::from_nanos(10))
-                .ok()
-                .flatten()
-                .is_none()
-        );
-        assert!(
-            inputs
-                .errors()
-                .any(|error| error.contains("schema does not match"))
-        );
-        assert_eq!(
-            inputs
-                .decode::<u64>(0, Time::from_nanos(10))
-                .unwrap()
-                .unwrap()
-                .last()
-                .value,
-            7
-        );
+        assert!(decode_single::<u32>(std::slice::from_ref(&sample)).is_err());
         let mut changed = sample.clone();
         Arc::make_mut(&mut changed.record).publication = Some(([2; 16], 1));
-        assert!(inputs.update(&[State::Ready(vec![changed])]));
-        assert!(inputs.update(&[State::Failed("unavailable".into())]));
-        assert!(inputs.errors().any(|error| error == "unavailable"));
-        inputs.clear();
-        assert!(inputs.errors().next().is_none());
+        assert!(SampleIdentity::from(&sample) != SampleIdentity::from(&changed));
+    }
+
+    #[test]
+    fn pending_candidates_preserve_the_display_until_their_texture_is_painted() -> Result<()> {
+        use Update::*;
+        let mut display = Display::default();
+        let first = Time::from_nanos(10);
+        let next = Time::from_nanos(20);
+        assert!(display.ready(first, [Changed]));
+        assert_eq!(display.get(first, || Ok(Some(7)))?, Some(&7));
+
+        assert!(!display.ready(next, [Changed, Pending]));
+        assert_eq!(display.get(first, || bail!("decoded again"))?, Some(&7));
+        assert_eq!(display.get(next, || bail!("decoded pending input"))?, None);
+
+        assert!(display.ready(next, [Unchanged, Changed]));
+        assert_eq!(
+            display.get(first, || bail!("replaced too early"))?,
+            Some(&7)
+        );
+        assert_eq!(display.get(next, || Ok(None))?, None);
+        assert!(display.ready(next, [Unchanged, Unchanged]));
+        assert_eq!(
+            display.get(next, || bail!("decoded missing data again"))?,
+            None
+        );
+        Ok(())
     }
 }

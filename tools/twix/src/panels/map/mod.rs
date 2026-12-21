@@ -1,91 +1,30 @@
-use std::time::Duration;
-
+use color_eyre::eyre::eyre;
 use coordinate_systems::{Field, Ground, Robot};
 use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
 use linear_algebra::{Isometry2, Isometry3, point, vector};
-use ros_z::{
-    qos::{QosDurability, QosProfile},
-    time::Time,
-};
-use ros_z_debug::{
-    ObservationPolicy, RetentionPolicy, TopicObservation,
-    query::{TimeEncoding, TimeProjection},
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use types::{
-    field_dimensions::FieldDimensions,
-    localization::{LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field},
+    localization::{
+        LocalizationEstimate, LocalizationState, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
+        project_ground_to_field,
+    },
     time_wrapper::TimeWrapper,
 };
 
-use crate::{
-    backend::RobotBackend,
-    panel::{Panel, PanelCreationContext, PanelUiContext},
-};
+use self::observation::MapData;
+use super::map_observation::MapObservation;
+use crate::panel::{Panel, PanelCreationContext, PanelUiContext};
 use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
 };
 
-use self::layer::{EnabledLayer, Layer};
+use self::layer::EnabledLayer;
 
 mod layer;
 mod layers;
-
-struct GroundToField {
-    localization: TopicObservation<LocalizationEstimate>,
-    robot_to_ground: TopicObservation<TimeWrapper<Option<Isometry3<Robot, Ground>>>>,
-}
-
-impl GroundToField {
-    fn new(backend: &RobotBackend) -> Self {
-        let retention = RetentionPolicy::time_window(Duration::from_secs(2))
-            .expect("ball trail duration must be non-zero");
-        let localization = backend
-            .observer()
-            .observe_typed("localization/estimate")
-            .expect("failed to construct localization observer")
-            .retention(retention)
-            .spawn();
-        let robot_to_ground = backend
-            .observer()
-            .observe_typed("robot_to_ground")
-            .expect("failed to construct robot_to_ground observer")
-            .projection(
-                TimeProjection::field(".time", TimeEncoding::RosZTime)
-                    .expect("robot_to_ground timestamp"),
-            )
-            .retention(retention)
-            .spawn();
-
-        Self {
-            localization,
-            robot_to_ground,
-        }
-    }
-
-    fn latest(&self) -> Option<Isometry2<Ground, Field>> {
-        self.project(&self.localization.latest()?.value)
-    }
-
-    fn nearest(&self, time: Time) -> Option<Isometry2<Ground, Field>> {
-        let estimate = self.localization.get_nearest(time)?;
-        if estimate.value.time.abs_diff(time) > MAX_GROUND_POSE_TIME_DISTANCE {
-            return None;
-        }
-        self.project(&estimate.value)
-    }
-
-    fn project(&self, estimate: &LocalizationEstimate) -> Option<Isometry2<Ground, Field>> {
-        let robot_to_field = estimate.robot_to_field.as_ref()?.pose;
-        let ground = self.robot_to_ground.get_nearest(estimate.time)?;
-        if ground.value.time.abs_diff(estimate.time) > MAX_GROUND_POSE_TIME_DISTANCE {
-            return None;
-        }
-        Some(project_ground_to_field(robot_to_field, ground.value.inner?))
-    }
-}
+mod observation;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 enum PlotType {
@@ -93,45 +32,11 @@ enum PlotType {
     Ground,
 }
 
-trait GenericLayer {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    );
-}
-
-impl<T: Layer<Field>> GenericLayer for EnabledLayer<T, Field> {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        _ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    ) {
-        self.paint_or_disable(painter, field_dimensions)
-    }
-}
-
-impl<T: Layer<Ground>> GenericLayer for EnabledLayer<T, Ground> {
-    fn generic_paint(
-        &mut self,
-        painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
-        field_dimensions: &FieldDimensions,
-    ) {
-        self.paint_or_disable(
-            &painter.transform_painter(ground_to_field.inverse()),
-            field_dimensions,
-        )
-    }
-}
-
 pub struct MapPanel {
     current_plot_type: PlotType,
 
-    field_dimensions: TopicObservation<FieldDimensions>,
-    ground_to_field: GroundToField,
+    observations: Result<MapObservation, String>,
+    data: MapData,
     zoom_and_pan: ZoomAndPanTransform,
 
     field: EnabledLayer<layers::Field, Field>,
@@ -167,21 +72,7 @@ impl Panel for MapPanel {
         let obstacle_filter = EnabledLayer::new(context.backend.clone(), context.value, false);
         let voronoi_cells = EnabledLayer::new(context.backend.clone(), context.value, false);
 
-        let runtime_handle = context.backend.runtime_handle().clone();
-        let _runtime_context = runtime_handle.enter();
-        let field_dimensions = context
-            .backend
-            .observer()
-            .observe_typed("field_dimensions")
-            .expect("failed to construct field_dimensions observer")
-            .policy(
-                ObservationPolicy::default().with_subscriber_qos(QosProfile {
-                    durability: QosDurability::TransientLocal,
-                    ..Default::default()
-                }),
-            )
-            .spawn();
-        let ground_to_field = GroundToField::new(&context.backend);
+        let observations = MapData::observe(&context).map_err(|error| error.to_string());
 
         let current_plot_type = context
             .value
@@ -196,8 +87,8 @@ impl Panel for MapPanel {
 
         Self {
             current_plot_type,
-            field_dimensions,
-            ground_to_field,
+            observations,
+            data: MapData::default(),
             zoom_and_pan,
             field,
             ball_search_heatmap,
@@ -259,17 +150,39 @@ impl Panel for MapPanel {
             });
     }
 
-    fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
-        let field_dimensions: FieldDimensions = match self.field_dimensions.latest().as_deref() {
-            Some(sample_record) => sample_record.value,
+    fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
+        let binding_changed = self
+            .observations
+            .as_ref()
+            .is_ok_and(|observation| !observation.is_bound(&context));
+        if binding_changed {
+            self.data = MapData::default();
+        }
+        if binding_changed || self.observations.is_err() {
+            self.observations = MapData::observe(&context).map_err(|error| error.to_string());
+        }
+        let result = match &mut self.observations {
+            Ok(observation) => observation.update(&mut self.data, false, MapData::from_frame),
+            Err(error) => Err(eyre!("{error}")),
+        };
+        if let Err(error) = result {
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+        }
+        let field_dimensions = match self.data.field_dimensions {
+            Some(dimensions) => dimensions,
             None => {
                 ui.label("no response for field dimensions");
                 return;
             }
         };
 
-        let ground_to_field = self.ground_to_field.latest().unwrap_or_default();
-        let (response, mut painter) = match self.current_plot_type {
+        let field_visible =
+            self.current_plot_type == PlotType::Field || self.data.ground_to_field.is_some();
+        let ground_visible =
+            self.current_plot_type == PlotType::Ground || self.data.ground_to_field.is_some();
+        // Without localization we can draw the origin in Ground but not the field pose.
+        let ground_to_field = self.data.ground_to_field.unwrap_or_default();
+        let (response, mut field_painter) = match self.current_plot_type {
             PlotType::Field => {
                 let width = field_dimensions.width;
                 let length = field_dimensions.length;
@@ -295,33 +208,90 @@ impl Panel for MapPanel {
                 (response, painter.transform_painter(ground_to_field))
             }
         };
-        self.zoom_and_pan.apply(ui, &mut painter, &response);
+        self.zoom_and_pan.apply(ui, &mut field_painter, &response);
+        let ground_painter = field_painter.transform_painter(ground_to_field.inverse());
 
         // draw largest layers first so they don't obscure smaller ones
-        self.field
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
+        if field_visible {
+            self.field.paint(&field_painter, &field_dimensions);
+            self.ball_search_heatmap
+                .paint(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.path_obstacles
+                .paint(&ground_painter, &field_dimensions);
+            self.obstacles.paint(&ground_painter, &field_dimensions);
+            self.path.paint(&ground_painter, &field_dimensions);
+            self.robot_pose.paint(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.odometry.paint(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.ball_percepts.paint(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.ball_position.paint(&field_painter, &field_dimensions);
+        }
+        if ground_visible {
+            self.ball_filter.paint(&ground_painter, &field_dimensions);
+            self.obstacle_filter
+                .paint(&ground_painter, &field_dimensions);
+        }
+        if field_visible {
+            self.voronoi_cells.paint(&field_painter, &field_dimensions);
+        }
+    }
+}
 
-        self.ball_search_heatmap
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.path_obstacles
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.obstacles
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.path
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.robot_pose
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.odometry
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_percepts
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_position
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.ball_filter
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.obstacle_filter
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
-        self.voronoi_cells
-            .generic_paint(&painter, ground_to_field, &field_dimensions);
+fn ground_to_field_at(
+    estimate: &LocalizationEstimate,
+    status: &LocalizationStatus,
+    ground: &TimeWrapper<Option<Isometry3<Ground, Robot>>>,
+) -> Option<Isometry2<Ground, Field>> {
+    if estimate.state != LocalizationState::Tracking
+        || status.state != LocalizationState::Tracking
+        || (estimate.epoch, estimate.generation) != (status.epoch, status.generation)
+        || estimate.time.abs_diff(ground.time) > MAX_GROUND_POSE_TIME_DISTANCE
+    {
+        return None;
+    }
+    Some(project_ground_to_field(
+        estimate.robot_to_field?.pose,
+        ground.inner?.inverse(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::{tracking_estimate, tracking_status};
+    use ros_z::time::Time;
+
+    #[test]
+    fn replay_pose_uses_recorded_ground_transform_and_checks_freshness() {
+        let time = 1_000_000_000;
+        let mut estimate = tracking_estimate(time, 3.0);
+        let mut status = tracking_status(time);
+        let mut ground = TimeWrapper {
+            time: estimate.time,
+            inner: Some(Isometry3::wrap(nalgebra::Isometry3::translation(
+                0.2, 2.0, -0.5,
+            ))),
+        };
+        let pose = ground_to_field_at(&estimate, &status, &ground).unwrap();
+        assert!((pose.translation().x() - 3.2).abs() < 1e-6);
+        assert!((pose.translation().y() - 2.0).abs() < 1e-6);
+        status.generation = 3;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        status.generation = 2;
+        ground.time = Time::zero();
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        ground.time = estimate.time;
+        ground.inner = None;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        ground.inner = Some(Isometry3::identity());
+        estimate.robot_to_field = None;
+        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
     }
 }

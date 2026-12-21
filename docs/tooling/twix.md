@@ -86,10 +86,25 @@ Choose a panel from the **+** picker.
 | Text | Display a topic's latest payload or a selected field as JSON. |
 | Image | Display the latest raw camera frame from a `Nv12Image` or ROS `Image` topic, defaulting to `inputs/left_image`. |
 | Map | Display field or ground views with selectable layers for robot pose, balls, obstacles, and paths. |
+| [3D Map](#3d-map) | Display the field, articulated K1 robot, ball, camera, and field-mark associations. |
 | Parameter | Discover nodes with remote parameter services, display snapshots or selected paths as JSON, and write selected paths to active layers with revision checks. |
 | Audio | Display microphone spectra and a waterfall for the selected channel, defaulting to `audio_spectrums`. |
 | [Plot](#plot-panel) | Compare numeric topics or fields over time. |
 | [Timeline](#mcap-timeline) | Seek and play back an MCAP recording. |
+
+## 3D Map
+
+Select **3D Map** in the panel selector. Its **Layers** menu independently toggles the field, articulated K1 robot, ball, camera frustum/image plane, and field-mark associations. Drag with the left mouse button to orbit, drag with the right button to pan, and scroll to zoom. Layer settings are saved with the layout.
+
+The **Ball** layer draws the ball at the field position reported by `ball_state`, using the radius from the field dimensions. If either is unavailable, the ball is hidden.
+
+With the camera enabled, Live selects the newest exposure in the last 500 ms with nearby localization and matching camera geometry. If no image qualifies or the camera is disabled, the latest localization estimate sets the scene time.
+
+The robot uses the available `robot_kinematics` sample closest to the scene time, before or after it, regardless of age. If no sample is available, Twix uses fixed offsets for the robot's links instead of measured joint positions.
+
+As in Projected Field Lines, Twix uses a tracking pose from the epoch and generation at the scene time. Within 100 ms it prefers an exact match, then the first valid estimate after that time, then the last before it. The camera and associations share `camera_geometry` sampled at the scene time. Associations must match that timestamp exactly; missing associations do not hide the camera or robot.
+
+K1 meshes are compiled into Twix; no mesh files or source checkout are needed at runtime. The panel requires a WGPU adapter supporting at least nine storage buffers per shader stage.
 
 ## Topic and field selection
 
@@ -175,12 +190,13 @@ See [MCAP replay](https://github.com/HULKs/hulk/blob/main/tools/mcap-replay/READ
 
 The Image panel defaults to `inputs/left_image`.
 X5 NV12 topics use the capture time in the message metadata. ROS image topics use `.header.stamp`.
-In Live mode, enabled object and pose detections contribute their latest available acquisition timestamps. The minimum available timestamp selects an exact image from retained history; if that image is absent, the panel selects the latest image. There is no fixed delay. A stalled detector can keep an older image selected while that image remains retained.
-The panel observes one query plan: select the exact preferred image or latest image, then attach independent overlay inputs. Live evaluates these operations against the same retained source views; there are no asynchronous per-frame lookups chasing the selected image. Only the selected image is decoded, and its texture is reused across unchanged results.
-Replay selects the newest image at or before the timeline cursor, independently of overlay availability. The same plan attaches inputs against that image's acquisition time, including results published or logged later than the cursor. Partial responses can display the image while optional overlay indexes are still building.
-Each overlay prepares and draws independently. Empty detections are valid data; missing, invalid, or failed inputs suppress only the affected overlay. Late results can populate a still-displayed frame, but cannot paint on another frame.
-Image-topic, namespace, backend, or overlay-selection changes rebuild the plan observation. Compatible Live feeds remain shared, and overlay-only changes retain the image render cache.
+In Live mode, Twix paces playback using the latest timestamps from enabled overlays. It plays intermediate images in order, skipping ahead when the delay exceeds 200 ms. If no overlay timestamps are available or the image stream stalls for 200 ms, Twix shows the latest image.
+Replay selects the newest image at or before the timeline cursor. Twix waits up to 200 ms for pending overlays before displaying the image. Overlays use the image's acquisition time, including results published or logged later than the cursor.
+Each overlay draws only against the displayed exposure. Late inputs can update overlays on the current image without decoding it again.
+Changing the image topic, namespace, or backend rebuilds the image observation. Changing overlays retains the image render cache.
 The Horizon overlay interpolates compatible camera matrices over brackets spanning at most 100 ms.
+
+Enable **Overlays > Projected Field Lines** to project the field using `localization/estimate` and `camera_geometry`. Camera geometry must match or bracket the exposure within 200 ms, with compatible calibration. For the pose, Twix prefers an exact estimate, then the first estimate after the exposure, then the last before it, within 100 ms. The estimate must have a valid field pose in the tracking epoch and generation at exposure. Field associations at the exact image timestamp add optional magenta residuals. Curves use at most 256 segments and skip pieces behind the camera.
 
 Live ingestion is independent of the UI frame rate. Shared histories are bounded by sample count and bytes; observations report when retention limits their coverage. Replay uses server-side indexes instead of accumulating panel histories. Image and overlay timestamp projections are developer-owned query declarations; legacy saved projection overrides are ignored. The Text panel always uses source time, as do other observations unless explicitly configured by code.
 
