@@ -182,17 +182,29 @@ fn dynamic_payload_field(
 }
 
 #[test]
-fn vector3_f64_schema_is_fixed_float_sequence() {
-    let schema = Vector3::<f64>::schema();
+fn generic_nalgebra_fields_match_their_standalone_schemas() {
+    #[derive(Serialize, Deserialize, ros_z::Message)]
+    struct Measurement<T: nalgebra::Scalar> {
+        position: Vector3<T>,
+        pose: Isometry3<T>,
+    }
+
+    let schema = Measurement::<f64>::schema();
 
     assert_eq!(Vector3::<f64>::type_name(), "nalgebra::Vector3<f64>");
+    let position = &field(&schema, "position").shape;
+    assert_eq!(position, &Vector3::<f64>::schema().root);
     assert!(matches!(
-        &schema.root,
+        position,
         TypeDef::Sequence {
             element,
             length: SequenceLengthDef::Fixed(3),
         } if matches!(element.as_ref(), TypeDef::Primitive(PrimitiveTypeDef::F64))
     ));
+    assert_eq!(
+        field(&schema, "pose").shape,
+        Isometry3::<f64>::schema().root
+    );
 }
 
 #[test]
