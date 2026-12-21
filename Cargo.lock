@@ -2362,23 +2362,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
-name = "calibration"
-version = "0.1.0"
-dependencies = [
- "approx",
- "approx_derive",
- "coordinate_systems",
- "geometry",
- "levenberg-marquardt",
- "linear_algebra",
- "nalgebra 0.34.2",
- "projection",
- "serde",
- "thiserror 2.0.21",
- "types",
-]
-
-[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5807,18 +5790,6 @@ dependencies = [
  "ros-z",
  "tokio",
  "types",
-]
-
-[[package]]
-name = "levenberg-marquardt"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be7a65739a815308eef33a6d8c78e435a7317305d5b0af0c8c465a2d7ac6fc6"
-dependencies = [
- "cfg-if",
- "nalgebra 0.34.2",
- "num-traits",
- "rustc_version",
 ]
 
 [[package]]
