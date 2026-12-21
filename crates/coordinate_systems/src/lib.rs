@@ -16,7 +16,7 @@ macro_rules! generate_coordinate_system {
                 Serialize,
                 RelativeEq,
                 AbsDiffEq,
-                                                    ros_z::Message,
+                ros_z::Message,
             )]
             #[abs_diff_eq(epsilon_type = f32)]
             $(#[$doc])*
@@ -89,19 +89,14 @@ generate_coordinate_system!(
     /// Own goal-line center: (-1, 0), opponent goal-line center: (1, 0)
     /// Y axis pointing left towards the touchline at y = 1
     NormalizedField,
-    /// 3D Intrinsic coordinate system of the camera.
-    ///
-    /// Origin: center of the camera model
-    /// X axis pointing right, Y axis pointing down, Z axis pointing forward
-    NormalizedDeviceCoordinates,
-    /// 3D coordinate system centered on the camera
-    Camera,
-    /// 2D Coordinate system of the camera image.
+    /// 3D coordinate system centered on the left camera.
+    LeftCamera,
+    /// 2D coordinate system of the left camera image.
     ///
     /// Origin: top left corner of the image
     /// X axis points right
     /// Y axis points down
-    Pixel,
+    LeftCameraPixel,
     /// 2D Coordinate system of the camera image.
     /// Same as [Pixel] but the dimensions are normalized to (0.0, 1.0) of the image width and height.
     NormalizedPixel,
@@ -164,3 +159,5 @@ generate_coordinate_system!(
     /// Y axis points down
     Screen,
 );
+
+pub use {LeftCamera as Camera, LeftCameraPixel as Pixel};

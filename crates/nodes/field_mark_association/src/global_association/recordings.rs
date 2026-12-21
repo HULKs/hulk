@@ -1,7 +1,7 @@
-use coordinate_systems::{Camera, Robot};
-use linear_algebra::{Isometry3, Rotation3, point};
+use coordinate_systems::{LeftCameraPixel, Robot};
+use linear_algebra::{Rotation3, point};
 use nalgebra::UnitQuaternion;
-use projection::intrinsic::Intrinsic;
+use projection::CameraMatrix;
 use serde::Deserialize;
 use types::field_dimensions::FieldDimensions;
 
@@ -13,8 +13,7 @@ pub(super) struct RecordedStartup {
     time_ns: u64,
     imu_before: (u64, [f32; 3]),
     imu_after: (u64, [f32; 3]),
-    robot_to_camera: Isometry3<Robot, Camera>,
-    camera_intrinsic: Intrinsic,
+    robot_to_camera_pixel: CameraMatrix<Robot, LeftCameraPixel>,
     field_dimensions: FieldDimensions,
     goalposts: Vec<[f32; 3]>,
     l_spots: Vec<[f32; 3]>,
@@ -69,8 +68,7 @@ impl RecordedStartup {
         GlobalAssociationInput {
             visual_features: features,
             robot_to_ground: Rotation3::from_euler_angles(roll, pitch, 0.0),
-            robot_to_camera: self.robot_to_camera,
-            camera_intrinsic: self.camera_intrinsic,
+            robot_to_camera_pixel: &self.robot_to_camera_pixel,
             field_dimensions: &self.field_dimensions,
             parameters,
             heading: None,

@@ -1,7 +1,7 @@
-use coordinate_systems::{Camera, Field, Robot};
+use coordinate_systems::{Camera, Field, LeftCameraPixel, Robot};
 use linear_algebra::{Isometry3, Orientation2, Orientation3, Point2, Rotation2, Rotation3, point};
 use nalgebra::{Quaternion, SMatrix, Translation3, UnitComplex, UnitQuaternion, vector};
-use projection::intrinsic::Intrinsic;
+use projection::{CameraMatrix, Pinhole};
 use ros_z::time::Time;
 use std::sync::LazyLock;
 use types::{
@@ -23,8 +23,8 @@ fn geometry() -> PoseEstimate<Robot, Field> {
     tracking_estimate(0.0)
 }
 
-fn intrinsic() -> Intrinsic {
-    Intrinsic::new(vector![500.0, 500.0], point![320.0, 240.0])
+fn intrinsic() -> Pinhole {
+    Pinhole::new(vector![500.0, 500.0], point![320.0, 240.0])
 }
 
 fn robot_to_camera() -> Isometry3<Robot, Camera> {
@@ -36,6 +36,9 @@ fn robot_to_camera() -> Isometry3<Robot, Camera> {
         .inverse(),
     )
 }
+
+static CAMERA: LazyLock<CameraMatrix<Robot, LeftCameraPixel>> =
+    LazyLock::new(|| CameraMatrix::new(robot_to_camera(), intrinsic()));
 
 fn input<'a>(
     features: &'a DetectedVisualFeatures,
@@ -52,9 +55,8 @@ fn input<'a>(
         status: &STATUS,
         attitude: None,
         visual_features: features,
-        robot_to_camera: robot_to_camera(),
+        robot_to_camera_pixel: &CAMERA,
         tracking: Some(geometry),
-        camera_intrinsic: intrinsic(),
         field_dimensions: &FieldDimensions::SPL_2025,
         time: Time::from_nanos(1_000_000_000),
     }
@@ -72,8 +74,7 @@ fn global_input<'a>(
     GlobalAssociationInput {
         visual_features: input.visual_features,
         robot_to_ground: Rotation3::from_euler_angles(roll as f32, pitch as f32, 0.0),
-        robot_to_camera: input.robot_to_camera,
-        camera_intrinsic: input.camera_intrinsic,
+        robot_to_camera_pixel: input.robot_to_camera_pixel,
         field_dimensions: input.field_dimensions,
         parameters,
         heading: None,
@@ -95,7 +96,9 @@ fn project(
         robot_to_camera() * Isometry3::<Robot, Field>::wrap(geometry.pose.inner.cast()).inverse();
     let mut features = DetectedVisualFeatures::default();
     for (class, landmark) in landmarks {
-        let pixel = intrinsic().project((field_to_camera * landmark.extend(0.0)).coords());
+        let pixel = intrinsic()
+            .project((field_to_camera * landmark.extend(0.0)).coords())
+            .unwrap();
         let feature = DetectedVisualFeature {
             pixel,
             confidence: 0.95,
@@ -171,8 +174,7 @@ fn only_tracking_can_use_the_motion_posterior_without_imu() {
                 attitude: None,
                 tracking: Some(&geometry),
                 visual_features: &features,
-                robot_to_camera: robot_to_camera(),
-                camera_intrinsic: intrinsic(),
+                robot_to_camera_pixel: &CAMERA,
                 field_dimensions: &FieldDimensions::SPL_2025,
                 time: Time::from_nanos(1_000_000_000),
             },
@@ -331,8 +333,7 @@ fn lifecycle_dispatch_uses_exposure_attitude_for_global_fallback() {
                 attitude: Some(Orientation3::from_euler_angles(0.0, 0.0, 1.3)),
                 tracking,
                 visual_features: &features,
-                robot_to_camera: robot_to_camera(),
-                camera_intrinsic: intrinsic(),
+                robot_to_camera_pixel: &CAMERA,
                 field_dimensions: &FieldDimensions::SPL_2025,
                 time: Time::from_nanos(1_000_000_000),
             },
@@ -619,8 +620,10 @@ fn recorded_near_and_distant_marks_are_matched_in_pixel_space() {
             frame["pitch"].as_f64().unwrap() as f32,
             0.0,
         ),
-        robot_to_camera: serde_json::from_value(frame["robot_to_camera"].clone()).unwrap(),
-        camera_intrinsic: serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        robot_to_camera_pixel: &CameraMatrix::new(
+            serde_json::from_value(frame["robot_to_camera"].clone()).unwrap(),
+            serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        ),
         field_dimensions: &field,
         parameters: &config,
         heading: Some(HeadingConstraint {
@@ -671,13 +674,15 @@ fn uncertain_ray_pruning_does_not_turn_four_random_matches_into_consensus() {
     let input = GlobalAssociationInput {
         visual_features: &features,
         robot_to_ground: Rotation3::from_euler_angles(0.018662889, -0.007815877, 0.0),
-        robot_to_camera: Isometry3::wrap(nalgebra::Isometry3::from_parts(
-            Translation3::new(-0.0015389584, 0.33240578, 0.024560608),
-            UnitQuaternion::new_normalize(Quaternion::new(
-                0.4541692, 0.6579697, -0.494341, 0.34122306,
+        robot_to_camera_pixel: &CameraMatrix::new(
+            Isometry3::wrap(nalgebra::Isometry3::from_parts(
+                Translation3::new(-0.0015389584, 0.33240578, 0.024560608),
+                UnitQuaternion::new_normalize(Quaternion::new(
+                    0.4541692, 0.6579697, -0.494341, 0.34122306,
+                )),
             )),
-        )),
-        camera_intrinsic: serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+            serde_json::from_value(frame["intrinsics"].clone()).unwrap(),
+        ),
         field_dimensions: &field,
         parameters: &config,
         heading: Some(HeadingConstraint {
@@ -698,7 +703,9 @@ fn invalid_geometry_and_input_caps_fail_closed() {
     let mut features = project(stationary_three(), &geometry);
     let config = global_config();
     let mut invalid = input(&features, &geometry);
-    invalid.camera_intrinsic.focals.x = f32::NAN;
+    let mut camera = *CAMERA;
+    camera.intrinsic.focals.x = f32::NAN;
+    invalid.robot_to_camera_pixel = &camera;
     assert!(associate_global_visual_features(global_input(invalid, &config)).is_none());
     let mut over_cap = project(
         (0..33).map(|i| {
@@ -781,12 +788,14 @@ fn pixel_uncertainty_reaching_horizon_is_rejected() {
         ..Default::default()
     };
     let mut input = input(&features, &geometry);
-    input.robot_to_camera = Isometry3::wrap(nalgebra::Isometry3::rotation(vector![
+    let mut camera = *CAMERA;
+    camera.extrinsic = Isometry3::wrap(nalgebra::Isometry3::rotation(vector![
         std::f32::consts::FRAC_PI_2,
         0.0,
         0.0
     ]))
     .inverse();
+    input.robot_to_camera_pixel = &camera;
     let config = GlobalAssociationConfig {
         detection_pixel_sigma: 0.1,
         imu_tilt_sigma: 0.0001,

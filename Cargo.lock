@@ -719,10 +719,12 @@ dependencies = [
 name = "ball_filter"
 version = "0.1.0"
 dependencies = [
+ "camera_lookup",
  "color-eyre",
  "coordinate_systems",
  "filtering",
  "geometry",
+ "kinematics",
  "linear_algebra",
  "linear_sum_assignment",
  "nalgebra 0.34.2",
@@ -731,6 +733,7 @@ dependencies = [
  "projection",
  "ros-z",
  "ros-z-streams",
+ "ros2",
  "serde",
  "tokio",
  "types",
@@ -2394,17 +2397,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "camera_lookup"
+version = "0.1.0"
+dependencies = [
+ "coordinate_systems",
+ "kinematics",
+ "linear_algebra",
+ "projection",
+ "ros-z",
+ "types",
+]
+
+[[package]]
 name = "camera_matrix_calculator"
 version = "0.1.0"
 dependencies = [
  "color-eyre",
  "coordinate_systems",
- "futures-util",
  "kinematics",
  "linear_algebra",
  "projection",
  "ros-z",
  "ros2",
+ "tokio",
+ "tracing",
  "types",
 ]
 
@@ -5910,6 +5926,7 @@ name = "localization-3d"
 version = "0.1.0"
 dependencies = [
  "booster",
+ "camera_lookup",
  "color-eyre",
  "coordinate_systems",
  "field_mark_association",
@@ -6262,6 +6279,7 @@ dependencies = [
  "motion_inference",
  "projection",
  "ros-z",
+ "ros2",
  "serde",
  "tracing",
  "types",
@@ -6720,6 +6738,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-dual"
+version = "0.13.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf1a798053cf80ae959272b98688f2afb18ddef5b651a5964d41c4e2b4031c32"
+dependencies = [
+ "approx",
+ "nalgebra 0.34.2",
+ "num-traits",
+ "simba 0.9.1",
+]
+
+[[package]]
 name = "num-integer"
 version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7145,12 +7175,14 @@ dependencies = [
 name = "obstacle_filter"
 version = "0.1.0"
 dependencies = [
+ "camera_lookup",
  "color-eyre",
  "coordinate_systems",
  "filtering",
  "geometry",
  "hsl_network_messages",
  "itertools 0.14.0",
+ "kinematics",
  "linear_algebra",
  "nalgebra 0.34.2",
  "projection",
@@ -7943,9 +7975,9 @@ version = "0.1.0"
 dependencies = [
  "approx",
  "coordinate_systems",
- "kinematics",
  "linear_algebra",
  "nalgebra 0.34.2",
+ "num-dual",
  "ros-z",
  "ros2",
  "serde",
@@ -10000,6 +10032,7 @@ version = "0.19.5"
 dependencies = [
  "ball_filter",
  "behavior_node",
+ "camera_lookup",
  "chrono",
  "clap",
  "color-eyre",
@@ -10014,6 +10047,7 @@ dependencies = [
  "geometry",
  "hulk_widgets",
  "image",
+ "kinematics",
  "linear_algebra",
  "log",
  "nalgebra 0.34.2",

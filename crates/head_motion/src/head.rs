@@ -24,7 +24,7 @@ use crate::{
 pub(crate) struct HeadInputs<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) joint_limits: &'a JointLimits,
-    pub(crate) geometry: Option<LookAtGeometry>,
+    pub(crate) geometry: Option<LookAtGeometry<'a>>,
     pub(crate) field_width: Option<f32>,
     pub(crate) global_field_side: Option<GlobalFieldSide>,
 }

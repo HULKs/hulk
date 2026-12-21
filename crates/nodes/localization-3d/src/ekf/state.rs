@@ -1,10 +1,12 @@
 use std::{ops::AddAssign, time::Duration};
 
-use coordinate_systems::{Field, Local, Robot};
+use coordinate_systems::{Field, LeftCameraPixel, Local, Robot};
 use linear_algebra::{Isometry2, Isometry3, Vector3};
 use nalgebra::{Isometry3 as Pose, Matrix3, SMatrix, SVector, Vector2, Vector6};
 use ros_z::time::Time;
-use types::{camera_geometry::CameraGeometry, localization::PoseEstimate};
+use types::localization::PoseEstimate;
+
+pub(crate) type RobotCamera = projection::CameraMatrix<Robot, LeftCameraPixel>;
 
 use super::lie;
 use crate::{
@@ -45,7 +47,7 @@ pub struct State {
     /// Time and Robot → Local pose at the end of the last leg odometry interval.
     pub(super) leg: Option<(Time, Isometry3<Robot, Local, f64>)>,
     /// Exposure time, geometry and Robot → Local pose at the last valid visual odometry endpoint.
-    pub(super) camera: Option<(Time, CameraGeometry, Isometry3<Robot, Local, f64>)>,
+    pub(super) camera: Option<(Time, RobotCamera, Isometry3<Robot, Local, f64>)>,
     /// Keep the latest visual odometry epoch even if the frame yielded no pose.
     pub(super) camera_epoch: u64,
     /// Yaw (rad) and translation (m) from Local to Field, once initialized.

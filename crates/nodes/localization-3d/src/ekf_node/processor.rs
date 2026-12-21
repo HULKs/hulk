@@ -8,7 +8,6 @@ use kinematics::robot_kinematics::RobotKinematics;
 use linear_algebra::Orientation3;
 use ros_z::time::Time;
 use types::{
-    camera_geometry::CameraGeometry,
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationState},
     odometry::KinematicOdometryDelta,
@@ -19,6 +18,7 @@ use types::{
 use super::{Detections, Measurements};
 use crate::{
     Localization3dParameters,
+    ekf::RobotCamera,
     ekf_tracking::{Motion, Tracking},
     initial_robot_to_local_from_imu,
 };
@@ -150,8 +150,8 @@ impl Processor {
         now: Time,
         (imu, objects, legs, vo, feet): Measurements,
         p: &Localization3dParameters,
-        camera: impl FnOnce() -> Option<CameraGeometry>,
-        associate: impl FnOnce(&Tracking, Detections, CameraGeometry) -> Option<VisualOutput>,
+        camera: impl FnOnce() -> Option<RobotCamera>,
+        associate: impl FnOnce(&Tracking, Detections, RobotCamera) -> Option<VisualOutput>,
     ) -> Option<VisualOutput> {
         if !self.accept(time, now, p.tracking_timeout) {
             return None;
@@ -230,7 +230,7 @@ pub(super) fn associate(
     tracker: &Tracking,
     map: &mut AssociationMap,
     objects: Detections,
-    camera: CameraGeometry,
+    camera: RobotCamera,
     field: &FieldDimensions,
     parameters: &FieldMarkAssociationParameters,
 ) -> VisualOutput {
@@ -250,8 +250,7 @@ pub(super) fn associate(
         attitude: Some(Orientation3::wrap(motion.attitude().inner.cast())),
         tracking: tracking.as_ref(),
         visual_features: &features,
-        robot_to_camera: camera.robot_to_camera,
-        camera_intrinsic: camera.intrinsics,
+        robot_to_camera_pixel: &camera,
         field_dimensions: field,
         time,
     };
@@ -262,8 +261,8 @@ pub(super) fn associate(
         epoch: status.epoch,
         generation: status.generation,
         source: result.source,
-        robot_to_camera: camera.robot_to_camera,
-        camera_intrinsic: camera.intrinsics,
+        robot_to_camera: camera.extrinsic,
+        camera_intrinsic: camera.intrinsic,
         associations: result.associations,
     };
     VisualOutput {
@@ -367,7 +366,7 @@ mod tests {
             mark.field_point.inner.x += 2.0;
         }
         let detections = || (None, Some(vec![]), None, None, None);
-        let camera = || Some(CameraGeometry::default());
+        let camera = || Some(RobotCamera::default());
         for (time, state, sign) in [
             (ms(1), LocalizationState::Startup, 1.0_f32),
             (ms(2), LocalizationState::Tracking, -1.0),

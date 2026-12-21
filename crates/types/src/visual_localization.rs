@@ -1,6 +1,6 @@
 use coordinate_systems::{Camera, Field, Pixel, Robot};
 use linear_algebra::{Isometry3, Point2, Point3};
-use projection::intrinsic::Intrinsic;
+use projection::Pinhole;
 use ros_z::Message;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,7 @@ pub struct VisualLocalizationFrame {
     pub generation: u64,
     pub source: VisualAssociationSource,
     pub robot_to_camera: Isometry3<Robot, Camera>,
-    pub camera_intrinsic: Intrinsic,
+    pub camera_intrinsic: Pinhole,
     pub associations: Vec<FieldMarkAssociation>,
 }
 

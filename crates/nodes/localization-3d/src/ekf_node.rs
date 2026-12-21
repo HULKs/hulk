@@ -7,11 +7,15 @@ use std::{
 };
 
 use booster::ImuState;
+use camera_lookup::interpolate_robot_camera;
 use color_eyre::{Result, eyre::eyre};
+use coordinate_systems::{Head, LeftCameraPixel, Robot};
 use field_mark_association::{AssociationMap, FieldMarkAssociationParameters};
 use kinematics::robot_kinematics::RobotKinematics;
 use processor::Processor;
+use projection::CameraMatrix;
 use ros_z::{
+    cache::Cache,
     context::Context,
     node::Node,
     parameter::NodeParametersExt,
@@ -21,7 +25,6 @@ use ros_z::{
 use ros_z_streams::{CreateFutureMapBuilder, FutureMap, FutureQueueSubscriber, FutureResult};
 use tokio::{sync::mpsc, task::JoinSet};
 use types::{
-    camera_geometry::{CameraGeometry, camera_geometry_at},
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, LocalizationStatus},
     object_detection::{Object, RobocupObjectLabel},
@@ -52,6 +55,18 @@ type Measurements = (
     Option<VisualOdometer>,
     Option<RobotKinematics>,
 );
+
+fn robot_camera_at(
+    head: &Cache<CameraMatrix<Head, LeftCameraPixel>>,
+    kinematics: &Cache<RobotKinematics>,
+    time: Time,
+    max_gap: Duration,
+) -> Option<CameraMatrix<Robot, LeftCameraPixel>> {
+    let camera = *head.get_before(time)?;
+    let (start, before) = kinematics.get_before_with_stamp(time)?;
+    let (end, after) = kinematics.get_after_with_stamp(time)?;
+    interpolate_robot_camera(camera, [(start, &before), (end, &after)], time, max_gap)
+}
 
 async fn inputs(node: &Node, lag: Duration) -> Result<Inputs> {
     Ok(node
@@ -130,16 +145,23 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .publisher::<Option<GlobalLocalizationDebug>>("debug/global_localization")
         .build()
         .await?;
-    let cameras = node
-        .subscriber::<CameraGeometry>("camera_geometry")
-        .cache(startup.inputs.camera_cache)
-        .build()
-        .await?;
     let latched = QosProfile {
         durability: QosDurability::TransientLocal,
         history: QosHistory::KeepLast(NonZeroUsize::MIN),
         ..Default::default()
     };
+    let head = node
+        .subscriber::<CameraMatrix<Head, LeftCameraPixel>>("head_to_left_camera_pixel")
+        .qos(latched)
+        .cache(startup.inputs.camera_cache)
+        .build()
+        .await?;
+    // Interpolation needs the kinematics sample after the exposure.
+    let kinematics = node
+        .subscriber::<RobotKinematics>("robot_kinematics")
+        .cache(startup.inputs.camera_cache)
+        .build()
+        .await?;
     let field = node
         .subscriber::<FieldDimensions>("field_dimensions")
         .qos(latched)
@@ -215,7 +237,7 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
                 now,
                 measurements,
                 p,
-                || camera_geometry_at(&cameras, time, p.timing.max_camera_gap),
+                || robot_camera_at(&head, &kinematics, time, p.timing.max_camera_gap),
                 |tracker, objects, camera| {
                     let field = field.get_latest()?;
                     let snapshot = association_settings.snapshot();

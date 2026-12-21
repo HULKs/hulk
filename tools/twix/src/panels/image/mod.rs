@@ -704,8 +704,8 @@ mod tests {
                 panel.refresh(&context);
                 let observed = panel.observation.as_ref().unwrap().as_ref().unwrap();
                 if let State::Ready(Some(frame)) = observed.observation.snapshot().state {
-                    // The horizon has no camera input: it cannot gate this frame.
-                    if let State::Ready(records) = &frame.inputs[1]
+                    // Detections follow all horizon inputs, which cannot gate this frame.
+                    if let Some(State::Ready(records)) = frame.inputs.last()
                         && let Some(detection) = records.first()
                     {
                         assert_eq!(detection.record.source_time, frame.primary.record.time);
@@ -735,7 +735,7 @@ mod tests {
             panic!("fixed frame missing")
         };
         assert_eq!(frame.primary.record.time, time);
-        assert!(matches!(&frame.inputs[1],State::Ready(records) if records.is_empty()));
+        assert!(matches!(frame.inputs.last(), Some(State::Ready(records)) if records.is_empty()));
         let texture = observed.render_cache.texture.as_ref().unwrap().id();
         panel.refresh(&context);
         assert_eq!(
