@@ -11,9 +11,6 @@ pub use types::{
     fall_down_state::{FallDownState, FallDownStateType},
 };
 
-#[cfg(feature = "pyo3")]
-use pyo3::prelude::*;
-
 #[repr(i32)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ros_z::Message,
@@ -72,7 +69,6 @@ pub struct RpcRespMsg {
 }
 
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Message)]
 pub struct LowState {
     /// IMU feedback
@@ -81,23 +77,6 @@ pub struct LowState {
     pub motor_state_parallel: Vec<MotorState>,
     /// Serial structure joint feedback
     pub motor_state_serial: Vec<MotorState>,
-}
-
-#[cfg(feature = "pyo3")]
-#[pymethods]
-impl LowState {
-    #[new]
-    pub fn new(
-        imu_state: ImuState,
-        motor_state_parallel: Vec<MotorState>,
-        motor_state_serial: Vec<MotorState>,
-    ) -> Self {
-        Self {
-            imu_state,
-            motor_state_parallel,
-            motor_state_serial,
-        }
-    }
 }
 
 impl LowState {
@@ -127,7 +106,6 @@ impl LowState {
 }
 
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ros_z::Message)]
 pub struct ImuState {
     #[serde(rename = "rpy")]
@@ -141,33 +119,7 @@ pub struct ImuState {
     pub linear_acceleration: Vector3<Robot>,
 }
 
-#[cfg(feature = "pyo3")]
-#[pymethods]
-impl ImuState {
-    #[new]
-    pub fn new(
-        roll_pitch_yaw: [f32; 3],
-        angular_velocity: [f32; 3],
-        linear_acceleration: [f32; 3],
-    ) -> Self {
-        Self {
-            roll_pitch_yaw: vector![roll_pitch_yaw[0], roll_pitch_yaw[1], roll_pitch_yaw[2]],
-            angular_velocity: vector![
-                angular_velocity[0],
-                angular_velocity[1],
-                angular_velocity[2]
-            ],
-            linear_acceleration: vector![
-                linear_acceleration[0],
-                linear_acceleration[1],
-                linear_acceleration[2]
-            ],
-        }
-    }
-}
-
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen, get_all))]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Serialize, Deserialize, ros_z::Message)]
 pub struct MotorState {
     #[serde(rename = "mode")]
@@ -188,34 +140,6 @@ pub struct MotorState {
     pub temperature: i8,
     pub lost: u32,
     pub reserve: [u32; 2],
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(feature = "pyo3")]
-#[pymethods]
-impl MotorState {
-    #[new]
-    pub fn new(
-        command_type: CommandType,
-        position: f32,
-        velocity: f32,
-        acceleration: f32,
-        torque: f32,
-        temperature: i8,
-        lost: u32,
-        reserve: [u32; 2],
-    ) -> Self {
-        Self {
-            command_type,
-            position,
-            velocity,
-            acceleration,
-            torque,
-            temperature,
-            lost,
-            reserve,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, ros_z::Message)]
@@ -260,7 +184,6 @@ impl JointsMotorState for Joints<MotorState> {
 }
 
 #[repr(i8)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen, eq))]
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ros_z::Message)]
 pub enum CommandType {
     Parallel = 0,
@@ -269,7 +192,6 @@ pub enum CommandType {
 }
 
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen, get_all))]
 #[derive(Debug, Default, Clone, Serialize, Deserialize, ros_z::Message)]
 pub struct LowCommand {
     #[serde(rename = "cmd_type")]
@@ -305,7 +227,6 @@ impl LowCommand {
 }
 
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen, get_all))]
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, ros_z::Message)]
 pub struct MotorCommand {
     #[serde(rename = "mode")]
@@ -328,50 +249,14 @@ pub struct MotorCommand {
     pub weight: f32,
 }
 
-#[cfg(feature = "pyo3")]
-#[pymethods]
-impl MotorCommand {
-    #[new]
-    pub fn new(
-        command_type: CommandType,
-        position: f32,
-        velocity: f32,
-        torque: f32,
-        kp: f32,
-        kd: f32,
-        weight: f32,
-    ) -> Self {
-        Self {
-            command_type,
-            position,
-            velocity,
-            torque,
-            kp,
-            kd,
-            weight,
-        }
-    }
-}
-
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen, get_all))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ros_z::Message)]
 pub struct ButtonEventMsg {
     pub button: i32,
     pub event: ButtonEventType,
 }
 
-#[cfg(feature = "pyo3")]
-#[pymethods]
-impl ButtonEventMsg {
-    #[new]
-    pub fn new(button: i32, event: ButtonEventType) -> Self {
-        Self { button, event }
-    }
-}
-
 #[repr(C)]
-#[cfg_attr(feature = "pyo3", pyclass(frozen, get_all))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Message)]
 pub struct RemoteControllerState {
     /** This feature can be used in user programs to implement custom gamepad/controller button functionality.
@@ -494,15 +379,4 @@ impl Odometer {
         let new = new.as_isometry(); // A <- C
         new.inverse() * old
     }
-}
-
-#[cfg(feature = "pyo3")]
-#[pymodule(name = "booster_types")]
-pub mod python_module {
-
-    #[pymodule_export]
-    use crate::{
-        ButtonEventMsg, ButtonEventType, CommandType, FallDownState, FallDownStateType, ImuState,
-        LowCommand, LowState, MotorCommand, MotorState, RemoteControllerState,
-    };
 }
