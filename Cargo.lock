@@ -2405,7 +2405,6 @@ dependencies = [
  "linear_algebra",
  "projection",
  "ros-z",
- "types",
 ]
 
 [[package]]
@@ -10028,7 +10027,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "twix"
-version = "0.19.5"
+version = "0.19.6"
 dependencies = [
  "ball_filter",
  "behavior_node",

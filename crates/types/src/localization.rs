@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use coordinate_systems::{Field, Ground, ImuReference, Local, Robot};
 use linear_algebra::{Isometry2, Isometry3, Orientation2, Rotation2};
 
-use crate::time_wrapper::TimeWrapper;
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Message, PartialEq)]
 pub struct PoseEstimate<From, To> {
     pub pose: Isometry3<From, To, f64>,
@@ -117,12 +115,12 @@ pub const MAX_GROUND_POSE_TIME_DISTANCE: Duration = Duration::from_millis(100);
 
 /// Find the ground transform nearest the pose timestamp, within the allowed time difference.
 pub fn robot_to_ground_at(
-    cache: &Cache<TimeWrapper<Option<Isometry3<Robot, Ground>>>>,
+    cache: &Cache<Option<Isometry3<Robot, Ground>>>,
     time: Time,
 ) -> Option<Isometry3<Robot, Ground>> {
     let (stamp, ground) = cache.get_nearest_with_stamp(time)?;
     (stamp.abs_diff(time) <= MAX_GROUND_POSE_TIME_DISTANCE)
-        .then_some(ground.inner)
+        .then_some(*ground)
         .flatten()
 }
 

@@ -6,23 +6,23 @@ use kinematics::robot_kinematics::RobotKinematics;
 use linear_algebra::Isometry3;
 use projection::CameraMatrix;
 use ros_z::{cache::Cache, time::Time};
-use types::time_wrapper::TimeWrapper;
 
 /// Return the kinematics timestamp so each filter can enforce its own age limit.
 pub fn ground_camera_at(
     head: &Cache<CameraMatrix<Head, LeftCameraPixel>>,
     kinematics: &Cache<RobotKinematics>,
-    ground: &Cache<TimeWrapper<Option<Isometry3<Robot, Ground>>>>,
+    ground: &Cache<Option<Isometry3<Robot, Ground>>>,
     time: Time,
 ) -> Option<(Time, CameraMatrix<Ground, LeftCameraPixel>)> {
     let camera = head.get_before(time)?;
     let (stamp, pose) = kinematics.get_nearest_with_stamp(time)?;
-    let ground = ground.get_nearest(stamp)?;
-    if stamp.abs_diff(ground.time) > Duration::from_millis(20) {
+    let (ground_time, ground) = ground.get_nearest_with_stamp(stamp)?;
+    if stamp.abs_diff(ground_time) > Duration::from_millis(20) {
         return None;
     }
+    let robot_to_ground = (*ground)?;
     let robot = *camera * pose.head.head_to_robot.inverse();
-    Some((stamp, robot * ground.inner?.inverse()))
+    Some((stamp, robot * robot_to_ground.inverse()))
 }
 
 /// Apply the calibration effective at exposure to both ends of the bracket.

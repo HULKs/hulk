@@ -9,7 +9,7 @@ The configured ONNX model supplies detections of balls, robots, goalposts, and f
 
 The initial matrix uses the calibration source time. After a mount parameter update, the matrix takes effect at the later of the calibration source time and the parameter commit time.
 
-Compose the calibration with measured poses at image time, for example `head_to_left_camera_pixel * head_to_robot.inverse() * robot_to_ground.inverse()`. A missing ground estimate leaves head and robot projections available.
+Compose the calibration with measured poses at image time, for example `head_to_left_camera_pixel * head_to_robot.inverse() * robot_to_ground.inverse()`. The ball and obstacle filters select the kinematics sample nearest the exposure and the ground transform nearest that sample using ROS-Z source timestamps. They require a valid ground transform within 20 ms of the kinematics sample. A missing ground estimate leaves head and robot projections available.
 
 [Image receiver](https://github.com/HULKs/hulk/blob/main/crates/nodes/image_receiver/src/lib.rs) · [Detector](https://github.com/HULKs/hulk/blob/main/crates/nodes/detection/src/lib.rs) · [Detection parameters](https://github.com/HULKs/hulk/blob/main/etc/parameters/base/detection.json5) · [Camera matrix calculator](https://github.com/HULKs/hulk/blob/main/crates/nodes/camera_matrix_calculator/src/lib.rs)
 

@@ -43,7 +43,6 @@ use types::{
     motion_command::{HeadMotion, MotionCommand},
     motor_command::MotorCommand,
     robot_command::RobotCommand,
-    time_wrapper::TimeWrapper,
     walking_velocity_limits::{WALKING_VELOCITY_LIMITS_TOPIC, WalkingVelocityLimits},
 };
 
@@ -124,9 +123,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let ground_to_robot = node
-        .subscriber::<TimeWrapper<Option<Isometry3<Ground, Robot>>>>("ground_to_robot")
+        .subscriber::<Option<Isometry3<Ground, Robot>>>("ground_to_robot")
         .cache(1)
-        .with_stamp(|wrapper: &TimeWrapper<Option<Isometry3<Ground, Robot>>>| wrapper.time)
         .build()
         .await?;
     let game_controller_state = node
@@ -373,7 +371,7 @@ struct MotionState {
     field_dimensions: Cache<FieldDimensions>,
     head_to_left_camera_pixel: Cache<CameraMatrix<Head, LeftCameraPixel>>,
     camera_info: Cache<CameraInfo>,
-    ground_to_robot: Cache<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
+    ground_to_robot: Cache<Option<Isometry3<Ground, Robot>>>,
     game_controller_state: Cache<FilteredGameControllerState>,
     walk_inference_client: ServiceClient<WalkInferenceService>,
     kick_inference_client: ServiceClient<KickInferenceService>,
@@ -628,7 +626,10 @@ impl MotionState {
             &parameters.head_motion,
             joint_limits,
             HeadMotionInputs {
-                ground_to_robot: self.ground_to_robot.get_latest().as_deref(),
+                ground_to_robot: self
+                    .ground_to_robot
+                    .get_latest_with_stamp()
+                    .and_then(|(time, pose)| pose.map(|transform| (time, transform))),
                 head_to_left_camera_pixel: self.head_to_left_camera_pixel.get_latest().as_deref(),
                 image_size: self
                     .camera_info

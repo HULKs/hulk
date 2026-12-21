@@ -39,11 +39,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .await?;
 
     let robot_to_ground_pub = node
-        .publisher::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .publisher::<Option<Isometry3<Robot, Ground>>>("robot_to_ground")
         .build()
         .await?;
     let ground_to_robot_pub = node
-        .publisher::<TimeWrapper<Option<Isometry3<Ground, Robot>>>>("ground_to_robot")
+        .publisher::<Option<Isometry3<Ground, Robot>>>("ground_to_robot")
         .build()
         .await?;
 
@@ -68,20 +68,11 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         );
         let robot_to_ground = ground_to_robot.map(|ground_to_robot| ground_to_robot.inverse());
 
-        let robot_to_ground_message = TimeWrapper {
-            time: imu_source_time,
-            inner: robot_to_ground,
-        };
-        let ground_to_robot_message = TimeWrapper {
-            time: imu_source_time,
-            inner: ground_to_robot,
-        };
-
         robot_to_ground_pub
-            .publish(node.clock().now(), &robot_to_ground_message)
+            .publish(imu_source_time, &robot_to_ground)
             .await?;
         ground_to_robot_pub
-            .publish(node.clock().now(), &ground_to_robot_message)
+            .publish(imu_source_time, &ground_to_robot)
             .await?;
     }
 }
