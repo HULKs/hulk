@@ -61,6 +61,12 @@
     },
   },
   kicking: {
+    strategy: {
+      maximum_shot_distance: 5.0,
+      obstacle_clearance: 0.20,
+      minimum_shot_angle: 0.02,
+      shot_angle_hysteresis: 0.05,
+    },
     soft: false,
     quick: false,
     target_speed: 3.4, // Desired outgoing ball speed in m/s.

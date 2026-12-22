@@ -331,6 +331,7 @@ pub struct WalkSpeedParameters {
 
 #[derive(Clone, Debug, Deserialize, Serialize, ros_z::Message)]
 pub struct KickingParameters {
+    pub strategy: KickStrategyParameters,
     pub soft: bool,
     pub quick: bool,
     /// Desired outgoing ball speed in m/s.
@@ -351,6 +352,7 @@ pub struct KickingParameters {
 impl Default for KickingParameters {
     fn default() -> Self {
         Self {
+            strategy: KickStrategyParameters::default(),
             soft: false,
             quick: false,
             target_speed: 3.4,
@@ -362,6 +364,15 @@ impl Default for KickingParameters {
             minimum_interception_forward_distance: 0.0,
         }
     }
+}
+
+// zero ranges disables shot selection
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ros_z::Message)]
+pub struct KickStrategyParameters {
+    pub maximum_shot_distance: f32,
+    pub obstacle_clearance: f32,
+    pub minimum_shot_angle: f32,
+    pub shot_angle_hysteresis: f32,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, ros_z::Message)]
