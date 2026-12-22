@@ -223,6 +223,9 @@ impl PrimaryStateFilter {
             (PrimaryState::Initial, game_state) => {
                 game_state_to_primary_state(game_state, is_penalized)
             }
+            (PrimaryState::Finished, FilteredGameState::Ready) => {
+                game_state_to_primary_state(FilteredGameState::Ready, is_penalized)
+            }
             (PrimaryState::Ready, FilteredGameState::Set) if !is_penalized => PrimaryState::Set,
             (
                 PrimaryState::Ready
