@@ -7,16 +7,12 @@ use ros_z::{
     qos::{QosDurability, QosProfile},
     time::Time,
 };
-use ros_z_debug::{
-    ObservationPolicy, RetentionPolicy, TopicObservation,
-    query::{TimeEncoding, TimeProjection},
-};
+use ros_z_debug::{ObservationPolicy, RetentionPolicy, TopicObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use types::{
     field_dimensions::FieldDimensions,
     localization::{LocalizationEstimate, MAX_GROUND_POSE_TIME_DISTANCE, project_ground_to_field},
-    time_wrapper::TimeWrapper,
 };
 
 use crate::{
@@ -35,7 +31,7 @@ mod layers;
 
 struct GroundToField {
     localization: TopicObservation<LocalizationEstimate>,
-    robot_to_ground: TopicObservation<TimeWrapper<Option<Isometry3<Robot, Ground>>>>,
+    robot_to_ground: TopicObservation<Option<Isometry3<Robot, Ground>>>,
 }
 
 impl GroundToField {
@@ -52,10 +48,6 @@ impl GroundToField {
             .observer()
             .observe_typed("robot_to_ground")
             .expect("failed to construct robot_to_ground observer")
-            .projection(
-                TimeProjection::field(".time", TimeEncoding::RosZTime)
-                    .expect("robot_to_ground timestamp"),
-            )
             .retention(retention)
             .spawn();
 
@@ -80,10 +72,10 @@ impl GroundToField {
     fn project(&self, estimate: &LocalizationEstimate) -> Option<Isometry2<Ground, Field>> {
         let robot_to_field = estimate.robot_to_field.as_ref()?.pose;
         let ground = self.robot_to_ground.get_nearest(estimate.time)?;
-        if ground.value.time.abs_diff(estimate.time) > MAX_GROUND_POSE_TIME_DISTANCE {
+        if ground.source_time.abs_diff(estimate.time) > MAX_GROUND_POSE_TIME_DISTANCE {
             return None;
         }
-        Some(project_ground_to_field(robot_to_field, ground.value.inner?))
+        Some(project_ground_to_field(robot_to_field, ground.value?))
     }
 }
 

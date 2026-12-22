@@ -24,7 +24,6 @@ use types::{
     object_detection::{Object, RobocupObjectLabel},
     odometry,
     parameters::BallFilterParameters,
-    time_wrapper::TimeWrapper,
 };
 
 pub use crate::{
@@ -83,9 +82,8 @@ pub async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let ground = node
-        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .subscriber::<Option<Isometry3<Robot, Ground>>>("robot_to_ground")
         .cache(200)
-        .with_stamp(|w| w.time)
         .build()
         .await?;
     let mut future_map = node

@@ -132,9 +132,8 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
         .build()
         .await?;
     let ground = node
-        .subscriber::<TimeWrapper<Option<Isometry3<Robot, Ground>>>>("robot_to_ground")
+        .subscriber::<Option<Isometry3<Robot, Ground>>>("robot_to_ground")
         .cache(128)
-        .with_stamp(|sample| sample.time)
         .build()
         .await?;
     let ground_to_field_at = |time: Time| {

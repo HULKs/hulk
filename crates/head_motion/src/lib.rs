@@ -7,7 +7,7 @@ use projection::CameraMatrix;
 use ros_z::time::Time;
 use types::{
     field_dimensions::GlobalFieldSide, joint_limits::JointLimits, motion_command::HeadMotion,
-    motor_command::MotorCommand, time_wrapper::TimeWrapper,
+    motor_command::MotorCommand,
 };
 
 use self::{
@@ -29,7 +29,7 @@ pub struct HeadMotionInputs<'a> {
     pub field_width: Option<f32>,
     pub head_to_left_camera_pixel: Option<&'a CameraMatrix<Head, LeftCameraPixel>>,
     pub image_size: Option<Vector2<LeftCameraPixel>>,
-    pub ground_to_robot: Option<&'a TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
+    pub ground_to_robot: Option<(Time, Isometry3<Ground, Robot>)>,
     pub global_field_side: Option<GlobalFieldSide>,
 }
 
@@ -69,12 +69,10 @@ impl HeadMotionState {
     ) -> HeadJoints<MotorCommand> {
         let geometry = inputs
             .ground_to_robot
-            .filter(|ground| {
-                ground.time <= now
-                    && now.duration_since(ground.time) <= parameters.maximum_ground_pose_age
+            .filter(|(time, _)| {
+                *time <= now && now.duration_since(*time) <= parameters.maximum_ground_pose_age
             })
-            .and_then(|ground| ground.inner)
-            .and_then(|ground_to_robot| {
+            .and_then(|(_, ground_to_robot)| {
                 Some(LookAtGeometry {
                     head_to_left_camera_pixel: inputs.head_to_left_camera_pixel?,
                     image_size: inputs.image_size?,

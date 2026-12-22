@@ -6,7 +6,7 @@ use eframe::egui::{Color32, Pos2, Stroke};
 use linear_algebra::point;
 use projection::Horizon;
 use ros_z::time::Time;
-use ros_z_debug::query::plan::Selection;
+use ros_z_debug::query::{TimeProjection, plan::Selection};
 use twix_visualization::twix_painter::TwixPainter;
 
 use super::{
@@ -30,9 +30,10 @@ impl ImageOverlay for HorizonOverlay {
         vec![
             calibration,
             kinematics,
-            OverlayInput::wrapped::<GroundTransform>(
+            OverlayInput::new::<GroundTransform>(
                 "ground_to_robot",
                 Selection::Bracket { max_gap: MAX_GAP },
+                TimeProjection::SourceTime,
             ),
         ]
     }
@@ -46,7 +47,7 @@ impl ImageOverlay for HorizonOverlay {
             .decode::<GroundTransform>(2, time)?
             .as_ref()
             .and_then(endpoints)
-            .and_then(|samples| ground_at(samples.map(|sample| &sample.value), time, MAX_GAP))
+            .and_then(|samples| ground_at(samples, time, MAX_GAP))
             .and_then(|ground| (camera * ground).horizon());
         Ok(())
     }
