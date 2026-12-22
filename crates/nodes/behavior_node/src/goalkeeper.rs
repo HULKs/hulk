@@ -9,7 +9,10 @@ use crate::{
     condition,
     conditions::{hulks_is_kicking_team, is_closest_to_ball},
     head::look_at_ball_subtree,
-    kick::{apply_kick_target, disable_strong_kick, intercept, kick, kick_alternatives_subtree},
+    kick::{
+        apply_kick_target, intercept, kick_alternatives_subtree, prepare_kick_subtree,
+        use_strong_kick,
+    },
     negation,
     node::Blackboard,
     selection, sequence,
@@ -34,9 +37,9 @@ pub fn goalkeeper_subtree() -> Node<Blackboard> {
                 switch_motion_type(
                     MotionType::Kick,
                     sequence!(
-                        action!(kick),
+                        subtree!(prepare_kick_subtree),
                         action!(select_goalkeeper_kick_away_target),
-                        action!(disable_strong_kick),
+                        action!(use_strong_kick, false),
                     ),
                     subtree!(kick_alternatives_subtree),
                 )
@@ -46,9 +49,9 @@ pub fn goalkeeper_subtree() -> Node<Blackboard> {
                 switch_motion_type(
                     MotionType::Kick,
                     sequence!(
-                        action!(kick),
+                        subtree!(prepare_kick_subtree),
                         action!(intercept),
-                        action!(disable_strong_kick),
+                        action!(use_strong_kick, false),
                     ),
                     subtree!(kick_alternatives_subtree),
                 )

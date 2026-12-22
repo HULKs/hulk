@@ -199,6 +199,8 @@ fn create_behavior_blackboard(
         visual_kick_ball_position: None,
         last_ball: None,
         last_close_enough_to_kick: false,
+        ball_action: None,
+        last_ball_action: None,
         kick_target: None,
         last_kick_target: None,
         last_motion_command: None,
@@ -329,19 +331,180 @@ mod tests {
         blackboard
     }
 
+    fn striker() -> SimulatorRobotBehavior {
+        let mut parameters = default_behavior_parameters().unwrap();
+        parameters.control.is_simple = true;
+        parameters.kicking.quick = false;
+        parameters.kicking.strategy.obstacle_clearance = 0.05;
+        SimulatorRobotBehavior::new(FieldDimensions::SPL_2025, parameters, PlayerNumber::Three)
+    }
+
+    fn observe_ball(
+        behavior: &mut SimulatorRobotBehavior,
+        robot_x: f32,
+        ball_x: f32,
+        seconds: u64,
+    ) {
+        use linear_algebra::{Isometry2, point, vector};
+        use types::{
+            fall_detection::{FallDetection, Posture},
+            primary_state::PrimaryState,
+            world_state::BallState,
+        };
+
+        let world = &mut behavior.blackboard.world_state;
+        world.now = ros_z::time::Time::zero() + Duration::from_secs(seconds);
+        world.robot.primary_state = PrimaryState::Playing;
+        world.robot.ground_to_field = Some(Isometry2::new(vector![robot_x, 0.0], 0.0));
+        world.fall_detection = Some(FallDetection {
+            time: world.now,
+            valid_until: world.now + Duration::from_secs(1),
+            posture: Posture::Upright,
+        });
+        world.ball = Some(BallState {
+            ball_in_ground: point![ball_x, 0.0],
+            ball_in_field: point![robot_x + ball_x, 0.0],
+            ball_in_ground_velocity: Vector2::zeros(),
+            last_seen_ball: SystemTime::UNIX_EPOCH,
+            field_side: Side::Left,
+            source: Default::default(),
+        });
+        behavior.blackboard.visual_kick_ball_position =
+            visual_kick_ball_position_from_world_state(world);
+    }
+
+    fn tick(behavior: &mut SimulatorRobotBehavior) -> MotionCommand {
+        let blackboard = &behavior.blackboard;
+        behavior
+            .tick_behavior_tree(SimulatorBehaviorTickInput {
+                world_state: blackboard.world_state.clone(),
+                visual_kick_ball_position: blackboard.visual_kick_ball_position,
+                field_dimensions: blackboard.field_dimensions,
+                parameters: blackboard.parameters.clone(),
+            })
+            .unwrap()
+            .motion_command
+    }
+
     #[test]
-    fn strong_kick_selection_uses_ball_to_target_distance() {
+    fn approach_and_kick_keep_the_open_side_until_blocked() {
+        use linear_algebra::point;
+        use types::obstacles::Obstacle;
+
+        let mut behavior = striker();
+        observe_ball(&mut behavior, 0.0, 2.0, 1);
+        behavior.blackboard.world_state.obstacles =
+            vec![Obstacle::robot(point![3.5, -0.02], 0.1, 0.1)];
+        assert!(
+            matches!(tick(&mut behavior), MotionCommand::Walk { target_orientation, .. } if target_orientation.angle() > 0.0)
+        );
+
+        observe_ball(&mut behavior, 1.2, 0.8, 2);
+        behavior.blackboard.world_state.obstacles[0].position = point![2.3, 0.02];
+        let MotionCommand::Kick {
+            kick_direction,
+            strong: true,
+            quick: false,
+            ..
+        } = tick(&mut behavior)
+        else {
+            panic!("expected a strong shot");
+        };
+        assert!(kick_direction.angle() > 0.0);
+
+        behavior.blackboard.parameters.kicking.allow_strong_kicks = false;
+        behavior.blackboard.world_state.obstacles.clear();
+        observe_ball(&mut behavior, 1.2, 0.8, 3);
+        assert!(
+            matches!(tick(&mut behavior), MotionCommand::Kick { kick_direction: continued, strong: true, .. } if continued == kick_direction)
+        );
+        behavior.blackboard.world_state.obstacles =
+            vec![Obstacle::robot(point![2.3, 0.0], 1.0, 1.0)];
+        assert!(matches!(tick(&mut behavior), MotionCommand::Stand { .. }));
+    }
+
+    #[test]
+    fn urgent_shot_requires_a_fresh_reachable_visual_ball() {
+        use linear_algebra::point;
+        use types::obstacles::Obstacle;
+
+        let mut behavior = striker();
+        behavior.blackboard.world_state.obstacles =
+            vec![Obstacle::robot(point![2.0, -0.1], 0.1, 0.1)];
+        observe_ball(&mut behavior, 2.0, 0.8, 1);
+        behavior.blackboard.visual_kick_ball_position = None;
+        assert!(matches!(tick(&mut behavior), MotionCommand::Walk { .. }));
+        observe_ball(&mut behavior, 2.0, 0.8, 2);
+        behavior
+            .blackboard
+            .visual_kick_ball_position
+            .as_mut()
+            .unwrap()
+            .last_seen = ros_z::time::Time::zero();
+        assert!(matches!(tick(&mut behavior), MotionCommand::Walk { .. }));
+        observe_ball(&mut behavior, 2.0, 0.8, 3);
+        behavior
+            .blackboard
+            .visual_kick_ball_position
+            .as_mut()
+            .unwrap()
+            .position = point![2.0, 0.0];
+        assert!(matches!(tick(&mut behavior), MotionCommand::Walk { .. }));
+        observe_ball(&mut behavior, 2.0, 0.8, 4);
+        assert!(
+            matches!(tick(&mut behavior), MotionCommand::Kick { quick: true, strong: false, kick_direction, .. } if kick_direction.angle() > 0.0)
+        );
+    }
+
+    #[test]
+    fn interception_keeps_its_direction_only_until_switching_is_allowed() {
+        use linear_algebra::vector;
+
+        let mut behavior = striker();
+        observe_ball(&mut behavior, 1.0, 0.8, 1);
+        behavior
+            .blackboard
+            .world_state
+            .ball
+            .as_mut()
+            .unwrap()
+            .ball_in_ground_velocity = vector![-1.2, 1.2];
+        let MotionCommand::Kick {
+            kick_direction,
+            strong: false,
+            ..
+        } = tick(&mut behavior)
+        else {
+            panic!("expected interception");
+        };
+        assert!(kick_direction.angle() < 0.0);
+        assert_eq!(behavior.blackboard.last_kick_target, None);
+        observe_ball(&mut behavior, 1.0, 0.8, 1);
+        assert!(
+            matches!(tick(&mut behavior), MotionCommand::Kick { kick_direction: continued, .. } if continued == kick_direction)
+        );
+        observe_ball(&mut behavior, 1.0, 0.8, 2);
+        assert!(matches!(tick(&mut behavior), MotionCommand::Stand { .. }));
+    }
+
+    #[test]
+    fn strong_kicks_use_distance_to_the_goal_mouth_or_the_non_goal_target() {
         use behavior_node::kick::{apply_kick_target, kick, kick_strength_subtree};
         use linear_algebra::point;
         use types::motion_command::BodyMotion;
 
         for (ball_x, target_x, expected_strong) in [
-            (1.0, 6.0, false), // Robot-to-target distance alone would enable strong.
-            (-1.0, 5.0, true), // Ball-to-target distance reaches the threshold.
-            (1.0, 7.0, true),
-            (1.0, 6.9, false),
+            (1.0, 2.9, false),
+            (-1.0, 1.0, true),
+            (2.5, 4.5, false),
+            (2.5, 5.0, false),
+            (2.4, 4.5, true),
         ] {
             let mut blackboard = kick_blackboard(point![ball_x, 0.0]);
+            blackboard
+                .parameters
+                .kicking
+                .strong_kick_min_target_distance = 2.0;
             blackboard.parameters.kicking.allow_strong_kicks = true;
             blackboard.parameters.kicking.target_speed = 1.2;
             assert_eq!(kick(&mut blackboard), Status::Success);

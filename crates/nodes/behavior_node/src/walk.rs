@@ -18,12 +18,11 @@ use crate::{
     action,
     actions::stand,
     behavior_tree::Node,
-    condition,
     conditions::has_more_than_unpenalized_players,
-    kick::{kick, select_kick_target, use_last_kick_settings},
+    kick::{continue_kick_subtree, strategy::BallAction},
     node::Blackboard,
-    selection, sequence, subtree,
-    switch_motion_type::{is_last_motion_type, switch_motion_type},
+    selection, subtree,
+    switch_motion_type::switch_motion_type,
 };
 
 pub fn plan(
@@ -145,13 +144,17 @@ pub fn walk_to_ball(blackboard: &mut Blackboard) -> Status {
     ) {
         let field_to_ground = ground_to_field.inverse();
         let ball_in_ground = field_to_ground * ball.position;
-        let goal_position = field_to_ground * point!(blackboard.field_dimensions.length / 2.0, 0.0);
-        let orientation = Orientation2::from_vector(goal_position - ball_in_ground);
+        let target = match blackboard.ball_action {
+            Some(BallAction::Shoot { opening, .. }) => opening.center(),
+            _ => point!(blackboard.field_dimensions.length / 2.0, 0.0),
+        };
+        let target_in_ground = field_to_ground * target;
+        let orientation = Orientation2::from_vector(target_in_ground - ball_in_ground);
         let walk_and_stand = blackboard.parameters.walking.walk_and_stand;
         let kicking_speed = blackboard.parameters.walking.speed.kicking;
 
         let target_position = ball_in_ground
-            - (goal_position - ball_in_ground).normalize()
+            - (target_in_ground - ball_in_ground).normalize()
                 * blackboard.parameters.kicking.approach_ball_standoff;
         walk_to(
             blackboard,
@@ -175,17 +178,7 @@ pub fn walk_to_ball_subtree() -> Node<Blackboard> {
 }
 
 pub fn walk_alternatives_subtree() -> Node<Blackboard> {
-    selection!(
-        sequence!(
-            condition!(is_last_motion_type, MotionType::Kick),
-            sequence!(
-                action!(kick),
-                action!(select_kick_target),
-                action!(use_last_kick_settings),
-            )
-        ),
-        action!(stand)
-    )
+    selection!(subtree!(continue_kick_subtree), action!(stand))
 }
 
 pub fn walk_to_block_position(blackboard: &mut Blackboard) -> Status {

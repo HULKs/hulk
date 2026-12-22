@@ -39,22 +39,19 @@ pub fn is_ball_interception_candidate(blackboard: &mut Blackboard) -> bool {
 }
 
 pub fn is_close_to_ball(blackboard: &mut Blackboard) -> bool {
-    let mut is_close = false;
-    if let (Some(ball), Some(ground_to_field)) = (
-        &blackboard.ball,
-        &blackboard.world_state.robot.ground_to_field,
-    ) {
-        let distance_to_ball = (ground_to_field.inverse() * ball.position).coords().norm();
-        let parameters = &blackboard.parameters.kicking;
-        is_close = less_than_with_hysteresis(
-            blackboard.last_close_enough_to_kick,
-            distance_to_ball,
-            parameters.kick_activation_distance,
-            parameters.kick_activation_hysteresis,
-        );
-        blackboard.last_close_enough_to_kick = is_close;
-    }
-
+    let parameters = &blackboard.parameters;
+    let kicking = &parameters.kicking;
+    let is_close = blackboard.visual_kick_ball_position.is_some_and(|ball| {
+        ball.age_at(blackboard.world_state.now)
+            .is_some_and(|age| age <= parameters.ball.last_ball_timeout)
+            && less_than_with_hysteresis(
+                blackboard.last_close_enough_to_kick,
+                ball.position.coords().norm(),
+                kicking.kick_activation_distance,
+                kicking.kick_activation_hysteresis,
+            )
+    });
+    blackboard.last_close_enough_to_kick = is_close;
     is_close
 }
 
