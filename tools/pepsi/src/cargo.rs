@@ -19,7 +19,7 @@ use tokio::{fs::read_to_string, process::Command};
 use toml::Table;
 use tracing::debug;
 
-use crate::sdk::{self, ROBOT_TARGET_DIRECTORY};
+use crate::sdk::{self, HEAD_TARGET_DIRECTORY, ROBOT_TARGET_DIRECTORY};
 
 pub mod build;
 pub mod check;
@@ -122,6 +122,7 @@ impl Arguments<build::Arguments> {
             None => PathBuf::from(match environment {
                 Environment::PathCargo | Environment::NativeSdk => "target",
                 Environment::RobotSdk => ROBOT_TARGET_DIRECTORY,
+                Environment::HeadSdk => HEAD_TARGET_DIRECTORY,
             }),
             Some(path) if path.is_absolute() && self.environment.remote => {
                 bail!("use a relative --target-dir to retrieve binaries from a remote build")
