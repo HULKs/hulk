@@ -23,4 +23,6 @@ pub enum Environment {
     NativeSdk,
     /// Use the robot SDK Nix shell.
     RobotSdk,
+    /// Use the head SDK Nix shell.
+    HeadSdk,
 }

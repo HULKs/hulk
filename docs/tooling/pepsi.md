@@ -49,6 +49,16 @@ x86_64 Linux, whether the build is local or remote.
 Without a manifest argument, builds default to the workstation. `-p` alone does not
 select metadata; pass `--env robot-sdk` explicitly for robot builds.
 
+### X5 head SDK
+
+Use `env = "head-sdk"` in package metadata or `--env head-sdk` on the CLI.
+`./pepsi sdk prepare --env head-sdk` prepares the cross compiler and QEMU runner.
+Use `nix develop .#head-sdk` for an interactive shell or `nix build .#head-sysroot`
+for the ARM64 headers and libraries alone.
+
+The sysroot combines pinned Ubuntu Jammy packages with the two multimedia
+packages in `nix/head-sdk/sdk.lock`. Sensor plugins stay on the head.
+
 ### Publishing the Nix cache
 
 Trusted developers can publish workstation and robot outputs from the locked flake to the private HULKs cache:
@@ -57,7 +67,7 @@ Trusted developers can publish workstation and robot outputs from the locked fla
 ./pepsi cache push
 ```
 
-This publishes the workstation tools, both Zenoh DDS bridge builds, Jetson ONNX Runtime, the robot runtime, and the `default`, `android`, and `robot-sdk` development environments with their dependencies. The cache includes NVIDIA and Android artifacts. Gammaray offline bundles are separate.
+This publishes the workstation tools, both Zenoh DDS bridge builds, Jetson ONNX Runtime, the robot runtime, and the `default`, `android`, `robot-sdk`, and `head-sdk` development environments with their dependencies. The cache includes NVIDIA and Android artifacts. Gammaray offline bundles are separate.
 
 CI publishes on pushes to `main` that change the flake, inputs to these outputs, or the cache workflow. The command reads the token from `ATTIC_TOKEN` in CI and fetches Attic on demand from the locked nixpkgs.
 
@@ -69,7 +79,9 @@ Cargo commands such as `build`, `check`, and `clippy` also accept `--target` to 
 
 ### Build directories
 
-Native builds use Cargo's `target` directory by default. Robot builds use `target/robot` and ignore host `CARGO_TARGET_DIR`. Use `--target-dir` to override the output; for remote artifact retrieval it must be relative.
+Native builds use Cargo's `target` directory by default. The two SDKs use `target/robot`
+and `target/head` and ignore host `CARGO_TARGET_DIR`. Use `--target-dir` to override
+the output; for remote artifact retrieval it must be relative.
 
 With `--no-build`, use the environment, profile, and target directory that produced the binary. Pepsi does not enter the SDK in this mode.
 
