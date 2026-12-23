@@ -14,6 +14,7 @@ use environment::{Environment, EnvironmentArguments};
 use lazy_static::lazy_static;
 use pathdiff::diff_paths;
 use repository::Repository;
+use serde::Deserialize;
 use tokio::{fs::read_to_string, process::Command};
 use toml::Table;
 use tracing::debug;
@@ -44,6 +45,7 @@ lazy_static! {
             ("aliveness", "services/aliveness"),
             ("annotato", "tools/annotato"),
             ("depp", "tools/depp"),
+            ("hulk_ros_z", "crates/hulk_ros_z"),
             ("pepsi", "tools/pepsi"),
             ("ros-z-cli", "crates/ros-z-cli"),
             ("twix", "tools/twix"),
@@ -88,13 +90,15 @@ impl<CargoArguments: Args> Arguments<CargoArguments> {
         }
     }
 
-    async fn resolve_environment(&self, manifest_path: Option<&Path>) -> Result<Environment> {
-        match self.environment.env {
-            Some(environment) => Ok(environment),
-            None => read_requested_environment(manifest_path)
-                .await
-                .wrap_err("failed to read requested environment"),
+    async fn resolve_environment(&self, manifest_path: Option<&Path>) -> Result<PackageMetadata> {
+        let mut metadata = read_metadata(manifest_path).await?;
+        if let Some(environment) = self.environment.env
+            && environment != metadata.env
+        {
+            metadata.env = environment;
+            metadata.features.clear();
         }
+        Ok(metadata)
     }
 }
 
@@ -102,8 +106,11 @@ impl Arguments<build::Arguments> {
     /// Resolve the expected executable path relative to the repository root.
     pub async fn binary_path(&self, repository: &Repository, binary_name: &str) -> Result<PathBuf> {
         let manifest_path = self.manifest_path(repository).await?;
-        let environment = self.resolve_environment(manifest_path.as_deref()).await?;
-        let is_native = matches!(environment, Environment::PathCargo | Environment::NixNative);
+        let environment = self
+            .resolve_environment(manifest_path.as_deref())
+            .await?
+            .env;
+        let is_native = matches!(environment, Environment::PathCargo | Environment::NativeSdk);
         let target_dir = self.cargo.common.target_dir.clone().or_else(|| {
             if is_native && !self.environment.remote {
                 std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from)
@@ -112,8 +119,10 @@ impl Arguments<build::Arguments> {
             }
         });
         let target_dir = match target_dir {
-            None if is_native => PathBuf::from("target"),
-            None => PathBuf::from(ROBOT_TARGET_DIRECTORY),
+            None => PathBuf::from(match environment {
+                Environment::PathCargo | Environment::NativeSdk => "target",
+                Environment::RobotSdk => ROBOT_TARGET_DIRECTORY,
+            }),
             Some(path) if path.is_absolute() && self.environment.remote => {
                 bail!("use a relative --target-dir to retrieve binaries from a remote build")
             }
@@ -158,12 +167,12 @@ pub async fn construct_cargo_command<CargoArguments: Args + CargoCommand>(
     compiler_artifacts: &[impl AsRef<Path>],
 ) -> Result<Command> {
     let manifest_path = arguments.manifest_path(repository).await?;
-    let environment = arguments
+    let metadata = arguments
         .resolve_environment(manifest_path.as_deref())
         .await?;
     let mut cargo = sdk::build_command(
         repository,
-        environment,
+        metadata.env,
         arguments.environment.remote,
         "cargo",
         compiler_artifacts,
@@ -187,13 +196,23 @@ pub async fn construct_cargo_command<CargoArguments: Args + CargoCommand>(
             cargo.arg(manifest_path);
         }
     }
+    for feature in metadata.features {
+        cargo.arg("--features").arg(feature);
+    }
     arguments.cargo.apply(&mut cargo);
     Ok(cargo)
 }
 
-async fn read_requested_environment(manifest_path: Option<&Path>) -> Result<Environment> {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PackageMetadata {
+    env: Environment,
+    features: Vec<String>,
+}
+
+async fn read_metadata(manifest_path: Option<&Path>) -> Result<PackageMetadata> {
     let Some(manifest_path) = manifest_path else {
-        return Ok(Environment::PathCargo);
+        return Ok(PackageMetadata::default());
     };
 
     let manifest = read_to_string(manifest_path).await.wrap_err_with(|| {
@@ -203,17 +222,19 @@ async fn read_requested_environment(manifest_path: Option<&Path>) -> Result<Envi
         )
     })?;
     let manifest: Table = toml::from_str(&manifest).wrap_err("failed to parse manifest")?;
-    Ok(
-        if package_metadata(&manifest)
-            .and_then(|metadata| metadata.get("cross-compile"))
-            .and_then(toml::Value::as_bool)
-            == Some(true)
-        {
-            Environment::NixRobot
-        } else {
-            Environment::PathCargo
-        },
-    )
+    let Some(metadata) = manifest
+        .get("package")
+        .and_then(|package| package.get("metadata"))
+        .and_then(|metadata| metadata.get("pepsi"))
+    else {
+        return Ok(PackageMetadata::default());
+    };
+    metadata.clone().try_into().wrap_err_with(|| {
+        format!(
+            "invalid package.metadata.pepsi in {}",
+            manifest_path.display()
+        )
+    })
 }
 
 async fn resolve_manifest_path(
@@ -248,12 +269,4 @@ async fn resolve_manifest_path(
     } else {
         manifest_path
     })
-}
-
-fn package_metadata(table: &Table) -> Option<&Table> {
-    table
-        .get("package")?
-        .get("metadata")?
-        .get("pepsi")?
-        .as_table()
 }

@@ -33,18 +33,18 @@ pub async fn sdk(arguments: Arguments, repository: &Repository) -> Result<()> {
     let Arguments::Prepare(arguments) = arguments;
     if !matches!(
         arguments.environment.env,
-        None | Some(Environment::NixRobot)
+        None | Some(Environment::RobotSdk)
     ) {
-        bail!("SDK preparation requires the robot environment (--env nix-robot)");
+        bail!("SDK preparation requires the robot environment (--env robot-sdk)");
     }
 
     let root = &repository.root;
     let mut command = if arguments.environment.remote {
         let remote_root = Path::new(".");
-        let build = develop(remote_root, Environment::NixRobot, true, "true".as_ref());
+        let build = develop(remote_root, Environment::RobotSdk, true, "true".as_ref());
         remote_command(root, remote_root, &build, &[] as &[&Path])
     } else {
-        develop(root, Environment::NixRobot, false, "true".as_ref())
+        develop(root, Environment::RobotSdk, false, "true".as_ref())
     };
 
     command.current_dir(root);
@@ -58,7 +58,7 @@ pub fn in_native_shell() -> bool {
 
 /// Construct a command that enters the workstation Nix shell if needed.
 pub fn native_command(root: &Path, program: impl AsRef<OsStr>) -> Command {
-    develop(root, Environment::NixNative, false, program.as_ref())
+    develop(root, Environment::NativeSdk, false, program.as_ref())
 }
 
 /// Construct a local or remote build command and request any remote artifacts.
@@ -111,16 +111,16 @@ fn remote_command(
 fn develop(root: &Path, environment: Environment, remote: bool, program: &OsStr) -> Command {
     let shell = match environment {
         Environment::PathCargo => return Command::new(program),
-        Environment::NixNative if !remote && in_native_shell() => return Command::new(program),
-        Environment::NixNative => "default",
-        Environment::NixRobot => "robot-sdk",
+        Environment::NativeSdk if !remote && in_native_shell() => return Command::new(program),
+        Environment::NativeSdk => "native-sdk",
+        Environment::RobotSdk => "robot-sdk",
     };
     let mut command = Command::new("bash");
     command
         .arg(root.join("scripts/nix_shell"))
         .arg(root)
         .arg(shell);
-    if environment == Environment::NixRobot {
+    if environment == Environment::RobotSdk {
         command
             .args(["--set-env-var", "HULK_ROBOT_BUILD_ROOT"])
             .arg(root);
