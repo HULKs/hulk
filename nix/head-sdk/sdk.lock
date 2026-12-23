@@ -1,0 +1,4 @@
+211f2e043423e5583eff0b293df44234e2065bcd3bb76122e57e1f9009941999 https://archive.d-robotics.cc/samplefs/samplefs_server/jammy/samplefs_server_jammy-v3.0.5.tar.gz
+5fcc94853ff47543569b71e49263ffc2acd4e0872eaa75ff8458fcb9952552ef https://archive.d-robotics.cc/ubuntu-rdk-x5/pool/main/jammy/rdk_linux/hobot-camera_3.1.1-20260409105913_arm64.deb
+683113b72131ddf51bfe6103cecd646e5c884d83a6ecf1aa2f5b7d3991e7bf2a https://archive.d-robotics.cc/ubuntu-rdk-x5/pool/main/jammy/rdk_linux/hobot-multimedia_3.0.5-20260409105737_arm64.deb
+977c0aed15b7f4471dc3ad1eef651a7a2b69ae48fda1cd5634a6b59cc51162a4 https://archive.d-robotics.cc/ubuntu-rdk-x5/pool/main/jammy/rdk_linux/hobot-multimedia-dev_3.0.4-20260409110017_arm64.deb

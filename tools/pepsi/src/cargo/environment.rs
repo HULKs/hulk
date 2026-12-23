@@ -1,4 +1,5 @@
 use clap::{Args, ValueEnum};
+use serde::Deserialize;
 
 /// Options for selecting the build environment and execution host.
 #[derive(Args, Debug, Clone)]
@@ -12,14 +13,16 @@ pub struct EnvironmentArguments {
 }
 
 /// Environments in which Pepsi can run Cargo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Environment {
     /// Use Cargo from the execution host's PATH.
+    #[default]
     PathCargo,
     /// Use the workstation Nix shell.
-    #[value(alias = "native")]
-    NixNative,
+    NativeSdk,
     /// Use the robot SDK Nix shell.
-    #[value(alias = "nix", alias = "auto")]
-    NixRobot,
+    RobotSdk,
+    /// Use the head SDK Nix shell.
+    HeadSdk,
 }

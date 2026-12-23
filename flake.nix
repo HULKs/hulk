@@ -57,6 +57,7 @@
       guiLibraries = with pkgs; [ libGL libxkbcommon wayland libx11 vulkan-loader ];
       guiRuntimeLibraries = guiLibraries ++ (with pkgs; [ libxcursor libxi fontconfig ]);
       workspaceVersion = workspace.workspace.package.version;
+      head = import ./nix/head-sdk/package.nix { inherit pkgs robotPkgs rustToolchain; };
 
       mkCrate = {
         name,
@@ -112,6 +113,7 @@
     {
       packages.${system} = {
         inherit pepsi twix rosz;
+        head-sysroot = head.sysroot;
         zenoh-bridge-dds = pkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       };
 
@@ -126,8 +128,10 @@
         version = (fromTOML (builtins.readFile ./hulk.toml)).runtime_version;
       };
 
-      devShells.${system} = {
-        default = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
+      devShells.${system} = rec {
+        head-sdk = head.shell;
+        default = native-sdk;
+        native-sdk = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
             (rustToolchain.override { extensions = [ "clippy" "rustfmt" ]; })
