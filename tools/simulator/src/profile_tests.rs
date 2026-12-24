@@ -96,24 +96,19 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
         .first()
         .unwrap()
         .to_string();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let paths = crate::Paths::test();
     let team = runtime
         .block_on(crate::team::Team::new(
             runtime.handle().clone(),
             Configuration {
                 referee: crate::RefereeMode::External,
                 competition: crate::Competition::default(),
-                parameter_root: root.join("../../etc/parameters"),
-                model_directory: root.join("../../etc/neural_networks"),
                 router: Some(endpoint),
                 location: "incheon_small".into(),
                 robot_count: 1,
                 opponent_count: 0,
-                field: crate::FieldConfiguration::load(
-                    &root.join("../../etc/parameters"),
-                    "incheon_small",
-                )
-                .unwrap(),
+                field: crate::FieldConfiguration::load(&paths, "incheon_small").unwrap(),
+                paths,
                 profile,
                 mcap_enabled: Some(false),
             },

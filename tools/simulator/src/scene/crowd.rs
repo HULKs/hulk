@@ -15,7 +15,7 @@ use super::{
 use crate::team::Team;
 
 /// Built by `uv run fans` in tools/models.
-const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fans.glb");
+const MODEL: &str = "fans.glb";
 
 /// Animates the spectators and cuts away the roof where it is seen from outside.
 #[derive(Asset, AsBindGroup, TypePath, Clone)]
@@ -77,8 +77,8 @@ fn cheer(
 pub(super) struct Fans([Vec<(String, MeshParts)>; 4]);
 
 impl Fans {
-    pub fn load() -> color_eyre::Result<Self> {
-        let (document, blob) = read_glb(MODEL)?;
+    pub fn load(paths: &crate::Paths) -> color_eyre::Result<Self> {
+        let (document, blob) = read_glb(&paths.asset(MODEL))?;
         let mut poses = [const { Vec::new() }; 4];
         for (pose, name) in poses.iter_mut().zip(["Sit", "Stand", "Cheer", "Scarf"]) {
             let mesh = document

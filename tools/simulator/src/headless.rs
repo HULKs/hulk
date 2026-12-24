@@ -24,7 +24,7 @@ pub(crate) fn bind_scene(app: &mut App, team: &Team) {
         if member.entity.is_none() {
             let entity = app
                 .world_mut()
-                .spawn((robot::mjcf_object(), member.pose))
+                .spawn((robot::mjcf_object(&team.configuration().paths), member.pose))
                 .id();
             team.bind(member.id, entity);
         }

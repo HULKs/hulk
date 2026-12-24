@@ -269,8 +269,14 @@ impl Team {
         )
         .await?;
         let pose = self.starting_pose(id, pose);
-        crate::simulation::bootstrap(&io, pose, &self.0.clock, &self.0.cancelled)
-            .inspect_err(|error| io.report_startup_error(error))?;
+        crate::simulation::bootstrap(
+            &io,
+            &self.configuration().paths,
+            pose,
+            &self.0.clock,
+            &self.0.cancelled,
+        )
+        .inspect_err(|error| io.report_startup_error(error))?;
         let member = Member {
             id,
             io,
@@ -386,14 +392,9 @@ mod tests {
     use super::*;
     #[test]
     fn initial_and_dynamic_slots_stay_in_own_half_and_avoid_occupied_positions() {
-        let field = crate::FieldConfiguration::load(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../etc/parameters")
-                .as_path(),
-            "hsl_small",
-        )
-        .unwrap()
-        .dimensions;
+        let field = crate::FieldConfiguration::load(&crate::Paths::test(), "hsl_small")
+            .unwrap()
+            .dimensions;
         let occupied: Vec<_> = (0..5).map(|i| spawn_pose(&field, i)).collect();
         assert_eq!(occupied.iter().filter(|p| p.translation.z > 0.0).count(), 3);
         assert!(occupied.iter().all(|p| p.translation.x < 0.0));
@@ -677,7 +678,7 @@ mod runtime_tests {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mut configuration = crate::setup::Settings::default()
-            .configuration(None)
+            .configuration(&crate::Paths::test(), None)
             .unwrap();
         configuration.competition.advanced = false;
         configuration.robot_count = 4;
@@ -761,8 +762,7 @@ mod runtime_tests {
             .unwrap();
         let endpoint =
             runtime.block_on(async { router.session().info().locators().await[0].to_string() });
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let parameter_root = root.join("../../etc/parameters");
+        let paths = crate::Paths::test();
         let profile = std::env::var("SIMULATOR_TEST_PROFILE")
             .ok()
             .map(|name| serde_json::from_value(serde_json::Value::String(name)).unwrap())
@@ -770,9 +770,8 @@ mod runtime_tests {
         let configuration = Configuration {
             referee: crate::RefereeMode::External,
             competition: crate::Competition::default(),
-            field: crate::FieldConfiguration::load(&parameter_root, "incheon_small").unwrap(),
-            parameter_root,
-            model_directory: root.join("../../etc/neural_networks"),
+            field: crate::FieldConfiguration::load(&paths, "incheon_small").unwrap(),
+            paths,
             router: Some(endpoint),
             location: "incheon_small".into(),
             opponent_count: std::env::var("SIMULATOR_TEST_OPPONENTS")

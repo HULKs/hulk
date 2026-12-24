@@ -53,6 +53,7 @@ fn spawn_robot(
         let robot = robot::spawn(
             &mut commands,
             &assets.robot,
+            &team.configuration().paths,
             materials.add(StandardMaterial {
                 perceptual_roughness: 0.6,
                 ..default()
@@ -98,6 +99,7 @@ pub(crate) const STARTUP_WARMUP: Duration = crate::buttons::STARTUP_TIMEOUT;
 /// then catch up to the shared clock before adding this robot to the scene.
 pub(crate) fn bootstrap(
     io: &Robotics,
+    paths: &crate::Paths,
     pose: Transform,
     clock: &ros_z::time::Clock,
     cancelled: &AtomicBool,
@@ -109,7 +111,7 @@ pub(crate) fn bootstrap(
                 app.add_plugins((MinimalPlugins, crate::bevy_mujoco::MujocoWorldPlugin));
                 let entity = app
                     .world_mut()
-                    .spawn((robot::mjcf_object(), Transform::default()))
+                    .spawn((robot::mjcf_object(paths), Transform::default()))
                     .id();
                 app.update();
                 let physics = app.world().resource::<SharedPhysics>().clone();

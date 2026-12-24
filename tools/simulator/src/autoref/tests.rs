@@ -5,11 +5,7 @@ use game_controller_core::types::*;
 use std::time::Duration;
 
 fn test_field() -> crate::FieldConfiguration {
-    crate::FieldConfiguration::load(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../etc/parameters"),
-        "hsl_small",
-    )
-    .unwrap()
+    crate::FieldConfiguration::load(&crate::Paths::test(), "hsl_small").unwrap()
 }
 fn fixture() -> (Engine, Snapshot) {
     let engine = Engine::new(Competition::default(), test_field(), [3, 3]).unwrap();
@@ -596,14 +592,12 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
         .unwrap();
     let endpoint =
         runtime.block_on(async { router.session().info().locators().await[0].to_string() });
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let parameters = root.join("../../etc/parameters");
+    let paths = crate::Paths::test();
     let config = crate::Configuration {
         referee: RefereeMode::Automatic,
         competition: Competition::default(),
-        field: crate::FieldConfiguration::load(&parameters, "hsl_small").unwrap(),
-        parameter_root: parameters,
-        model_directory: root.join("../../etc/neural_networks"),
+        field: crate::FieldConfiguration::load(&paths, "hsl_small").unwrap(),
+        paths,
         router: Some(endpoint),
         location: "hsl_small".into(),
         robot_count: 2,

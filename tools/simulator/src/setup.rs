@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use types::field_dimensions::FieldDimensions;
 
 use crate::{
-    BallSize, Competition, Configuration, Division, FieldConfiguration, Graphics, Profile,
+    BallSize, Competition, Configuration, Division, FieldConfiguration, Graphics, Paths, Profile,
     RefereeMode, TeamId, autoref, profiles,
     scene::{Quality, turf::stripe_edges},
     team, theme,
@@ -56,23 +56,26 @@ pub struct Settings {
     pub(crate) mcap_enabled: bool,
     #[command(flatten)]
     pub(crate) graphics: Graphics,
-    /// Root of the robot parameter tree.
-    #[arg(long, default_value_os_t = Self::default().parameter_root)]
-    pub(crate) parameter_root: PathBuf,
-    /// Directory containing the neural network models.
-    #[arg(long, default_value_os_t = Self::default().model_directory)]
-    pub(crate) model_directory: PathBuf,
+    /// Override the robot parameter tree (default: <repository>/etc/parameters).
+    #[arg(long)]
+    #[serde(
+        rename = "parameter_root_override",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) parameter_root: Option<PathBuf>,
+    /// Override the model directory (default: <repository>/etc/neural_networks).
+    #[arg(long)]
+    #[serde(
+        rename = "model_directory_override",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) model_directory: Option<PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        let etc = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("etc");
         Self {
-            parameter_root: etc.join("parameters"),
-            model_directory: etc.join("neural_networks"),
+            parameter_root: None,
+            model_directory: None,
             robot_count: 1,
             opponent_count: 0,
             location: "incheon_small".into(),
@@ -86,12 +89,22 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub fn configuration(&self, router: Option<String>) -> Result<Configuration> {
-        let field =
-            FieldConfiguration::load(&self.parameter_root, &self.location)?.with_ball(self.ball);
+    fn paths(&self, defaults: &Paths) -> Paths {
+        let mut paths = defaults.clone();
+        if let Some(root) = &self.parameter_root {
+            paths.parameter_root.clone_from(root);
+        }
+        if let Some(models) = &self.model_directory {
+            paths.model_directory.clone_from(models);
+        }
+        paths
+    }
+
+    pub fn configuration(&self, defaults: &Paths, router: Option<String>) -> Result<Configuration> {
+        let paths = self.paths(defaults);
+        let field = FieldConfiguration::load(&paths, &self.location)?.with_ball(self.ball);
         Ok(Configuration {
-            parameter_root: self.parameter_root.clone(),
-            model_directory: self.model_directory.clone(),
+            paths,
             robot_count: self.robot_count,
             opponent_count: self.opponent_count,
             location: self.location.clone(),
@@ -111,9 +124,24 @@ impl Settings {
             .map(|dir| dir.join("hulks/simulator.json"))
     }
 
+    fn load_from(path: &Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn load() -> Option<Self> {
-        let data = std::fs::read(Self::path()?).ok()?;
-        serde_json::from_slice(&data).ok()
+        let path = Self::path()?;
+        Self::load_from(&path)
+            .inspect_err(|error| {
+                eprintln!(
+                    "Warning: could not read simulator settings at {}: {error}",
+                    path.display()
+                );
+            })
+            .ok()
     }
 
     pub fn restore_setup(&mut self, matches: &clap::ArgMatches) {
@@ -124,11 +152,10 @@ impl Settings {
 
     pub(crate) fn save_graphics(graphics: Graphics) {
         // A graphics change during --start must not replace the saved match setup.
-        Self {
-            graphics,
-            ..Self::load().unwrap_or_default()
+        if let Some(mut settings) = Self::load() {
+            settings.graphics = graphics;
+            settings.save();
         }
-        .save();
     }
 
     // Only the interactive setup remembers previous choices. Explicit flags always win,
@@ -169,10 +196,10 @@ impl Settings {
         if omitted("stadium") {
             self.graphics.stadium = saved.graphics.stadium;
         }
-        if omitted("parameter_root") {
+        if self.parameter_root.is_none() {
             self.parameter_root = saved.parameter_root;
         }
-        if omitted("model_directory") {
+        if self.model_directory.is_none() {
             self.model_directory = saved.model_directory;
         }
     }
@@ -212,18 +239,19 @@ fn minimum(team: TeamId) -> u8 {
 
 /// Every location with its field, loaded once instead of every frame.
 struct Locations {
-    parameter_root: PathBuf,
+    parameter_root: Option<PathBuf>,
     fields: Result<Vec<(String, Result<FieldConfiguration>)>>,
 }
 impl Locations {
-    fn load(root: &Path) -> Self {
+    fn load(settings: &Settings, defaults: &Paths) -> Self {
+        let paths = settings.paths(defaults);
         let load = |name: String| {
-            let field = FieldConfiguration::load(root, &name);
+            let field = FieldConfiguration::load(&paths, &name);
             (name, field)
         };
         Self {
-            parameter_root: root.to_owned(),
-            fields: FieldConfiguration::locations(root)
+            parameter_root: settings.parameter_root.clone(),
+            fields: FieldConfiguration::locations(&paths.parameter_root)
                 .map(|names| names.into_iter().map(load).collect()),
         }
     }
@@ -247,13 +275,15 @@ pub enum Busy {
 
 pub struct Setup {
     pub(crate) settings: Settings,
+    pub(crate) defaults: Paths,
     locations: Option<Locations>,
     /// Heights of the floating bars in the last frame; the pitch fills the space between.
     bars: [f32; 2],
 }
 impl Setup {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: Settings, defaults: Paths) -> Self {
         Self {
+            defaults,
             settings,
             locations: None,
             bars: [44.0, 78.0],
@@ -274,7 +304,7 @@ impl Setup {
             .locations
             .take()
             .filter(|locations| locations.parameter_root == self.settings.parameter_root)
-            .unwrap_or_else(|| Locations::load(&self.settings.parameter_root));
+            .unwrap_or_else(|| Locations::load(&self.settings, &self.defaults));
 
         let free = Rect::from_min_max(
             bounds.min + vec2(theme::MARGIN, self.bars[0] + 2.0 * theme::MARGIN),
@@ -357,7 +387,7 @@ impl Setup {
             let field = option(ui, cell, "Field", &settings.location, &size);
             if field.clicked() {
                 // Offer locations that were added or changed meanwhile.
-                *locations = Locations::load(&settings.parameter_root);
+                *locations = Locations::load(settings, &self.defaults);
             }
             menu(&field, 240.0, false, |ui| {
                 settings.graphics.ui(ui);
@@ -410,7 +440,7 @@ impl Setup {
             };
             let recording = option(ui, cell, "Recording", value, detail);
             menu(&recording, 330.0, false, |ui| {
-                recording_options(ui, settings)
+                recording_options(ui, settings, &self.defaults)
             });
 
             let icon = icons::ICON_PLAY_ARROW.codepoint;
@@ -561,22 +591,34 @@ fn referee_options(ui: &mut Ui, settings: &mut Settings) {
     });
 }
 
-fn recording_options(ui: &mut Ui, settings: &mut Settings) {
+fn recording_options(ui: &mut Ui, settings: &mut Settings, defaults: &Paths) {
     theme::toggle(ui, &mut settings.mcap_enabled, "Record MCAP")
         .on_hover_text("Topics of every robot for replay. Without it, simulation runs faster.");
-    for (label, path) in [
-        ("Parameters", &mut settings.parameter_root),
-        ("Motion models", &mut settings.model_directory),
+    for (label, path, default) in [
+        (
+            "Parameters",
+            &mut settings.parameter_root,
+            &defaults.parameter_root,
+        ),
+        (
+            "Motion models",
+            &mut settings.model_directory,
+            &defaults.model_directory,
+        ),
     ] {
         ui.add_space(4.0);
         ui.label(theme::heading(label));
-        let mut text = path.to_string_lossy().into_owned();
+        let mut text = path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
         let edit = egui::TextEdit::singleline(&mut text)
+            .hint_text(default.display().to_string())
             .desired_width(f32::INFINITY)
             .min_size(vec2(0.0, ui.spacing().interact_size.y))
             .margin(egui::Margin::symmetric(8, 6));
         if ui.add(edit).changed() {
-            *path = text.into();
+            *path = (!text.is_empty()).then(|| text.into());
         }
     }
 }
@@ -905,9 +947,55 @@ mod tests {
         assert!(settings.mcap_enabled);
         assert_eq!(settings.graphics.quality, Quality::Reduced);
         assert!(!settings.graphics.stadium);
-        assert_eq!(settings.parameter_root, PathBuf::from("parameters"));
-        assert_eq!(settings.model_directory, PathBuf::from("models"));
+        assert_eq!(
+            settings.parameter_root.as_deref(),
+            Some(Path::new("parameters"))
+        );
+        assert_eq!(
+            settings.model_directory.as_deref(),
+            Some(Path::new("models"))
+        );
         assert_eq!(settings.profile, Profile::BodyOnly);
+    }
+
+    #[test]
+    fn saved_setup_follows_the_active_checkout_except_for_explicit_overrides() {
+        use clap::{CommandFactory, FromArgMatches};
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path();
+        assert!(Paths::discover(Some(root.to_owned())).is_err());
+        std::fs::write(root.join("hulk.toml"), "").unwrap();
+        let defaults = Paths::discover(Some(root.to_owned())).unwrap();
+        let saved = Cli::parse_from(["simulator", "--model-directory", "saved-models"]).settings;
+        let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let matches = Cli::command().get_matches_from(["simulator"]);
+        let mut settings = Cli::from_arg_matches(&matches).unwrap().settings;
+        settings.restore(saved, &matches);
+        let paths = settings.paths(&defaults);
+        assert_eq!(paths.parameter_root, root.join("etc/parameters"));
+        assert_eq!(paths.model_directory, Path::new("saved-models"));
+        assert_eq!(
+            paths.robot(),
+            root.join("tools/simulator/assets/k1_robot.xml")
+        );
+
+        let matches =
+            Cli::command().get_matches_from(["simulator", "--model-directory", "cli-models"]);
+        let mut cli = Cli::from_arg_matches(&matches).unwrap().settings;
+        cli.restore(settings, &matches);
+        assert_eq!(
+            cli.paths(&defaults).model_directory,
+            Path::new("cli-models")
+        );
+    }
+
+    #[test]
+    fn only_a_missing_setup_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("simulator.json");
+        assert!(Settings::load_from(&path).is_ok());
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(Settings::load_from(&path).is_err());
     }
 
     #[test]
@@ -996,7 +1084,7 @@ mod tests {
         context.global_style_mut(|style| style.animation_time = 0.0);
         let mut screen = Screen {
             context,
-            setup: Setup::new(Settings::default()),
+            setup: Setup::new(Settings::default(), Paths::test()),
             output: Default::default(),
         };
         for _ in 0..4 {

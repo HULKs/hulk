@@ -82,15 +82,15 @@ impl FieldConfiguration {
     /// Every location with its field.
     #[cfg(test)]
     pub fn all() -> Vec<(String, Self)> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../etc/parameters");
-        let locations = Self::locations(&root).unwrap().into_iter();
+        let paths = crate::Paths::test();
+        let locations = Self::locations(&paths.parameter_root).unwrap().into_iter();
         let load = |name: String| {
-            let field = Self::load(&root, &name).unwrap();
+            let field = Self::load(&paths, &name).unwrap();
             (name, field)
         };
         locations.map(load).collect()
     }
-    pub fn load(root: &Path, location: &str) -> Result<Self> {
+    pub fn load(paths: &crate::Paths, location: &str) -> Result<Self> {
         ensure!(
             Path::new(location).components().count() == 1
                 && matches!(
@@ -99,7 +99,7 @@ impl FieldConfiguration {
                 ),
             "Invalid location name"
         );
-        let location = root.join("location").join(location);
+        let [base, simulator, location] = paths.parameter_layers(location);
         ensure!(
             location.is_dir(),
             "Location does not exist: {}",
@@ -107,11 +107,7 @@ impl FieldConfiguration {
         );
         let mut fields = serde_json::Map::new();
         let mut height = serde_json::Value::Null;
-        for layer in [
-            root.join("base"),
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("parameters"),
-            location,
-        ] {
+        for layer in [base, simulator, location] {
             let global = layer.join("global.json5");
             if global.exists() {
                 let value: serde_json::Value = json5::from_str(&std::fs::read_to_string(&global)?)
@@ -159,8 +155,8 @@ mod tests {
     use super::*;
     #[test]
     fn discovers_and_loads_every_location_including_hsl_fields() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../etc/parameters");
-        let locations = FieldConfiguration::locations(&root).unwrap();
+        let paths = crate::Paths::test();
+        let locations = FieldConfiguration::locations(&paths.parameter_root).unwrap();
         for name in [
             "hsl_small",
             "hsl_middle",
@@ -171,14 +167,14 @@ mod tests {
             assert!(locations.contains(&name.to_owned()));
         }
         for name in locations {
-            FieldConfiguration::load(&root, &name).unwrap();
+            FieldConfiguration::load(&paths, &name).unwrap();
         }
         for (name, length, width, height) in [
             ("hsl_small", 9., 6., 1.2),
             ("hsl_middle", 14., 9., 1.8),
             ("hsl_large", 22., 14., 2.),
         ] {
-            let field = FieldConfiguration::load(&root, name).unwrap();
+            let field = FieldConfiguration::load(&paths, name).unwrap();
             assert_eq!(
                 (
                     field.dimensions.length,
@@ -189,7 +185,7 @@ mod tests {
             );
         }
         // HSL v1.1.1 Table 4: the Small division plays with a FIFA mini ball.
-        let small = FieldConfiguration::load(&root, "hsl_small").unwrap();
+        let small = FieldConfiguration::load(&paths, "hsl_small").unwrap();
         assert_eq!(small.dimensions.ball_radius, 0.073);
         let middle_ball = small.clone().with_ball(BallSize::Size4);
         assert_eq!(middle_ball.dimensions.ball_radius, 0.103);
@@ -225,10 +221,12 @@ mod tests {
             FieldConfiguration::locations(root.path()).unwrap(),
             ["custom"]
         );
-        let field = FieldConfiguration::load(root.path(), "custom").unwrap();
+        let mut paths = crate::Paths::test();
+        paths.parameter_root = root.path().to_owned();
+        let field = FieldConfiguration::load(&paths, "custom").unwrap();
         assert_eq!(field.dimensions.length, 11.);
         assert_eq!(field.dimensions.width, 5.95);
         assert_eq!(field.goal_height, 1.9);
-        assert!(FieldConfiguration::load(root.path(), "../base").is_err());
+        assert!(FieldConfiguration::load(&paths, "../base").is_err());
     }
 }
