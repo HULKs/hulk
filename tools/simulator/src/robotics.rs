@@ -1,5 +1,22 @@
+use crate::profiles::Profile;
 use color_eyre::Result;
 use ros_z::prelude::*;
+use std::path::PathBuf;
+#[derive(Clone)]
+pub struct Configuration {
+    pub referee: crate::RefereeMode,
+    pub competition: crate::Competition,
+    pub parameter_root: PathBuf,
+    pub model_directory: PathBuf,
+    pub router: Option<String>,
+    pub location: String,
+    pub robot_count: u8,
+    pub opponent_count: u8,
+    pub field: crate::FieldConfiguration,
+    pub profile: Profile,
+    /// Overrides the recording parameter for this session; None uses the parameter layers.
+    pub mcap_enabled: Option<bool>,
+}
 
 pub(crate) fn write_calibration(root: &std::path::Path) -> Result<()> {
     // Calibrate the unmodified checks against our SDK Prepare pose, not a recorded robot.
