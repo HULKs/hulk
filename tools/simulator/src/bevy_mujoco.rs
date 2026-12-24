@@ -656,7 +656,7 @@ fn to_mujoco(transform: Transform) -> ([f64; 3], [f64; 4]) {
 mod tests {
     use super::*;
     use crate::{
-        parameters::BallParameters,
+        parameters::default_ball_parameters,
         scene::{
             ball::ball_spec,
             goal::{GoalDimensions, goal_spec},
@@ -672,14 +672,7 @@ mod tests {
     }
 
     fn ball_with_radius(radius: f64) -> MjcfObject {
-        let parameters = BallParameters {
-            mass: 0.450,
-            joint_damping: 0.002,
-            joint_friction_loss: 0.0,
-            friction: [1.0, 0.005, 0.0001],
-            solref: [0.02, 0.25],
-            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
-        };
+        let parameters = default_ball_parameters();
         MjcfObject::from_factory(move || ball_spec(radius, &parameters), "ball")
             .with_free_joint("ball_free_joint")
     }
