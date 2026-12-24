@@ -43,30 +43,120 @@ pub(crate) fn scene(team: &Team, with_ball: bool) -> (App, SharedPhysics) {
     }
     app.world_mut().spawn(stadium::barrier(&field.dimensions));
     if with_ball {
-        let member = team.selected().expect("a new team has a starting player");
-        let parameters = member.io.parameters.snapshot().typed().ball.clone();
-        let radius = member.io.field_dimensions.ball_radius.into();
-        app.world_mut().spawn((
-            ball::mjcf_object(radius, parameters),
-            Transform::default(),
-            ball::Ball,
-        ));
+        add_ball(&mut app, team, Transform::default());
     }
     bind_scene(&mut app, team);
     let physics = app.world().resource::<SharedPhysics>().clone();
     (app, physics)
 }
 
-/// Stop on the first physics tick at or beyond the requested duration.
-pub(crate) fn run_for(physics: &SharedPhysics, duration: Duration) -> Result<()> {
-    let mut world = physics.lock();
-    let step = Duration::from_secs_f64(world.data().model_opt().timestep);
-    let steps = duration.as_nanos().div_ceil(step.as_nanos());
-    if steps > 0 {
-        world.remaining_steps = Some(steps.try_into()?);
-        world.mode = SimulationMode::Running;
+pub(crate) fn add_ball(app: &mut App, team: &Team, pose: Transform) -> Entity {
+    let member = team.selected().expect("a new team has a starting player");
+    let parameters = member.io.parameters.snapshot().typed().ball.clone();
+    let radius = member.io.field_dimensions.ball_radius.into();
+    app.world_mut()
+        .spawn((ball::mjcf_object(radius, parameters), pose, ball::Ball))
+        .id()
+}
+
+/// The owner thread drives Bevy. The worker exclusively advances the physics clock.
+pub(crate) struct Session {
+    pub worker: PhysicsWorker,
+    pub app: App,
+    pub team: Team,
+    pub timestep: Duration,
+    pub origin: ros_z::time::Time,
+}
+
+impl Session {
+    pub fn new(team: Team) -> Result<Self> {
+        let (app, physics) = scene(&team, true);
+        let origin = team.now();
+        let timestep = Duration::from_secs_f64(physics.lock().data().model_opt().timestep);
+        let worker = PhysicsWorker::start_team(physics, team.clone());
+        let mut session = Self {
+            worker,
+            app,
+            team,
+            timestep,
+            origin,
+        };
+        session.wait_ready()?;
+        Ok(session)
     }
-    Ok(())
+
+    pub fn physics(&self) -> &SharedPhysics {
+        self.app.world().resource()
+    }
+
+    pub fn check(&mut self) -> Result<()> {
+        if let Some(error) = self.worker.poll() {
+            return Err(eyre!(error));
+        }
+        Ok(())
+    }
+
+    fn wait_ready(&mut self) -> Result<()> {
+        let start = Instant::now();
+        while !self.worker.ready() {
+            self.check()?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "Physics startup stalled"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    pub fn steps(&self) -> u64 {
+        (self.team.now().duration_since(self.origin).as_nanos() / self.timestep.as_nanos()) as u64
+    }
+
+    /// Returns the number of completed steps. An interrupted advance always leaves physics paused.
+    pub fn advance(&mut self, steps: u64, cancelled: impl Fn() -> bool) -> Result<u64> {
+        ensure!(steps > 0, "Steps must be positive");
+        let start = {
+            let mut world = self.physics().lock();
+            ensure!(
+                world.mode == SimulationMode::Paused,
+                "Pause before advancing"
+            );
+            if cancelled() {
+                return Ok(0);
+            }
+            world.remaining_steps = Some(steps);
+            world.mode = SimulationMode::Running;
+            self.steps()
+        };
+        let mut previous = start;
+        let mut last_tick = Instant::now();
+        loop {
+            self.check()?;
+            let now = self.steps();
+            if now != previous {
+                previous = now;
+                last_tick = Instant::now();
+            }
+            let stalled = last_tick.elapsed() >= Duration::from_secs(30);
+            if now - start >= steps || cancelled() || stalled {
+                let mut world = self.physics().lock();
+                world.mode = SimulationMode::Paused;
+                world.remaining_steps = None;
+                ensure!(!stalled, "Simulation clock stalled");
+                return Ok(self.steps() - start);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Round up so the last physics tick reaches the requested duration.
+pub(crate) fn steps_for_duration(duration: Duration, timestep: Duration) -> Result<u64> {
+    Ok(duration
+        .as_nanos()
+        .div_ceil(timestep.as_nanos())
+        .try_into()?)
 }
 
 /// Run for a fixed amount of simulation time and return the session directory.
@@ -77,30 +167,12 @@ pub fn run_headless(
 ) -> Result<PathBuf> {
     let result = (|| {
         let team = runtime.block_on(Team::new(runtime.handle().clone(), configuration))?;
-        let (_app, physics) = scene(&team, true);
-        let end = team.now() + duration;
-        run_for(&physics, duration)?;
-        let mut worker = PhysicsWorker::start_team(physics, team.clone());
-        let mut previous = team.now();
-        let mut last_tick = Instant::now();
-        while previous < end {
-            if let Some(error) = worker.poll() {
-                return Err(eyre!(error));
-            }
-            let now = team.now();
-            if now > previous {
-                previous = now;
-                last_tick = Instant::now();
-            }
-            ensure!(
-                last_tick.elapsed() < Duration::from_secs(30),
-                "Simulation clock stalled"
-            );
-            if now < end {
-                thread::sleep(Duration::from_millis(10));
-            }
+        let mut session = Session::new(team)?;
+        let steps = steps_for_duration(duration, session.timestep)?;
+        if steps > 0 {
+            session.advance(steps, || false)?;
         }
-        Ok(team.recording_directory().to_owned())
+        Ok::<_, color_eyre::Report>(session.team.recording_directory().to_owned())
     })();
     let errors = crate::finish_recordings();
     let directory = result?;

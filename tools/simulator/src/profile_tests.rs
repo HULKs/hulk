@@ -157,7 +157,13 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
     validate_pause(&runtime, &io, &physics);
     // A caller polling at 10 ms cannot stop a 2 ms worker at exactly three ticks.
     let before = io.now();
-    crate::headless::run_for(&physics, Duration::from_millis(5)).unwrap();
+    {
+        let mut world = physics.lock();
+        let timestep = Duration::from_secs_f64(world.data().model_opt().timestep);
+        world.remaining_steps =
+            Some(crate::headless::steps_for_duration(Duration::from_millis(5), timestep).unwrap());
+        world.mode = SimulationMode::Running;
+    }
     let started = Instant::now();
     while physics.lock().mode == SimulationMode::Running {
         assert!(started.elapsed() < Duration::from_secs(3));
