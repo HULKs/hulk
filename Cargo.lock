@@ -9889,6 +9889,7 @@ dependencies = [
  "repository",
  "rmcp",
  "ros-z",
+ "ros-z-debug",
  "ros-z-protocol",
  "ros-z-streams",
  "ros2",

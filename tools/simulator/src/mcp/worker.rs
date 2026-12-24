@@ -1,4 +1,4 @@
-use super::{Command, Control, Start};
+use super::{Command, Control, Start, inspection::Observations};
 use crate::{
     bevy_mujoco::SimulationMode, headless::Session, setup::Settings, simulation::Speed, team::Team,
 };
@@ -115,6 +115,7 @@ pub(super) struct Status {
 }
 
 pub(super) struct Game {
+    observations: Observations,
     pub session: Session,
     pub revision: u64,
 }
@@ -147,6 +148,7 @@ impl Game {
         Ok(Self {
             session,
             revision: 0,
+            observations: Observations::default(),
         })
     }
 
@@ -281,6 +283,21 @@ impl Game {
             Command::Scene(_) => self.scene(),
             Command::Edit(c) => self.edit(c.args.action),
             Command::Input(c) => self.input(c.args.action, cancel),
+            other => self.session.team.runtime().block_on(async {
+                let writing = matches!(other, Command::ParameterWrite(_));
+                // Once dispatched, a parameter write may commit. Drain its response
+                // so a retry can recover the actual revision.
+                tokio::select! {
+                    _ = cancel.cancelled(), if !writing => bail!("ROS-Z request interrupted"),
+                    result = self.observations.execute(&self.session, other) => result,
+                    _ = tokio::time::sleep(Duration::from_secs(8)) => {
+                        if writing {
+                            bail!("Write timed out. Read the parameter revision before retrying.")
+                        }
+                        bail!("ROS-Z query timed out")
+                    }
+                }
+            }),
         }
     }
 }

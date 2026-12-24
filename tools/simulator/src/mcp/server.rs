@@ -251,7 +251,7 @@ impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("hulk-simulator", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Start a local match. Use its session_id for all calls and unique request_ids for changes. Stop to finalize recordings.")
+            .with_instructions("Start a local match. Use its session_id for all calls and unique request_ids for changes. Arm observations before advancing. Stop to finalize recordings.")
     }
     async fn list_tools(
         &self,
