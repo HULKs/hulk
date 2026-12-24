@@ -8,6 +8,7 @@ pub use team::{RobotId, TeamId, robot_id, robot_namespace};
 mod autoref;
 mod behavior_inputs;
 mod bevy_mujoco;
+mod buttons;
 mod observations;
 mod parameters;
 pub use autoref::{Competition, Division, RefereeMode};
