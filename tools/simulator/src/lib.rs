@@ -26,6 +26,7 @@ pub mod setup;
 mod simulated_sdk;
 mod simulation;
 mod telemetry;
+mod theme;
 pub mod transport;
 mod whistle;
 
@@ -33,3 +34,6 @@ pub use profiles::{Estimators, Profile};
 pub use robotics::Configuration;
 pub use scene::Graphics;
 pub use telemetry::finish_recordings;
+
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct MatchStart;

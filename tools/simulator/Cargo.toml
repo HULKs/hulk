@@ -11,9 +11,16 @@ ball_state_composer = { workspace = true }
 behavior_node = { workspace = true }
 bevy = { workspace = true, features = [
   "3d_bevy_render",
+  "bevy_log",
+  "bevy_sprite_render",
+  "bevy_winit",
+  "x11",
+  "wayland",
+  "multi_threaded",
   "png",
   "mesh_picking",
 ] }
+bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts", "manage_clipboard"] }
 booster = { workspace = true }
 button_event_bridge = { workspace = true }
 button_event_handler = { workspace = true }
@@ -25,6 +32,7 @@ color-eyre = { workspace = true }
 crossbeam-channel = "0.5"
 controller_handler = { workspace = true }
 coordinate_systems = { workspace = true }
+egui_material_icons = { version = "0.8", default-features = false, features = ["outline"] }
 enum-map = "2.7"
 fall_detection = { workspace = true }
 game_controller_autoreferee = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }

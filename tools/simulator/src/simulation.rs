@@ -3,7 +3,7 @@ use crate::{
     bevy_mujoco::{MujocoWorld, SharedPhysics, SimulationMode},
     robot_io::{GroundContacts, RobotBinding},
     robotics::Robotics,
-    scene::robot,
+    scene::{robot, visual::ObjectVisualAssets},
     team::{Member, Team},
 };
 use bevy::prelude::*;
@@ -16,6 +16,75 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Component)]
+pub struct ControlledRobot;
+
+pub struct MotionSimulationPlugin;
+impl Plugin for MotionSimulationPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(PreUpdate, spawn_robot.run_if(resource_exists::<Team>))
+            .add_systems(crate::MatchStart, spawn_match_ball)
+            .add_systems(
+                Update,
+                dress_robots.run_if(resource_exists::<crate::team::Team>),
+            );
+    }
+}
+fn spawn_match_ball(
+    mut commands: Commands,
+    assets: Res<ObjectVisualAssets>,
+    team: Res<crate::team::Team>,
+) {
+    if team.referee().is_some() {
+        crate::scene::ball::spawn(&mut commands, &assets.ball, Transform::default());
+    }
+}
+fn spawn_robot(
+    mut commands: Commands,
+    assets: Res<ObjectVisualAssets>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    team: Res<crate::team::Team>,
+) {
+    for member in team.members() {
+        if member.entity.is_some() {
+            continue;
+        }
+        let robot = robot::spawn(
+            &mut commands,
+            &assets.robot,
+            materials.add(StandardMaterial {
+                perceptual_roughness: 0.6,
+                ..default()
+            }),
+            member.pose,
+        );
+        commands.entity(robot).insert(ControlledRobot);
+        team.bind(member.id, robot);
+    }
+}
+
+/// Robots wear the jersey color that the GameController assigned to them.
+fn dress_robots(
+    robots: Query<(Entity, &robot::Jersey)>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    team: Res<Team>,
+) {
+    for member in team.members() {
+        let Some((_, jersey)) = member.entity.and_then(|entity| robots.get(entity).ok()) else {
+            continue;
+        };
+        let [r, g, b, _] = crate::theme::jersey_color(&member).to_array();
+        let color = Color::srgb_u8(r, g, b);
+        if materials
+            .get(&jersey.0)
+            .is_some_and(|material| material.base_color != color)
+            && let Some(mut material) = materials.get_mut(&jersey.0)
+        {
+            material.base_color = color;
+        }
+    }
+}
 
 // Reserve control time before the shared timeline so a new robot can initialize
 // without advancing an existing match or rewinding its own timers at handover.

@@ -84,6 +84,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           lfs: true
+      # Reused runners can retain LFS pointers for files unchanged between refs.
+      - name: Check out simulator test assets
+        shell: sh
+        run: git lfs checkout 'tools/simulator/assets/*.glb'
       - name: Test
         run: ./pepsi nextest
       - name: Doctests
