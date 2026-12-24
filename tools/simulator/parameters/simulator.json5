@@ -1,0 +1,14 @@
+{
+  goal_height: 1.6,
+  observations: {pixel_noise_std_dev: 0.0, detection_dropout_probability: 0.0, seed: 0},
+  ball: {
+    mass: 0.450,
+    joint_damping: 0.002,
+    joint_friction_loss: 0.0,
+    // MuJoCo friction: sliding, torsional, rolling.
+    friction: [1.0, 0.005, 0.0001],
+    // [time constant in seconds, damping ratio]. Limit penetration during kicks and bounces.
+    solref: [0.02, 0.25],
+    solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+  },
+}
