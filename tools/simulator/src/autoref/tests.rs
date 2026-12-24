@@ -668,6 +668,91 @@ fn halftime_waits_for_ball_then_switches_ends_and_observes_full_break() {
     assert_eq!(e.core.get_game(false).state, State::Finished);
 }
 
+#[tokio::test]
+async fn private_controller_rejects_foreign_packets_and_accounts_both_teams() {
+    use tokio::{
+        net::UdpSocket,
+        time::{sleep, timeout},
+    };
+    let (mut e, s) = fixture();
+    playing(&mut e, &s);
+    let e = std::sync::Arc::new(std::sync::Mutex::new(e));
+    let mut transport = transport::Transport::new(e.clone()).await.unwrap();
+    let mut network = crate::network::Network::automatic(transport.endpoints())
+        .await
+        .unwrap();
+    let connection = network.add_robot(crate::TeamId::Hulks).await.unwrap();
+    let robot = UdpSocket::bind(("127.0.0.1", connection.ports.state))
+        .await
+        .unwrap();
+    let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    foreign
+        .send_to(b"foreign controller", network.address().unwrap())
+        .await
+        .unwrap();
+    let mut buffer = [0; 2048];
+    assert!(
+        timeout(Duration::from_millis(100), robot.recv_from(&mut buffer))
+            .await
+            .is_err()
+    );
+    transport.connect(
+        network.address().unwrap(),
+        e.clone(),
+        ros_z::time::Clock::wallclock(),
+    );
+    let (n, _) = timeout(Duration::from_secs(2), robot.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    let parsed = hsl_network_messages::GameControllerStateMessage::try_from(&buffer[..n]).unwrap();
+    assert_eq!(parsed.game_state, hsl_network_messages::GameState::Set);
+    let before = e.lock().unwrap().core.get_game(false).teams[Side::Home].message_budget;
+    for team in crate::TeamId::ALL {
+        foreign
+            .send_to(
+                &[0; 512],
+                ("127.0.0.1", transport.endpoints().budgets[&team]),
+            )
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if crate::TeamId::ALL.iter().all(|team| {
+                e.lock().unwrap().core.get_game(false).teams[side(*team)].message_budget
+                    == before - 1
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!e.lock().unwrap().core.get_game(false).teams[Side::Home].illegal_communication);
+    foreign
+        .send_to(
+            &[0; 513],
+            (
+                "127.0.0.1",
+                transport.endpoints().budgets[&crate::TeamId::Opponents],
+            ),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !e.lock().unwrap().core.get_game(false).teams[Side::Away].illegal_communication {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!e.lock().unwrap().core.get_game(false).teams[Side::Home].illegal_communication);
+    drop(connection);
+    drop(network);
+    drop(transport);
+}
 #[test]
 fn all_upstream_competition_presets_parse() {
     let (_, s) = fixture();
@@ -843,6 +928,64 @@ fn manual_half_end_and_timeout_resume_through_kickoff() {
     assert_eq!(e.core.get_game(false).state, State::Timeout);
     step(&mut e, &s, 1.1);
     assert_eq!(e.core.get_game(false).state, State::Ready);
+}
+
+#[tokio::test]
+async fn controller_packets_follow_simulation_time_and_heartbeat_while_paused() {
+    use ros_z::time::{Clock, Time};
+    use std::sync::{Arc, Mutex};
+    use tokio::{net::UdpSocket, time::timeout};
+    let (mut engine, snapshot) = fixture();
+    playing(&mut engine, &snapshot);
+    engine.enabled = false;
+    let engine = Arc::new(Mutex::new(engine));
+    let clock = Clock::logical(Time::zero());
+    let mut transport = transport::Transport::new(engine.clone()).await.unwrap();
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    transport.connect(
+        receiver.local_addr().unwrap(),
+        engine.clone(),
+        clock.clone(),
+    );
+    let receive = || async {
+        let mut buffer = [0; 2048];
+        let (size, _) = timeout(Duration::from_secs(2), receiver.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        hsl_network_messages::GameControllerStateMessage::try_from(&buffer[..size]).unwrap()
+    };
+    assert_eq!(
+        receive().await.game_state,
+        hsl_network_messages::GameState::Set
+    );
+    let wall = std::time::Instant::now();
+    for _ in 0..10 {
+        engine.lock().unwrap().core.seek(Duration::from_millis(100));
+        clock.advance(Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            receive().await.game_state,
+            hsl_network_messages::GameState::Set
+        );
+    }
+    assert!(
+        wall.elapsed() < Duration::from_millis(500),
+        "packet delivery remained tied to the wall-time heartbeat"
+    );
+    engine.lock().unwrap().core.seek(Duration::from_secs(10));
+    clock.advance(Duration::from_secs(10)).unwrap();
+    let playing = receive().await;
+    assert_eq!(playing.game_state, hsl_network_messages::GameState::Playing);
+    let frozen = engine.lock().unwrap().core.get_time();
+    for _ in 0..2 {
+        let heartbeat = receive().await;
+        assert_eq!(
+            heartbeat.remaining_time_in_half,
+            playing.remaining_time_in_half
+        );
+        assert_eq!(engine.lock().unwrap().core.get_time(), frozen);
+        assert_eq!(heartbeat.game_state, playing.game_state);
+    }
 }
 
 fn playing_half(second_half: bool) -> (Engine, Snapshot) {

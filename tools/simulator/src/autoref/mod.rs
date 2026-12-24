@@ -3,6 +3,7 @@ pub(crate) mod calls;
 mod engine;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transport;
 
 use crate::TeamId;
 pub(crate) use engine::{Ball, Engine, Robot, Snapshot};

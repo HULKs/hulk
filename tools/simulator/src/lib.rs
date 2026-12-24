@@ -1,6 +1,7 @@
 //! Local K1 simulation.
 mod demand;
 mod field;
+mod network;
 mod team;
 pub use field::{BallSize, FieldConfiguration};
 pub use team::{RobotId, TeamId, robot_id, robot_namespace};
