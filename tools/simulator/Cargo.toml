@@ -1,0 +1,44 @@
+[package]
+name = "simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+
+[dependencies]
+bevy = { workspace = true, features = [
+  "3d_bevy_render",
+  "png",
+  "mesh_picking",
+] }
+booster = { workspace = true }
+bytes = "1"
+cdr = { workspace = true }
+color-eyre = { workspace = true }
+coordinate_systems = { workspace = true }
+fall_detection = { workspace = true }
+geometry = { workspace = true }
+hardware_interface = { workspace = true }
+json5 = { workspace = true }
+kinematics = { workspace = true }
+led_handler = { workspace = true }
+linear_algebra = { workspace = true }
+log = { workspace = true }
+low_state_bridge = { workspace = true }
+mujoco-rs = { git = "https://github.com/davidhozic/mujoco-rs", rev = "86999bc87ed58e97df6a71f930d60b2cd4fdf1d4", features = [
+  "download-dynamic-mujoco",
+] }
+nalgebra = { workspace = true }
+# Supply motion_inference's runtime on hosts without ORT_LIB_PATH.
+ort = { workspace = true, features = ["download-binaries", "tls-rustls"] }
+projection = { workspace = true }
+ros-z = { workspace = true }
+ros2 = { workspace = true }
+safe_pose_checker = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util = { workspace = true }
+types = { workspace = true }
+zenoh = { workspace = true }
