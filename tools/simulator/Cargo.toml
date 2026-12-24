@@ -22,9 +22,15 @@ camera_matrix_calculator = { workspace = true }
 cdr = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
+crossbeam-channel = "0.5"
+controller_handler = { workspace = true }
 coordinate_systems = { workspace = true }
+enum-map = "2.7"
 fall_detection = { workspace = true }
+game_controller_autoreferee = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }
+game_controller_core = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }
 game_controller_filter = { workspace = true }
+game_controller_msgs = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }
 game_controller_state_filter = { workspace = true }
 geometry = { workspace = true }
 global_parameter_provider = { workspace = true }
@@ -56,6 +62,7 @@ primary_state_filter = { workspace = true }
 projection = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
+rayon = "1.11"
 ros-z = { workspace = true }
 ros-z-protocol = { workspace = true }
 ros-z-streams = { workspace = true }
@@ -65,6 +72,8 @@ safe_pose_checker = { workspace = true }
 search_suggestor = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
+socket2 = { workspace = true }
 support_foot_estimator = { workspace = true }
 team_ball_filter = { workspace = true }
 tempfile = { workspace = true }
@@ -79,3 +88,4 @@ zenoh = { workspace = true }
 
 [dev-dependencies]
 field_mark_association = { workspace = true }
+bincode = { workspace = true }

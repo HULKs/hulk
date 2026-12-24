@@ -1,0 +1,1231 @@
+use super::*;
+use calls::Call;
+use engine::Effect;
+use game_controller_core::types::*;
+use std::time::Duration;
+
+fn test_field() -> crate::FieldConfiguration {
+    crate::FieldConfiguration::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../etc/parameters"),
+        "hsl_small",
+    )
+    .unwrap()
+}
+fn fixture() -> (Engine, Snapshot) {
+    let engine = Engine::new(Competition::default(), test_field(), [3, 3]).unwrap();
+    let mut snapshot = Snapshot {
+        second_half_initialized: true,
+        ball: Some(Ball {
+            entity: 1,
+            position: [0.0, 0.0, 0.11],
+            epoch: 0,
+        }),
+        ..Default::default()
+    };
+    for team in crate::TeamId::ALL {
+        for number in 1..=3 {
+            let p = [
+                if team == crate::TeamId::Hulks {
+                    -3.0
+                } else {
+                    3.0
+                },
+                number as f64 * 0.5,
+                0.65,
+            ];
+            snapshot.robots.push(Robot {
+                id: crate::RobotId { team, number },
+                position: p,
+                yaw: 0.0,
+                penalized: false,
+            });
+        }
+    }
+    (engine, snapshot)
+}
+fn step(e: &mut Engine, s: &Snapshot, seconds: f64) -> Vec<Effect> {
+    e.update(s, Duration::from_secs_f64(seconds))
+}
+fn playing(e: &mut Engine, s: &Snapshot) {
+    step(e, s, 0.01);
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+    step(e, s, 45.0);
+    assert_eq!(e.core.get_game(false).state, State::Set);
+    assert!(step(e, s, 2.1).contains(&Effect::Whistle));
+    assert_eq!(e.core.get_game(false).state, State::Playing);
+}
+fn id(team: crate::TeamId, number: u8) -> crate::RobotId {
+    crate::RobotId { team, number }
+}
+fn move_ball(s: &mut Snapshot, p: [f64; 3]) {
+    let ball = s.ball.as_mut().unwrap();
+    ball.position = p;
+}
+fn touch(e: &mut Engine, s: &mut Snapshot, robot: crate::RobotId) {
+    s.contacts.clear();
+    // Upstream ignores contacts during the first 500 ms of a restart and debounces retouches.
+    step(e, s, 0.6);
+    s.contacts.insert(robot);
+    step(e, s, 0.01);
+    s.contacts.clear();
+}
+#[test]
+fn kickoff_uses_true_state_and_delayed_packets_and_only_simulation_time() {
+    let (mut e, s) = fixture();
+    playing(&mut e, &s);
+    assert_eq!(e.core.get_game(true).state, State::Set);
+    step(&mut e, &s, 9.0);
+    assert_eq!(e.core.get_game(true).state, State::Set);
+    step(&mut e, &s, 1.0);
+    assert_eq!(e.core.get_game(true).state, State::Playing);
+}
+#[test]
+fn full_ball_crossing_and_last_deflection_determine_kick_in() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+    touch(&mut e, &mut s, id(crate::TeamId::Opponents, 2));
+    move_ball(&mut s, [0.7, 3.05, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert_ne!(e.core.get_game(false).set_play, SetPlay::ThrowIn);
+    move_ball(&mut s, [0.7, 3.5, 0.11]);
+    let effects = step(&mut e, &s, 0.01);
+    let game = e.core.get_game(false);
+    assert_eq!(game.set_play, SetPlay::ThrowIn);
+    assert_eq!(game.kicking_side, Some(Side::Home));
+    assert!(game.stopped);
+    step(&mut e, &s, 0.6);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect,Effect::Ball([_,y]) if (*y-3.0).abs()<1e-5))
+    );
+    assert!(!effects.contains(&Effect::Whistle));
+    move_ball(&mut s, [0.7, 3.0, 0.11]);
+    s.ball.as_mut().unwrap().epoch += 1;
+    e.ball_placed(s.ball.as_ref().unwrap().epoch);
+    step(&mut e, &s, 0.4);
+    assert!(!e.core.get_game(false).stopped);
+}
+#[test]
+fn both_goal_lines_award_corners_and_goal_kicks() {
+    for positive in [false, true] {
+        for defender_touched in [false, true] {
+            let (mut e, mut s) = fixture();
+            playing(&mut e, &s);
+            touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+            let defender = if positive {
+                crate::TeamId::Opponents
+            } else {
+                crate::TeamId::Hulks
+            };
+            let toucher = if defender_touched {
+                defender
+            } else {
+                if positive {
+                    crate::TeamId::Hulks
+                } else {
+                    crate::TeamId::Opponents
+                }
+            };
+            touch(&mut e, &mut s, id(toucher, 1));
+            move_ball(&mut s, [if positive { 5.0 } else { -5.0 }, 2.0, 0.11]);
+            let effects = step(&mut e, &s, 0.01);
+            assert_eq!(
+                e.core.get_game(false).set_play,
+                if defender_touched {
+                    SetPlay::CornerKick
+                } else {
+                    SetPlay::GoalKick
+                }
+            );
+            assert!(effects.iter().any(|effect| matches!(effect,Effect::Ball([x,_]) if (x.abs()-if defender_touched {4.5}else{3.5}).abs()<0.001)));
+        }
+    }
+}
+#[test]
+fn kickoff_goal_requires_two_own_players_and_goals_are_counted_once() {
+    for valid in [false, true] {
+        let (mut e, mut s) = fixture();
+        playing(&mut e, &s);
+        touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+        move_ball(&mut s, [0.5, 0.0, 0.11]);
+        step(&mut e, &s, 0.01);
+        if valid {
+            touch(&mut e, &mut s, id(crate::TeamId::Hulks, 2));
+        }
+        move_ball(&mut s, [5.0, 0.0, 0.11]);
+        step(&mut e, &s, 0.01);
+        assert_eq!(
+            e.core.get_game(false).teams[Side::Home].score,
+            u8::from(valid)
+        );
+        step(&mut e, &s, 0.01);
+        assert_eq!(
+            e.core.get_game(false).teams[Side::Home].score,
+            u8::from(valid)
+        );
+        if valid {
+            assert_eq!(e.core.get_game(false).kicking_side, Some(Side::Away));
+        } else {
+            assert_eq!(e.core.get_game(false).set_play, SetPlay::GoalKick);
+        }
+    }
+}
+#[test]
+fn penalty_placement_starts_timer_then_releases_without_teleporting_back() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    for team in crate::TeamId::ALL {
+        for number in [1, 2] {
+            e.call(Call::Penalize(
+                id(team, number),
+                PenaltyCall::RequestForPickUp,
+            ))
+            .unwrap();
+        }
+    }
+    step(&mut e, &s, 0.01);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)]
+            .penalty_timer
+            .get_remaining()
+            .whole_seconds(),
+        0
+    );
+    for robot in &mut s.robots {
+        robot.penalized = true;
+    }
+    let effects = step(&mut e, &s, 0.1);
+    let placed: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| {
+            if let Effect::Robot(id, p, _) = effect {
+                Some((*id, *p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(placed.len(), 4);
+    for (id, p) in &placed {
+        assert_eq!(p[0] > 0.0, id.team == crate::TeamId::Opponents);
+        assert!(p[1].abs() > 3.2);
+    }
+    for i in 0..placed.len() {
+        for j in i + 1..placed.len() {
+            assert_ne!(placed[i].1, placed[j].1);
+        }
+    }
+    step(&mut e, &s, 0.4);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)]
+            .penalty_timer
+            .get_remaining()
+            .whole_seconds(),
+        45
+    );
+    e.enabled = false;
+    let effects = step(&mut e, &s, 45.0);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Robot(..)))
+    );
+}
+#[test]
+fn release_and_repenalize_between_ticks_requires_a_new_placement() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    let id = s.robots[0].id;
+    let pickup = Call::Penalize(id, PenaltyCall::RequestForPickUp);
+    e.call(pickup).unwrap();
+    s.robots[0].penalized = true;
+    assert!(matches!(step(&mut e, &s, 0.01)[..], [Effect::Robot(..)]));
+    step(&mut e, &s, 0.4);
+    e.call(Call::Release(id)).unwrap();
+    e.call(pickup).unwrap();
+    assert!(matches!(step(&mut e, &s, 0.01)[..], [Effect::Robot(..)]));
+}
+
+#[test]
+fn caution_during_service_starts_a_fresh_penalty_and_releases_the_player() {
+    for automatic in [false, true] {
+        let (mut e, mut s) = fixture();
+        playing(&mut e, &s);
+        e.enabled = automatic;
+        let id = s.robots[0].id;
+        e.call(Call::Penalize(id, PenaltyCall::RequestForPickUp))
+            .unwrap();
+        s.robots[0].penalized = true;
+        // Apply the placement as physics would, so HSL sees no drift to correct.
+        let effects = step(&mut e, &s, 0.01);
+        let [Effect::Robot(_, [x, y], _)] = effects[..] else {
+            panic!("expected one penalty placement, got {effects:?}");
+        };
+        s.robots[0].position = [x, y, 0.65];
+        step(&mut e, &s, 0.4);
+        step(&mut e, &s, 5.0);
+        e.call(Call::Penalize(id, PenaltyCall::Caution)).unwrap();
+        step(&mut e, &s, 0.01);
+        step(&mut e, &s, 44.0);
+        assert_penalties(&e, &s, Side::Home, Penalty::Cautioned);
+        step(&mut e, &s, 1.1);
+        assert_penalties(&e, &s, Side::Home, Penalty::NoPenalty);
+    }
+}
+
+#[test]
+fn a_card_replacing_motion_in_set_requires_physical_removal() {
+    for card in [PenaltyCall::Caution, PenaltyCall::SendOff] {
+        let (mut e, mut s) = fixture();
+        step(&mut e, &s, 0.01);
+        step(&mut e, &s, 45.0);
+        e.enabled = false;
+        let id = s.robots[0].id;
+        e.call(Call::Penalize(id, PenaltyCall::MotionInSet))
+            .unwrap();
+        s.robots[0].penalized = true;
+        e.call(Call::Penalize(id, card)).unwrap();
+        let effects = step(&mut e, &s, 0.01);
+        let [Effect::Robot(_, [x, y], _)] = effects[..] else {
+            panic!("expected placement after {card:?}, got {effects:?}");
+        };
+        assert!(y.abs() > 3.2);
+        s.robots[0].position = [x, y, 0.65];
+        step(&mut e, &s, 0.4);
+        e.call(Call::Whistle).unwrap();
+        step(&mut e, &s, 45.1);
+        let expected = if card == PenaltyCall::Caution {
+            Penalty::NoPenalty
+        } else {
+            Penalty::SentOff
+        };
+        assert_penalties(&e, &s, Side::Home, expected);
+    }
+}
+
+#[test]
+fn motion_in_set_stays_in_place_and_clock_freezes_on_brief_stop() {
+    let (mut e, s) = fixture();
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 45.0);
+    e.enabled = false;
+    e.call(Call::Penalize(
+        id(crate::TeamId::Hulks, 1),
+        PenaltyCall::MotionInSet,
+    ))
+    .unwrap();
+    let effects = step(&mut e, &s, 0.1);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Robot(..)))
+    );
+    e.call(Call::Whistle).unwrap();
+    step(&mut e, &s, 0.1);
+    e.call(Call::StopPlay).unwrap();
+    step(&mut e, &s, 0.1);
+    let remaining = e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)]
+        .penalty_timer
+        .get_remaining();
+    let primary = e.core.get_game(false).primary_timer.get_remaining();
+    step(&mut e, &s, 20.0);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)]
+            .penalty_timer
+            .get_remaining(),
+        remaining
+    );
+    assert!(e.core.get_game(false).primary_timer.get_remaining() < primary);
+}
+#[test]
+fn manual_ball_move_cannot_score_and_unknown_last_touch_uses_upstream_restart() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    move_ball(&mut s, [5.0, 0.0, 0.11]);
+    s.ball.as_mut().unwrap().epoch += 1;
+    step(&mut e, &s, 0.01);
+    assert_eq!(e.core.get_game(false).teams[Side::Home].score, 0);
+    move_ball(&mut s, [0.0, 0.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    move_ball(&mut s, [-1.0, 4.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert_eq!(e.core.get_game(false).set_play, SetPlay::ThrowIn);
+    assert_eq!(e.core.get_game(false).kicking_side, Some(Side::Home));
+}
+
+#[test]
+fn indirect_goal_and_second_touch_restrictions_survive_ball_free() {
+    for second in [false, true] {
+        let (mut e, mut s) = fixture();
+        playing(&mut e, &s);
+        e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::ThrowIn))
+            .unwrap();
+        let placement = step(&mut e, &s, 0.01)
+            .into_iter()
+            .find_map(|v| {
+                if let Effect::Ball(p) = v {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        move_ball(&mut s, [placement[0], placement[1], 0.11]);
+        s.ball.as_mut().unwrap().epoch += 1;
+        e.ball_placed(s.ball.as_ref().unwrap().epoch);
+        step(&mut e, &s, 0.4);
+        touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+        move_ball(&mut s, [1.0, 1.0, 0.11]);
+        step(&mut e, &s, 0.01);
+        assert_eq!(e.core.get_game(false).set_play, SetPlay::NoSetPlay);
+        if second {
+            touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+            assert_eq!(e.core.get_game(false).set_play, SetPlay::IndirectFreeKick);
+            assert_eq!(e.core.get_game(false).kicking_side, Some(Side::Away));
+        } else {
+            move_ball(&mut s, [5.0, 0.0, 0.11]);
+            step(&mut e, &s, 0.01);
+            assert_eq!(e.core.get_game(false).teams[Side::Home].score, 0);
+            assert_eq!(e.core.get_game(false).set_play, SetPlay::GoalKick);
+        }
+    }
+}
+#[test]
+fn local_game_stuck_starts_when_a_player_reaches_the_ball() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0);
+    s.robots[0].position = [0.75, 0.0, 0.65];
+    step(&mut e, &s, 12.0); // Near enough for global stuck, outside local proximity.
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    s.robots[0].position[0] = 0.65;
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 9.9);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty,
+        "time spent approaching the ball must not count as local game stuck"
+    );
+    step(&mut e, &s, 0.2);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+}
+
+#[test]
+fn local_game_stuck_gives_each_approaching_robot_time_to_play() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0); // The kickoff ends while everyone is far from the ball.
+    s.robots[0].position = [0.3, 0.0, 0.65];
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 10.1);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+
+    // Removal leaves the ball stationary while the next player approaches.
+    s.robots[0].position = [-3.0, 3.3, 0.65];
+    s.robots[0].penalized = true;
+    step(&mut e, &s, 0.1);
+    step(&mut e, &s, 12.0);
+    s.robots[1].position = [0.65, 0.0, 0.65];
+    step(&mut e, &s, 0.01);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(2)].penalty,
+        Penalty::NoPenalty,
+        "a newly approaching player inherited the stationary ball's old timer"
+    );
+    step(&mut e, &s, 9.9);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(2)].penalty,
+        Penalty::NoPenalty
+    );
+    step(&mut e, &s, 0.2);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(2)].penalty,
+        Penalty::LocalGameStuck
+    );
+}
+
+#[test]
+fn local_game_stuck_does_not_penalize_a_new_closer_player() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0);
+    s.robots[0].position = [0.65, 0.0, 0.65];
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 9.9);
+    s.robots[1].position = [0.3, 0.0, 0.65];
+    step(&mut e, &s, 0.2);
+    let game = e.core.get_game(false);
+    assert_eq!(
+        game.teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+    assert_eq!(
+        game.teams[Side::Home][PlayerNumber::new(2)].penalty,
+        Penalty::NoPenalty
+    );
+}
+
+#[test]
+fn local_game_stuck_resets_on_departure_and_ball_movement() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0);
+    s.robots[0].position = [0.65, 0.0, 0.65];
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 6.0);
+    s.robots[0].position[0] = 0.75;
+    step(&mut e, &s, 0.1);
+    s.robots[0].position[0] = 0.65;
+    step(&mut e, &s, 0.1);
+    step(&mut e, &s, 6.0);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    move_ball(&mut s, [0.11, 0.0, 0.11]);
+    step(&mut e, &s, 0.1);
+    step(&mut e, &s, 9.9);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    step(&mut e, &s, 0.2);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+}
+
+#[test]
+fn local_game_stuck_ignores_stopped_and_paused_time() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0);
+    s.robots[0].position = [0.3, 0.0, 0.65];
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 6.0);
+    for _ in 0..10 {
+        step(&mut e, &s, 0.0);
+    }
+    e.call(Call::StopPlay).unwrap();
+    step(&mut e, &s, 0.1);
+    step(&mut e, &s, 60.0);
+    e.call(Call::ResumePlay).unwrap();
+    step(&mut e, &s, 0.1);
+    step(&mut e, &s, 3.89); // 9.99 seconds of live play.
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    step(&mut e, &s, 0.2);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+}
+
+#[test]
+fn local_game_stuck_starts_fresh_when_automatic_calls_are_enabled() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0);
+    s.robots[0].position = [0.3, 0.0, 0.65];
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 6.0);
+    e.enabled = false;
+    step(&mut e, &s, 60.0);
+    e.enabled = true;
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 9.9);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    step(&mut e, &s, 0.2);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+}
+
+#[test]
+fn timeout_and_global_stuck_use_the_core_restart_lifecycle() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    step(&mut e, &s, 10.0); // Kickoff expires; no robot within a meter.
+    step(&mut e, &s, 30.0);
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+    assert_eq!(e.core.get_game(false).kicking_side, None);
+    step(&mut e, &s, 45.0);
+    step(&mut e, &s, 2.1);
+    s.robots[0].position = [0.3, 0.0, 0.65];
+    step(&mut e, &s, 0.1);
+    step(&mut e, &s, 10.1);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::LocalGameStuck
+    );
+}
+
+#[test]
+fn goal_area_excess_uses_entry_order_and_set_border_distance() {
+    for in_set in [false, true] {
+        let (mut e, mut s) = fixture();
+        if in_set {
+            step(&mut e, &s, 0.01);
+            step(&mut e, &s, 45.0);
+        } else {
+            playing(&mut e, &s);
+            step(&mut e, &s, 10.0);
+        }
+        for r in &mut s.robots {
+            if r.id.team == crate::TeamId::Hulks {
+                r.position = [-4.0, 0.0, 0.65];
+            }
+        }
+        step(&mut e, &s, 0.01);
+        let mut extra = s.robots[0].clone();
+        extra.id.number = 4;
+        extra.position[0] = -3.55;
+        s.robots.push(extra);
+        step(&mut e, &s, 0.1);
+        step(&mut e, &s, 0.6);
+        assert_eq!(
+            e.core.get_game(false).teams[Side::Home][PlayerNumber::new(4)].penalty,
+            Penalty::IllegalPositioning
+        );
+        for n in 1..=3 {
+            assert_eq!(
+                e.core.get_game(false).teams[Side::Home][PlayerNumber::new(n)].penalty,
+                Penalty::NoPenalty
+            );
+        }
+    }
+}
+#[test]
+fn kickoff_allows_only_one_player_across_halfway() {
+    let (mut e, mut s) = fixture();
+    step(&mut e, &s, 0.01);
+    for r in &mut s.robots[..2] {
+        r.position = [0.35, 0.1, 0.65];
+    }
+    step(&mut e, &s, 45.0);
+    step(&mut e, &s, 1.1);
+    step(&mut e, &s, 0.6);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(2)].penalty,
+        Penalty::IllegalPositioning
+    );
+}
+#[test]
+fn halftime_waits_for_ball_then_switches_ends_and_observes_full_break() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    e.call(Call::BallFree).unwrap();
+    s.robots[0].position = [0.2, 0.5, 0.65];
+    move_ball(&mut s, [0.2, 0.0, 0.11]);
+    step(&mut e, &s, 600.1);
+    assert_eq!(e.core.get_game(false).state, State::Playing);
+    assert!(step(&mut e, &s, 1.1).contains(&Effect::Whistle));
+    assert_eq!(e.core.get_game(false).state, State::Finished);
+    let effects = step(&mut e, &s, 301.0);
+    assert!(effects.contains(&Effect::SwitchEnds));
+    assert!(e.away(crate::TeamId::Hulks));
+    assert_eq!(e.core.get_game(false).state, State::Initial);
+    step(&mut e, &s, 298.0);
+    assert_eq!(e.core.get_game(false).state, State::Initial);
+    step(&mut e, &s, 1.1);
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+    assert_eq!(e.core.get_game(false).kicking_side, Some(Side::Away));
+    assert_eq!(e.core.get_game(false).phase, Phase::SecondHalf);
+    assert!(step(&mut e, &s, 45.0).contains(&Effect::Ball([0.0, 0.0])));
+    move_ball(&mut s, [0.0, 0.0, 0.11]);
+    assert!(step(&mut e, &s, 2.1).contains(&Effect::Whistle));
+    assert_eq!(e.core.get_game(false).state, State::Playing);
+    step(&mut e, &s, 610.0);
+    assert_eq!(e.core.get_game(false).state, State::Finished);
+    step(&mut e, &s, 610.0);
+    assert_eq!(e.core.get_game(false).phase, Phase::SecondHalf);
+    assert_eq!(e.core.get_game(false).state, State::Finished);
+}
+
+#[test]
+fn all_upstream_competition_presets_parse() {
+    let (_, s) = fixture();
+    for (division, limits) in [
+        (super::Division::Small, [4, 7]),
+        (super::Division::Middle, [3, 5]),
+        (super::Division::Large, [3, 5]),
+    ] {
+        for (advanced, players) in [false, true].into_iter().zip(limits) {
+            let preset = Competition { division, advanced };
+            let mut e = Engine::new(preset, test_field(), [players; 2]).unwrap();
+            assert_eq!(e.core.params.competition.players_per_team, players);
+            step(&mut e, &s, 0.01);
+            assert_eq!(e.core.get_game(false).state, State::Ready);
+            let team = &e.core.get_game(false).teams[Side::Home];
+            assert_eq!(
+                team[PlayerNumber::new(preset.players())].penalty,
+                Penalty::NoPenalty
+            );
+            assert_eq!(
+                team[PlayerNumber::new(preset.players() + 1)].penalty,
+                Penalty::Substitute
+            );
+        }
+    }
+}
+
+#[test]
+fn two_player_kickoff_allows_a_retouch_outside_circle() {
+    let (mut e, mut s) = fixture();
+    s.robots.retain(|r| r.id.number <= 2);
+    playing(&mut e, &s);
+    s.contacts.insert(id(crate::TeamId::Hulks, 1));
+    step(&mut e, &s, 0.01);
+    move_ball(&mut s, [0.6, 0.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    move_ball(&mut s, [1.0, 0.0, 0.11]);
+    touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+    s.contacts.clear();
+    move_ball(&mut s, [5.0, 0.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert_eq!(e.core.get_game(false).teams[Side::Home].score, 1);
+}
+#[test]
+fn manual_restart_still_places_ball_and_sent_off_player_stays_removed() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    e.enabled = false;
+    e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::CornerKick))
+        .unwrap();
+    let effects = step(&mut e, &s, 0.01);
+    assert!(effects.contains(&Effect::Ball([4.5, 3.0])));
+    assert!(e.core.get_game(false).stopped);
+    move_ball(&mut s, [4.5, 3.0, 0.11]);
+    s.ball.as_mut().unwrap().epoch += 1;
+    e.ball_placed(s.ball.as_ref().unwrap().epoch);
+    step(&mut e, &s, 0.4);
+    assert!(!e.core.get_game(false).stopped);
+    e.call(Call::Penalize(
+        id(crate::TeamId::Hulks, 1),
+        PenaltyCall::RequestForPickUp,
+    ))
+    .unwrap();
+    s.robots[0].penalized = true;
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 0.4);
+    e.call(Call::Penalize(
+        id(crate::TeamId::Hulks, 1),
+        PenaltyCall::SendOff,
+    ))
+    .unwrap();
+    assert!(
+        step(&mut e, &s, 0.01)
+            .iter()
+            .any(|e| matches!(e,Effect::Robot(_,[_,y],_) if y.abs()>4.5))
+    );
+    step(&mut e, &s, 60.0);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::SentOff
+    );
+}
+#[test]
+fn operator_calls_apply_immediately_and_follow_core_legality() {
+    let (mut e, s) = fixture();
+    step(&mut e, &s, 0.01);
+    e.enabled = false;
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+    assert!(!e.allowed(Call::Goal(crate::TeamId::Hulks)));
+    assert!(e.call(Call::Goal(crate::TeamId::Hulks)).is_err());
+    let refused = e.events.back().unwrap();
+    assert!(!refused.accepted);
+    assert_eq!(refused.origin, engine::Origin::Operator);
+    assert_eq!(Call::next(e.core.get_game(false)), Some(Call::Set));
+    // No simulation step between call and state: calls also work while paused.
+    e.call(Call::Set).unwrap();
+    assert_eq!(e.core.get_game(false).state, State::Set);
+    assert!(
+        step(&mut e, &s, 0.01)
+            .iter()
+            .any(|v| matches!(v, Effect::Ball([0.0, 0.0])))
+    );
+    e.call(Call::Whistle).unwrap();
+    assert_eq!(e.core.get_game(false).state, State::Playing);
+    assert!(step(&mut e, &s, 0.01).contains(&Effect::Whistle));
+    assert_eq!(Call::next(e.core.get_game(false)), Some(Call::BallFree));
+    e.call(Call::BallFree).unwrap();
+    assert_eq!(e.core.get_game(false).set_play, SetPlay::NoSetPlay);
+    assert_eq!(Call::next(e.core.get_game(false)), None);
+    e.call(Call::StopPlay).unwrap();
+    assert!(e.call(Call::StopPlay).is_err());
+    e.call(Call::ResumePlay).unwrap();
+    assert!(
+        e.events
+            .iter()
+            .filter(|event| event.origin == engine::Origin::Operator && event.accepted)
+            .all(|event| !event.text.contains(['{', '(']))
+    );
+}
+#[test]
+fn penalty_kick_is_placed_on_the_mark_without_kickoff_positioning() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    s.robots[0].position = [2.5, 0.5, 0.65];
+    e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::PenaltyKick))
+        .unwrap();
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+    let effects = step(&mut e, &s, 45.0);
+    assert_eq!(e.core.get_game(false).state, State::Set);
+    let ball = effects
+        .iter()
+        .find_map(|v| {
+            if let Effect::Ball(p) = v {
+                Some(*p)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert!(ball[0] > 2.0 && ball[1] == 0.0);
+    step(&mut e, &s, 1.5);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::NoPenalty
+    );
+}
+#[test]
+fn manual_half_end_and_timeout_resume_through_kickoff() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    e.call(Call::FinishHalf).unwrap();
+    s.second_half_initialized = false;
+    assert!(step(&mut e, &s, 0.01).contains(&Effect::Whistle));
+    assert_eq!(Call::next(e.core.get_game(false)), Some(Call::SecondHalf));
+
+    e.call(Call::SecondHalf).unwrap();
+    assert!(e.call(Call::Kickoff).is_err());
+    // While paused, both filters can receive Initial before the side switch runs.
+    s.second_half_initialized = true;
+    assert!(step(&mut e, &s, 0.01).contains(&Effect::SwitchEnds));
+    assert!(e.call(Call::Kickoff).is_err());
+    s.second_half_initialized = false;
+    assert!(!step(&mut e, &s, 0.5).contains(&Effect::SwitchEnds));
+    assert_eq!(e.core.get_game(true).state, State::Initial);
+    s.second_half_initialized = true;
+    step(&mut e, &s, 0.01);
+    assert_eq!(e.core.get_game(false).phase, Phase::SecondHalf);
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+    assert_eq!(e.core.get_game(false).kicking_side, Some(Side::Away));
+    e.call(Call::RefereeTimeout).unwrap();
+    assert_eq!(e.core.get_game(false).state, State::Timeout);
+    step(&mut e, &s, 599.0);
+    assert_eq!(e.core.get_game(false).state, State::Timeout);
+    step(&mut e, &s, 1.1);
+    assert_eq!(e.core.get_game(false).state, State::Ready);
+}
+
+fn playing_half(second_half: bool) -> (Engine, Snapshot) {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    if second_half {
+        e.call(Call::FinishHalf).unwrap();
+        e.call(Call::SecondHalf).unwrap();
+        step(&mut e, &s, 0.01);
+        for robot in &mut s.robots {
+            robot.position[0] = -robot.position[0];
+        }
+        playing(&mut e, &s);
+    }
+    (e, s)
+}
+
+#[test]
+fn manual_restart_placement_uses_the_awarded_team_in_both_halves() {
+    for second_half in [false, true] {
+        for team in crate::TeamId::ALL {
+            for kind in [SetPlay::CornerKick, SetPlay::GoalKick] {
+                let (mut e, s) = playing_half(second_half);
+                e.enabled = false;
+                // The ball is at midfield, so its old position cannot select the goal line.
+                e.call(Call::Restart(team, kind)).unwrap();
+                let effects = step(&mut e, &s, 0.6);
+                let position = effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Ball(p) => Some(*p),
+                        _ => None,
+                    })
+                    .unwrap();
+                let own = if (team == crate::TeamId::Opponents) != second_half {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let expected = if kind == SetPlay::GoalKick {
+                    own * 3.5
+                } else {
+                    -own * 4.5
+                };
+                assert!(
+                    (position[0] - expected).abs() < 1e-5,
+                    "{team:?}, {kind:?}, second half {second_half}: {position:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn manual_ball_removal_and_placement_do_not_create_goals_or_stuck_calls() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+    let mut ball = s.ball.take().unwrap();
+    step(&mut e, &s, 40.0);
+    assert_eq!(e.core.get_game(false).state, State::Playing);
+    ball.entity += 1;
+    ball.position = [5.0, 0.0, 0.11];
+    s.ball = Some(ball);
+    for _ in 0..3 {
+        step(&mut e, &s, 1.0);
+    }
+    assert_eq!(e.core.get_game(false).teams[Side::Home].score, 0);
+    move_ball(&mut s, [0.0, 0.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    move_ball(&mut s, [5.0, 0.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert_eq!(e.core.get_game(false).teams[Side::Home].score, 1);
+}
+
+#[test]
+fn upstream_motion_checks_use_pose_changes_in_set_and_stop() {
+    let (mut e, mut s) = fixture();
+    step(&mut e, &s, 0.01);
+    step(&mut e, &s, 45.0);
+    step(&mut e, &s, 1.1); // Capture the settled Set poses.
+    s.robots[0].position[0] += 0.15;
+    let effects = step(&mut e, &s, 0.1);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(1)].penalty,
+        Penalty::MotionInSet
+    );
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Robot(..))));
+    e.call(Call::Whistle).unwrap();
+    e.call(Call::StopPlay).unwrap();
+    step(&mut e, &s, 1.1);
+    s.robots[1].yaw += 0.4;
+    step(&mut e, &s, 0.1);
+    assert_eq!(
+        e.core.get_game(false).teams[Side::Home][PlayerNumber::new(2)].penalty,
+        Penalty::MotionInStop
+    );
+}
+
+#[test]
+fn ball_exit_uses_contacts_from_the_current_physics_step() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    touch(&mut e, &mut s, id(crate::TeamId::Hulks, 1));
+    s.contacts.insert(id(crate::TeamId::Opponents, 2));
+    move_ball(&mut s, [0.7, 3.11, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert_eq!(e.core.get_game(false).set_play, SetPlay::ThrowIn);
+    assert_eq!(e.core.get_game(false).kicking_side, Some(Side::Home));
+}
+
+#[test]
+fn operator_stop_survives_set_play_placement_and_edits() {
+    for corner in [false, true] {
+        let (mut e, mut s) = fixture();
+        playing(&mut e, &s);
+        e.call(Call::StopPlay).unwrap();
+        if corner {
+            e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::CornerKick))
+                .unwrap();
+        }
+        s.ball.as_mut().unwrap().epoch += 1;
+        step(&mut e, &s, 1.1);
+        assert!(e.core.get_game(false).stopped);
+        e.call(Call::ResumePlay).unwrap();
+    }
+
+    let (mut e, s) = fixture();
+    playing(&mut e, &s);
+    e.call(Call::StopPlay).unwrap();
+    e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::CornerKick))
+        .unwrap();
+    assert!(step(&mut e, &s, 0.01).contains(&Effect::Ball([4.5, 3.0])));
+    e.ball_placed(1);
+    assert!(e.core.get_game(false).stopped);
+}
+
+#[test]
+fn operator_resume_cancels_the_pending_placement_and_its_retries() {
+    let (mut e, s) = fixture();
+    playing(&mut e, &s);
+    e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::CornerKick))
+        .unwrap();
+    e.call(Call::ResumePlay).unwrap();
+    assert!(!e.core.get_game(false).stopped);
+    assert!(step(&mut e, &s, 1.1).is_empty());
+}
+
+#[test]
+fn operator_edit_cancels_pending_restart_placement() {
+    let (mut e, mut s) = fixture();
+    playing(&mut e, &s);
+    e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::GoalKick))
+        .unwrap();
+    s.ball.as_mut().unwrap().epoch += 1;
+    move_ball(&mut s, [1.0, 0.0, 0.11]);
+    let effects = step(&mut e, &s, 0.6);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Ball(_)))
+    );
+    assert!(!e.core.get_game(false).stopped);
+
+    // HSL also stops play for a natural exit, until it sees the ball placed.
+    move_ball(&mut s, [1.0, 3.5, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert!(e.core.get_game(false).stopped);
+    s.ball.as_mut().unwrap().epoch += 1;
+    move_ball(&mut s, [1.0, 0.0, 0.11]);
+    step(&mut e, &s, 0.01);
+    assert!(!e.core.get_game(false).stopped);
+}
+
+#[test]
+fn cancelling_an_unplaced_restart_allows_the_next_kickoff() {
+    for interruption in [Call::FinishHalf, Call::RefereeTimeout] {
+        let (mut e, mut s) = fixture();
+        playing(&mut e, &s);
+        e.call(Call::Restart(crate::TeamId::Hulks, SetPlay::CornerKick))
+            .unwrap();
+        assert!(e.core.get_game(false).stopped);
+        e.call(interruption).unwrap();
+        let effects = step(&mut e, &s, 0.6);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ball(_)))
+        );
+        if interruption == Call::FinishHalf {
+            e.call(Call::SecondHalf).unwrap();
+            assert!(step(&mut e, &s, 0.01).contains(&Effect::SwitchEnds));
+            for robot in &mut s.robots {
+                robot.position[0] = -robot.position[0];
+            }
+        } else {
+            e.call(Call::Kickoff).unwrap();
+        }
+        playing(&mut e, &s);
+    }
+}
+
+fn player(s: &mut Snapshot, side: Side) -> &mut Robot {
+    s.robots
+        .iter_mut()
+        .find(|r| r.id == id(team(side), 1))
+        .unwrap()
+}
+
+fn assert_penalties(e: &Engine, s: &Snapshot, defender: Side, expected: Penalty) {
+    for robot in &s.robots {
+        let game = e.core.get_game(false);
+        let penalty = game.teams[side(robot.id.team)][PlayerNumber::new(robot.id.number)].penalty;
+        assert_eq!(
+            penalty,
+            if robot.id == id(team(defender), 1) {
+                expected
+            } else {
+                Penalty::NoPenalty
+            },
+            "{:?} {:?} {:?}",
+            game.phase,
+            game.set_play,
+            robot.id
+        );
+    }
+}
+
+#[test]
+fn kickoff_defender_can_follow_a_valid_kick_but_cannot_encroach_before_it() {
+    for second_half in [false, true] {
+        for kicker in [Side::Home, Side::Away] {
+            for kicked in [false, true] {
+                let (mut e, mut s) = playing_half(second_half);
+                if e.core.get_game(false).kicking_side != Some(kicker) {
+                    e.call(Call::BallFree).unwrap();
+                    e.call(Call::Goal(team(-kicker))).unwrap();
+                    playing(&mut e, &s);
+                }
+                assert_eq!(e.core.get_game(false).kicking_side, Some(kicker));
+                if kicked {
+                    touch(&mut e, &mut s, id(team(kicker), 1));
+                    move_ball(&mut s, [0.2, 0.0, 0.11]);
+                }
+                // The defender enters the circle on the first frame of clear movement.
+                let defender = player(&mut s, -kicker);
+                defender.position = [defender.position[0].signum() * 0.6, 0.0, 0.65];
+                step(&mut e, &s, 0.01);
+                assert_penalties(
+                    &e,
+                    &s,
+                    -kicker,
+                    if kicked {
+                        Penalty::NoPenalty
+                    } else {
+                        Penalty::IllegalPositioning
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn restart_defenders_can_retreat_or_challenge_after_the_kick() {
+    for second_half in [false, true] {
+        for kicker in [Side::Home, Side::Away] {
+            for kind in [SetPlay::CornerKick, SetPlay::GoalKick, SetPlay::ThrowIn] {
+                for manual in [false, true] {
+                    check_restart(second_half, kicker, kind, manual);
+                }
+            }
+        }
+    }
+}
+
+fn check_restart(second_half: bool, kicker: Side, kind: SetPlay, manual: bool) {
+    enum Scenario {
+        Retreat,
+        BallPlayed,
+        LateChallenge,
+        Encroachment,
+    }
+    for scenario in [
+        Scenario::Retreat,
+        Scenario::BallPlayed,
+        Scenario::LateChallenge,
+        Scenario::Encroachment,
+    ] {
+        let (mut e, mut s) = playing_half(second_half);
+        e.call(Call::BallFree).unwrap();
+        if manual {
+            e.call(Call::Restart(team(kicker), kind)).unwrap();
+        } else {
+            touch(&mut e, &mut s, id(team(-kicker), 1));
+            let own = player(&mut s, kicker).position[0].signum();
+            let exit = match kind {
+                SetPlay::CornerKick => [-own * 5.0, own * 2.0, 0.11],
+                SetPlay::GoalKick => [own * 5.0, own * 2.0, 0.11],
+                SetPlay::ThrowIn => [0.0, own * 3.5, 0.11],
+                _ => unreachable!(),
+            };
+            move_ball(&mut s, exit);
+        }
+        let effects = step(&mut e, &s, 0.01);
+        let game = e.core.get_game(false);
+        assert_eq!(game.set_play, kind);
+        assert_eq!(game.kicking_side, Some(kicker));
+        assert!(game.stopped);
+        let [x, y] = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Ball(p) => Some(*p),
+                _ => None,
+            })
+            .unwrap();
+        // The ball has not been placed yet, even after the resume deadline.
+        step(&mut e, &s, 1.1);
+        assert!(e.core.get_game(false).stopped);
+        move_ball(&mut s, [x, y, 0.11]);
+        e.ball_placed(0);
+        let close = [x, y - y.signum() * 0.6, 0.65];
+        player(&mut s, -kicker).position = close;
+        step(&mut e, &s, 0.01);
+        assert!(!e.core.get_game(false).stopped);
+        step(&mut e, &s, 1.0);
+        assert_penalties(&e, &s, -kicker, Penalty::NoPenalty);
+        if matches!(scenario, Scenario::Retreat | Scenario::LateChallenge) {
+            player(&mut s, -kicker).position = [1.5, 0.0, 0.65];
+        }
+        let expected = match scenario {
+            Scenario::Retreat => Penalty::NoPenalty,
+            Scenario::BallPlayed | Scenario::LateChallenge => {
+                if matches!(scenario, Scenario::LateChallenge) {
+                    // Challenge on the first frame of movement, well past the retreat deadline.
+                    step(&mut e, &s, 10.0);
+                    assert_eq!(e.core.get_game(false).set_play, kind);
+                }
+                touch(&mut e, &mut s, id(team(kicker), 1));
+                player(&mut s, -kicker).position = close;
+                move_ball(&mut s, [x, y - y.signum() * 0.2, 0.11]);
+                step(&mut e, &s, 0.01);
+                assert_eq!(e.core.get_game(false).set_play, SetPlay::NoSetPlay);
+                Penalty::NoPenalty
+            }
+            Scenario::Encroachment => Penalty::IllegalPositioning,
+        };
+        step(&mut e, &s, 9.1);
+        assert_penalties(&e, &s, -kicker, expected);
+    }
+}
+
+#[test]
+fn control_packets_follow_each_lineup_across_halftime_and_additions() {
+    use hsl_network_messages::{GameControllerStateMessage, Half, Penalty as WirePenalty};
+    let competition = Competition {
+        division: super::Division::Middle,
+        advanced: false,
+    };
+    let check = |engine: &Engine, home: u8, away: u8, half: Half| {
+        let packet = engine.control_packet(0);
+        // HSL v20 playersPerTeam is the shared capacity, not either side's roster.
+        assert_eq!(packet[6], home.max(away).min(3));
+        let state = GameControllerStateMessage::try_from(packet.as_ref()).unwrap();
+        assert_eq!(state.half, half);
+        for (team, count) in [(state.hulks_team, home), (state.opponent_team, away)] {
+            assert_eq!(team.goal_keeper_player_number.is_some(), count > 0);
+            for (index, player) in team.players.iter().enumerate() {
+                assert_eq!(
+                    matches!(player.penalty, Some(WirePenalty::Substitute { .. })),
+                    index >= usize::from(count.min(3))
+                );
+            }
+        }
+    };
+    for [home, away] in [[2, 3], [3, 2], [4, 0]] {
+        let mut engine = Engine::new(competition, test_field(), [home, away]).unwrap();
+        check(&engine, home, away, Half::First);
+        playing(&mut engine, &fixture().1);
+        engine.call(Call::FinishHalf).unwrap();
+        engine.call(Call::SecondHalf).unwrap();
+        check(&engine, home, away, Half::Second);
+        engine.add_player(id(TeamId::Opponents, away + 1));
+        check(&engine, home, away + 1, Half::Second);
+    }
+}
