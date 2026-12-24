@@ -583,6 +583,463 @@ fn timeout_and_global_stuck_use_the_core_restart_lifecycle() {
 }
 
 #[test]
+#[ignore = "requires MuJoCo, motion models and ONNX Runtime"]
+fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
+    use crate::{bevy_mujoco::SimulationMode, simulation::PhysicsWorker, team::Team};
+    use coordinate_systems::{Field, Ground};
+    use linear_algebra::Isometry2;
+    use std::{thread, time::Instant};
+    use types::primary_state::PrimaryState;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let router = runtime
+        .block_on(crate::robotics::test_router().build())
+        .unwrap();
+    let endpoint =
+        runtime.block_on(async { router.session().info().locators().await[0].to_string() });
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let parameters = root.join("../../etc/parameters");
+    let config = crate::Configuration {
+        referee: RefereeMode::Automatic,
+        competition: Competition::default(),
+        field: crate::FieldConfiguration::load(&parameters, "hsl_small").unwrap(),
+        parameter_root: parameters,
+        model_directory: root.join("../../etc/neural_networks"),
+        router: Some(endpoint),
+        location: "hsl_small".into(),
+        robot_count: 2,
+        opponent_count: 2,
+        mcap_enabled: Some(true),
+        profile: std::env::var("SIMULATOR_TEST_PROFILE")
+            .ok()
+            .map(|s| serde_json::from_value(serde_json::Value::String(s)).unwrap())
+            .unwrap_or(crate::Profile::Localization),
+    };
+    let real_localization = config.profile.localization();
+    let team = runtime
+        .block_on(Team::new(runtime.handle().clone(), config))
+        .unwrap();
+    {
+        let mut e = team.referee().unwrap().engine.lock().unwrap();
+        // Keep protocol delay real; shorten only fixture setup and penalty duration.
+        e.core.params.competition.set_plays[SetPlay::KickOff].ready_duration =
+            Duration::from_secs(2);
+        e.core.params.competition.penalties[Penalty::PickedUp].duration = Duration::from_secs(2);
+        e.core.params.game.teams[Side::Home].goalkeeper_color =
+            game_controller_core::types::Color::Yellow;
+        e.core.params.game.teams[Side::Away].goalkeeper_color =
+            game_controller_core::types::Color::Green;
+        for side in [Side::Home, Side::Away] {
+            e.core.apply(
+                game_controller_core::action::VAction::SelectGoalkeeper(
+                    game_controller_core::actions::SelectGoalkeeper {
+                        side,
+                        player: PlayerNumber::new(2),
+                    },
+                ),
+                game_controller_core::types::ActionSource::Network,
+            );
+        }
+    }
+    let (app, physics) = crate::headless::scene(&team, true);
+    let members = team.members();
+    let all_in = |state| {
+        members
+            .iter()
+            .all(|member| member.io.primary.get_latest().is_some_and(|p| *p == state))
+    };
+    assert!(all_in(PrimaryState::Initial));
+    let mut worker = PhysicsWorker::start_team(physics.clone(), team.clone());
+    let raw = runtime.block_on(async {
+        let mut caches = Vec::new();
+        for member in &members {
+            caches.push(
+                member
+                    .io
+                    .node()
+                    .subscriber::<Option<types::game_controller_state::GameControllerState>>(
+                        "game_controller_state",
+                    )
+                    .cache(1)
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+        }
+        caches
+    });
+    let poses = runtime.block_on(async {
+        let mut caches = Vec::new();
+        for m in &members {
+            let pose = m
+                .io
+                .node()
+                .subscriber::<types::localization::LocalizationEstimate>("localization/estimate")
+                .cache(1)
+                .build()
+                .await
+                .unwrap();
+            let truth =
+                m.io.node()
+                    .subscriber::<Isometry2<Ground, Field>>("ground_truth/ground_to_field")
+                    .cache(1)
+                    .build()
+                    .await
+                    .unwrap();
+            let ground = m
+                .io
+                .node()
+                .subscriber::<Option<linear_algebra::Isometry3<coordinate_systems::Robot, Ground>>>(
+                    "robot_to_ground",
+                )
+                .cache(128)
+                .build()
+                .await
+                .unwrap();
+            caches.push((pose, truth, ground));
+        }
+        caches
+    });
+    let wait = |label: &str, worker: &mut PhysicsWorker, predicate: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !predicate() {
+            assert!(worker.poll().is_none(), "worker failed");
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{label}: condition timeout; primary states: {:?}",
+                members
+                    .iter()
+                    .map(|m| (m.id, m.io.primary.get_latest()))
+                    .collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(
+        "Ready before starting the match clock",
+        &mut worker,
+        &mut || all_in(PrimaryState::Ready),
+    );
+    let referee = team.referee().unwrap();
+    let selected = members[0].entity.unwrap();
+    let changes = runtime
+        .block_on(
+            members[0]
+                .io
+                .node()
+                .subscriber::<PrimaryState>("primary_state")
+                .build(),
+        )
+        .unwrap();
+    let epochs = || {
+        let world = physics.lock();
+        members
+            .iter()
+            .map(|m| world.object_epoch(m.entity.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let before = epochs();
+    worker.reset_robot(members[0].id);
+    wait("reset while paused", &mut worker, &mut || {
+        members[0]
+            .io
+            .primary
+            .get_latest()
+            .is_some_and(|p| *p == PrimaryState::Damping)
+    });
+    let after = epochs();
+    assert!(after[0] > before[0]);
+    assert_eq!(after[1..], before[1..]);
+    assert_eq!(
+        referee.engine.lock().unwrap().core.get_time(),
+        Duration::ZERO
+    );
+    // Exercise real UDP delays, penalty expiry and halftime under accelerated playback.
+    worker.set_speed(crate::simulation::Speed::Double);
+    physics.lock().mode = SimulationMode::Running;
+    runtime.block_on(async {
+        for expected in [
+            PrimaryState::Damping,
+            PrimaryState::Prepare,
+            PrimaryState::Initial,
+            PrimaryState::Ready,
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while changes.recv().await.unwrap() != expected {}
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "missing {expected:?} after reset, primary {:?}, error {:?}",
+                    members[0].io.primary.get_latest(),
+                    worker.poll()
+                )
+            });
+        }
+    });
+    drop(changes);
+    let pose = physics.lock().object_pose(selected).unwrap();
+    assert!(
+        pose.translation.y > 0.4 && (pose.rotation * bevy::prelude::Vec3::Y).y > 0.8,
+        "fell during reset: {pose:?}"
+    );
+    eprintln!("started physics at 2x");
+    wait("start", &mut worker, &mut || {
+        referee.engine.lock().unwrap().core.get_game(false).state == State::Playing
+    });
+    {
+        let e = team.referee().unwrap().engine.lock().unwrap();
+        assert_eq!(e.core.get_game(true).state, State::Set);
+    }
+    eprintln!("reached Playing");
+    wait("returns", &mut worker, &mut || {
+        team.referee().unwrap().engine.lock().unwrap().returns.len() == 4
+    });
+    eprintln!("received all returns");
+    wait("raw Playing", &mut worker, &mut || {
+        raw.iter().all(|cache| {
+            cache.get_latest().is_some_and(|v| {
+                v.as_ref()
+                    .as_ref()
+                    .is_some_and(|g| g.game_state == hsl_network_messages::GameState::Playing)
+            })
+        })
+    });
+    eprintln!("raw Playing received");
+    wait("received jersey assignments", &mut worker, &mut || {
+        members.iter().all(|member| {
+            use hsl_network_messages::TeamColor;
+            let expected = match (member.id.team, member.id.number) {
+                (crate::TeamId::Hulks, 2) => TeamColor::Yellow,
+                (crate::TeamId::Hulks, _) => TeamColor::Blue,
+                (crate::TeamId::Opponents, 2) => TeamColor::Green,
+                (crate::TeamId::Opponents, _) => TeamColor::Red,
+            };
+            member
+                .io
+                .jersey_color(member.id.number)
+                .is_some_and(|actual| {
+                    std::mem::discriminant(&actual) == std::mem::discriminant(&expected)
+                })
+        })
+    });
+    {
+        let mut e = referee.engine.lock().unwrap();
+        e.enabled = false;
+        // Clear any positioning penalties before the targeted handler check.
+        for member in &members {
+            let _ = e.call(Call::Release(member.id));
+        }
+    }
+    thread::sleep(Duration::from_millis(100));
+    let before = epochs();
+    referee
+        .engine
+        .lock()
+        .unwrap()
+        .call(Call::Penalize(
+            id(crate::TeamId::Hulks, 1),
+            PenaltyCall::RequestForPickUp,
+        ))
+        .unwrap();
+    wait("sideline", &mut worker, &mut || {
+        physics
+            .lock()
+            .object_pose(selected)
+            .unwrap()
+            .translation
+            .z
+            .abs()
+            > 3.3
+    });
+    assert!(physics.lock().object_pose(selected).unwrap().translation.x < 0.0);
+    assert_eq!(epochs()[1..], before[1..]);
+    physics.lock().mode = SimulationMode::Paused;
+    thread::sleep(Duration::from_millis(50));
+    let frozen = referee.engine.lock().unwrap().core.get_time();
+    let robot_time = team.now();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(referee.engine.lock().unwrap().core.get_time(), frozen);
+    assert_eq!(team.now(), robot_time);
+    physics.lock().mode = SimulationMode::Running;
+    wait("release", &mut worker, &mut || {
+        referee.engine.lock().unwrap().core.get_game(false).teams[Side::Home][PlayerNumber::new(1)]
+            .penalty
+            == Penalty::NoPenalty
+    });
+    assert!(
+        physics
+            .lock()
+            .object_pose(selected)
+            .unwrap()
+            .translation
+            .z
+            .abs()
+            > 2.8,
+        "robot must re-enter under its own control"
+    );
+    {
+        let mut e = referee.engine.lock().unwrap();
+        e.core.params.competition.set_plays[SetPlay::KickOff].ready_duration =
+            Duration::from_secs(45);
+        e.call(Call::FinishHalf).unwrap();
+    }
+    wait("Finished before changing halves", &mut worker, &mut || {
+        all_in(PrimaryState::Finished)
+    });
+    let first_epochs: Vec<_> = poses
+        .iter()
+        .map(|(pose, _, _)| pose.get_latest().unwrap().epoch)
+        .collect();
+    {
+        let mut e = referee.engine.lock().unwrap();
+        e.call(Call::SecondHalf).unwrap();
+        e.enabled = true;
+    }
+    // Primary state and filtered game state arrive on independent subscriptions.
+    // Wait for both before comparing field-relative poses from the new half.
+    wait(
+        "second-half Ready and swapped sides without Stop/Resume",
+        &mut worker,
+        &mut || {
+            members.iter().all(|m| {
+                m.io.primary
+                    .get_latest()
+                    .is_some_and(|p| *p == types::primary_state::PrimaryState::Ready)
+                    && m.io.away() == (m.id.team == crate::TeamId::Hulks)
+            })
+        },
+    );
+    let second_half = team.now();
+    wait(
+        "second-half pose agrees with the new field frame",
+        &mut worker,
+        &mut || {
+            poses.iter().all(|(pose, truth, ground)| {
+                let Some(estimate) = pose.get_latest().filter(|v| v.time > second_half) else {
+                    return false;
+                };
+                let (Some(field), Some(ground), Some(truth)) = (
+                    estimate.robot_to_field,
+                    types::localization::robot_to_ground_at(ground, estimate.time),
+                    truth.get_latest(),
+                ) else {
+                    return false;
+                };
+                let pose = types::localization::project_ground_to_field(field.pose, ground);
+                let error = truth.inner.inverse() * pose.inner;
+                error.translation.vector.norm() < 0.25 && error.rotation.angle().abs() < 0.15
+            })
+        },
+    );
+    if real_localization {
+        for ((pose, _, _), epoch) in poses.iter().zip(first_epochs) {
+            assert_eq!(
+                pose.get_latest().unwrap().epoch,
+                epoch + 1,
+                "expected one localization reset at halftime"
+            );
+        }
+    }
+    // Change speed on the live four-robot stack, including while paused.
+    // Every clock must measure the same simulated interval, regardless of wall pacing.
+    let mut rates = Vec::new();
+    for speed in crate::simulation::Speed::ALL {
+        physics.lock().mode = SimulationMode::Paused;
+        thread::sleep(Duration::from_millis(50));
+        let before = (
+            physics.lock().data().time(),
+            team.now(),
+            referee.engine.lock().unwrap().core.get_time(),
+        );
+        worker.set_speed(speed);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(physics.lock().data().time(), before.0);
+        assert_eq!(team.now(), before.1);
+        assert_eq!(referee.engine.lock().unwrap().core.get_time(), before.2);
+        let wall = Instant::now();
+        physics.lock().mode = SimulationMode::Running;
+        thread::sleep(Duration::from_millis(750));
+        physics.lock().mode = SimulationMode::Paused;
+        let elapsed = wall.elapsed().as_secs_f64();
+        thread::sleep(Duration::from_millis(50));
+        let physical = physics.lock().data().time() - before.0;
+        let robotics = team.now().duration_since(before.1).as_secs_f64();
+        let controller = (referee.engine.lock().unwrap().core.get_time() - before.2).as_secs_f64();
+        assert!((physical - robotics).abs() < 0.003);
+        assert!((controller - robotics).abs() < 0.003);
+        for member in &members {
+            assert_eq!(member.io.now(), team.now());
+        }
+        let rate = physical / elapsed;
+        assert!(
+            rate > 0.05 && rate < speed.factor() * 1.1,
+            "{}: achieved {rate}",
+            speed.label()
+        );
+        assert!(worker.poll().is_none());
+        eprintln!(
+            "speed {}: {rate:.2}x actual; physics, robotics and controller agree",
+            speed.label()
+        );
+        rates.push(rate);
+    }
+    assert!(
+        rates[4] > rates[0] * 2.0,
+        "fast playback must outperform slow playback: {rates:?}"
+    );
+    let recordings: Vec<_> = members
+        .iter()
+        .map(|member| member.io.recording_status().unwrap().0.to_owned())
+        .collect();
+    drop(poses);
+    drop(worker);
+    drop(raw);
+    drop(members);
+    drop(team);
+    drop(app);
+    let recording_errors = crate::finish_recordings();
+    assert!(
+        recording_errors.is_empty(),
+        "Recording finalization failed: {recording_errors:?}"
+    );
+    for path in recordings {
+        let status: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join("finished.json")).unwrap()).unwrap();
+        assert_eq!(status["dropped_samples"], 0, "{path:?}: {status}");
+        let bytes = std::fs::read(path.join("recording.mcap")).unwrap();
+        let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+        let topics: std::collections::BTreeSet<_> = summary
+            .channels
+            .values()
+            .map(|channel| channel.topic.as_str())
+            .collect();
+        for required in [
+            "inputs/low_state",
+            "behavior/motion_command",
+            "filtered_game_controller_state",
+        ] {
+            assert!(
+                topics.contains(required),
+                "{path:?} missing {required}: {topics:?}"
+            );
+        }
+        assert!(
+            topics
+                .iter()
+                .any(|topic| topic.starts_with("ground_truth/"))
+        );
+        eprintln!(
+            "{}: {} topics, {} samples, {:.1} MiB",
+            path.display(),
+            topics.len(),
+            summary.stats.as_ref().unwrap().message_count,
+            bytes.len() as f64 / 1048576.0
+        );
+    }
+    router.shutdown().unwrap();
+}
+
+#[test]
 fn goal_area_excess_uses_entry_order_and_set_border_distance() {
     for in_set in [false, true] {
         let (mut e, mut s) = fixture();
