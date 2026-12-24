@@ -24,6 +24,7 @@ pub enum RefereeMode {
 /// HSL division; field size is chosen separately because divisions share fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub enum Division {
     Small,
     Middle,
@@ -40,6 +41,7 @@ impl Division {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub struct Competition {
     /// HSL division for the automatic referee.
     #[arg(long, value_enum, default_value_t = Self::default().division)]

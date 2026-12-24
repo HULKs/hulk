@@ -333,6 +333,11 @@ impl Team {
 }
 /// A team keeps its wire identity separate from its readable transport namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(serde::Deserialize, schemars::JsonSchema),
+    serde(rename_all = "snake_case")
+)]
 pub enum TeamId {
     #[default]
     Hulks,
@@ -357,6 +362,7 @@ impl TeamId {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "mcp", derive(serde::Deserialize, schemars::JsonSchema))]
 pub struct RobotId {
     pub team: TeamId,
     pub number: u8,

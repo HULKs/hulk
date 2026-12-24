@@ -1,0 +1,4 @@
+#!/usr/bin/env -S bash -e
+root="$(dirname "$(readlink -f "$0")")"
+export MUJOCO_DOWNLOAD_DIR="${MUJOCO_DOWNLOAD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mujoco-rs}"
+exec cargo run --locked --manifest-path="$root/tools/simulator/Cargo.toml" --features mcp --bin simulator-mcp -- --repository-root "$root" "$@"

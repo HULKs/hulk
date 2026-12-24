@@ -183,8 +183,8 @@ impl SharedPhysics {
             Ok(())
         });
     }
-    /// Flush edits in tests without a physics worker.
-    #[cfg(test)]
+    /// Apply pending scene edits before a synchronous headless read.
+    #[cfg(any(test, feature = "mcp"))]
     pub(crate) fn finish_edits(&self) -> Result<(), String> {
         let mut world = self.lock();
         self.apply_edits(&mut world);
