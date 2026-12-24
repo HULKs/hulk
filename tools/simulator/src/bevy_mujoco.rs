@@ -371,9 +371,16 @@ impl MujocoWorld {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mcp"))]
     pub fn object_pose(&self, entity: Entity) -> Option<Transform> {
         let binding = self.objects.get(&entity)?;
+        // Integration updates free joints immediately. The corresponding body
+        // transforms are only recomputed at the start of the next tick.
+        if let PoseTarget::FreeJoint(name) = &binding.pose_target {
+            let joint = self.data.joint(name)?;
+            let q = joint.view(&self.data).qpos;
+            return Some(from_mujoco([q[0], q[1], q[2]], [q[3], q[4], q[5], q[6]]));
+        }
         self.body_pose(&binding.root_body)
     }
 
@@ -421,7 +428,7 @@ impl MujocoWorld {
             .reduce(f64::min)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mcp"))]
     fn body_pose(&self, name: &str) -> Option<Transform> {
         let data = &self.data;
         let body = data.body(name)?.view(data);
@@ -740,6 +747,18 @@ mod tests {
         world.recompile().unwrap();
         world.data_mut().qpos_mut()[2] = BALL_RADIUS;
         world
+    }
+
+    #[test]
+    fn object_pose_includes_the_last_integrated_tick() {
+        let mut world = ball_on_pitch();
+        world.data_mut().qvel_mut()[0] = 1.0;
+        world.prepare_step(|_| Ok(())).unwrap();
+        world.integrate();
+        let x = world.data().qpos()[0] as f32;
+        assert!(x > 0.0);
+        let pose = world.object_pose(Entity::PLACEHOLDER).unwrap();
+        assert_eq!(pose.translation.x, x);
     }
 
     #[test]

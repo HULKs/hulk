@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 homepage.workspace = true
+default-run = "simulator"
+
+[features]
+mcp = ["dep:rmcp", "dep:schemars", "tokio/process", "tokio/io-std"]
+
+[[bin]]
+name = "simulator-mcp"
+path = "src/bin/simulator_mcp.rs"
+required-features = ["mcp"]
 
 [dependencies]
 ball_filter = { workspace = true }
@@ -73,12 +82,14 @@ rand = { workspace = true }
 rand_distr = { workspace = true }
 rayon = "1.11"
 repository = { workspace = true }
+rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io"], optional = true }
 ros-z = { workspace = true }
 ros-z-protocol = { workspace = true }
 ros-z-streams = { workspace = true }
 ros2 = { workspace = true }
 rule_obstacle_composer = { workspace = true }
 safe_pose_checker = { workspace = true }
+schemars = { version = "1", optional = true }
 search_suggestor = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

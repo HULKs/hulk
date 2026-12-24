@@ -103,7 +103,7 @@ fn release(io: &Robotics, button: i32, long: bool) -> Result<()> {
     }
     Ok(())
 }
-fn press(io: &Robotics, button: i32, long: bool) -> Result<()> {
+pub(crate) fn press(io: &Robotics, button: i32, long: bool) -> Result<()> {
     io.button_event(button, ButtonEventType::PressDown)?;
     if long {
         io.button_event(button, ButtonEventType::LongPressStart)?;

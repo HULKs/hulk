@@ -18,6 +18,8 @@ mod demand;
 mod field;
 mod headless;
 mod hud;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub use headless::run_headless;
 mod network;
 mod team;

@@ -649,9 +649,15 @@ fn finish_publications(
     Ok(())
 }
 
+enum PhysicsCommand {
+    Reset(crate::RobotId),
+    #[cfg(feature = "mcp")]
+    Synchronize(crossbeam_channel::Sender<()>),
+}
+
 pub struct PhysicsWorker {
     playback: Arc<Playback>,
-    reset: crossbeam_channel::Sender<crate::RobotId>,
+    commands: crossbeam_channel::Sender<PhysicsCommand>,
     stop: Arc<AtomicBool>,
     failure: Option<String>,
     ready: Arc<AtomicBool>,
@@ -665,7 +671,7 @@ impl PhysicsWorker {
         let initialized = ready.clone();
         let playback = Arc::new(Playback::default());
         let pacing_settings = playback.clone();
-        let (reset, requests) = crossbeam_channel::unbounded();
+        let (commands, requests) = crossbeam_channel::unbounded();
         let run = move || {
             let cameras = rayon::ThreadPoolBuilder::new()
                 .num_threads(4)
@@ -707,11 +713,19 @@ impl PhysicsWorker {
                         pacing.deadline = None;
                         started = Instant::now();
                     }
-                    for id in requests.try_iter() {
-                        if let Some(member) = members.iter().find(|m| m.id == id)
-                            && let Some(state) = states.get_mut(&id)
-                        {
-                            state.reset(&mut world, member, &team)?;
+                    for request in requests.try_iter() {
+                        match request {
+                            PhysicsCommand::Reset(id) => {
+                                if let Some(member) = members.iter().find(|m| m.id == id)
+                                    && let Some(state) = states.get_mut(&id)
+                                {
+                                    state.reset(&mut world, member, &team)?;
+                                }
+                            }
+                            #[cfg(feature = "mcp")]
+                            PhysicsCommand::Synchronize(done) => {
+                                let _ = done.send(());
+                            }
                         }
                     }
                     period = Duration::from_secs_f64(world.data().model_opt().timestep);
@@ -813,7 +827,7 @@ impl PhysicsWorker {
             .expect("failed to start physics worker");
         Self {
             playback,
-            reset,
+            commands,
             stop,
             ready,
             failure: None,
@@ -823,7 +837,18 @@ impl PhysicsWorker {
 
     pub(crate) fn reset_robot(&self, id: crate::RobotId) {
         // A disconnected worker reports the underlying failure through poll().
-        let _ = self.reset.send(id);
+        let _ = self.commands.send(PhysicsCommand::Reset(id));
+    }
+
+    /// Wait for rebinds and reset commands before acknowledging a paused scene edit.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn synchronize(&self) -> color_eyre::Result<()> {
+        let (done, reply) = crossbeam_channel::bounded(1);
+        self.commands
+            .send(PhysicsCommand::Synchronize(done))
+            .map_err(|_| color_eyre::eyre::eyre!("Physics worker stopped"))?;
+        reply.recv_timeout(Duration::from_secs(5))?;
+        Ok(())
     }
 
     pub(crate) fn speed(&self) -> Speed {

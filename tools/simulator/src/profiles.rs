@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 /// Groups of estimators run by each robot. The simulator supplies the remaining values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub enum Profile {
     /// Use exact ball, obstacle, body and field position estimates.
     #[default]

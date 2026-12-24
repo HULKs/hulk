@@ -10,6 +10,7 @@ use types::field_dimensions::FieldDimensions;
 /// Ball choice for a match, independent of the field; divisions share field sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub enum BallSize {
     /// The location's `field_dimensions.ball_radius`.
     #[default]

@@ -9,6 +9,11 @@ use game_controller_core::{
 
 /// One operator call. Each maps to a single core action; the engine adds physical handling.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(serde::Deserialize, schemars::JsonSchema),
+    serde(rename_all = "snake_case")
+)]
 pub(crate) enum Call {
     StopPlay,
     ResumePlay,
@@ -24,9 +29,16 @@ pub(crate) enum Call {
     RefereeTimeout,
     AddMinute,
     Goal(TeamId),
-    Restart(TeamId, SetPlay),
+    /// The restart is throwIn, cornerKick, goalKick, directFreeKick, indirectFreeKick or penaltyKick.
+    Restart(
+        TeamId,
+        #[cfg_attr(feature = "mcp", schemars(with = "String"))] SetPlay,
+    ),
     Timeout(TeamId),
-    Penalize(RobotId, PenaltyCall),
+    Penalize(
+        RobotId,
+        #[cfg_attr(feature = "mcp", schemars(with = "String"))] PenaltyCall,
+    ),
     /// Release a penalty before its timer expires.
     Release(RobotId),
 }
