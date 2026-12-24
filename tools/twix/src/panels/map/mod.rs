@@ -85,11 +85,24 @@ enum PlotType {
     Ground,
 }
 
+impl PlotType {
+    fn ground_transform(
+        self,
+        pose: Option<Isometry2<Ground, Field>>,
+    ) -> Option<Isometry2<Ground, Field>> {
+        // Only a robot-centred view can draw Ground layers without localization.
+        match self {
+            Self::Field => pose,
+            Self::Ground => Some(pose.unwrap_or_default()),
+        }
+    }
+}
+
 trait GenericLayer {
     fn generic_paint(
         &mut self,
         painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
+        ground_to_field: Option<Isometry2<Ground, Field>>,
         field_dimensions: &FieldDimensions,
     );
 }
@@ -98,7 +111,7 @@ impl<T: Layer<Field>> GenericLayer for EnabledLayer<T, Field> {
     fn generic_paint(
         &mut self,
         painter: &TwixPainter<Field>,
-        _ground_to_field: Isometry2<Ground, Field>,
+        _ground_to_field: Option<Isometry2<Ground, Field>>,
         field_dimensions: &FieldDimensions,
     ) {
         self.paint_or_disable(painter, field_dimensions)
@@ -109,9 +122,12 @@ impl<T: Layer<Ground>> GenericLayer for EnabledLayer<T, Ground> {
     fn generic_paint(
         &mut self,
         painter: &TwixPainter<Field>,
-        ground_to_field: Isometry2<Ground, Field>,
+        ground_to_field: Option<Isometry2<Ground, Field>>,
         field_dimensions: &FieldDimensions,
     ) {
+        let Some(ground_to_field) = ground_to_field else {
+            return;
+        };
         self.paint_or_disable(
             &painter.transform_painter(ground_to_field.inverse()),
             field_dimensions,
@@ -260,7 +276,9 @@ impl Panel for MapPanel {
             }
         };
 
-        let ground_to_field = self.ground_to_field.latest().unwrap_or_default();
+        let ground_to_field = self
+            .current_plot_type
+            .ground_transform(self.ground_to_field.latest());
         let (response, mut painter) = match self.current_plot_type {
             PlotType::Field => {
                 let width = field_dimensions.width;
@@ -284,7 +302,10 @@ impl Panel for MapPanel {
                     point![1.0, -1.0],
                     Orientation::RightHanded,
                 );
-                (response, painter.transform_painter(ground_to_field))
+                (
+                    response,
+                    painter.transform_painter(ground_to_field.unwrap_or_default()),
+                )
             }
         };
         self.zoom_and_pan.apply(ui, &mut painter, &response);
@@ -315,5 +336,23 @@ impl Panel for MapPanel {
             .generic_paint(&painter, ground_to_field, &field_dimensions);
         self.voronoi_cells
             .generic_paint(&painter, ground_to_field, &field_dimensions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ground_layers_need_a_pose_only_in_field_view() {
+        let pose = Isometry2::new(vector![2.0, -1.0], 0.5);
+        assert_eq!(PlotType::Field.ground_transform(None), None);
+        assert_eq!(
+            PlotType::Ground.ground_transform(None),
+            Some(Isometry2::default())
+        );
+        for view in [PlotType::Field, PlotType::Ground] {
+            assert_eq!(view.ground_transform(Some(pose)), Some(pose));
+        }
     }
 }
