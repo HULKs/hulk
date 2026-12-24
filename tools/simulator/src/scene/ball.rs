@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// The match ball of the 2026 World Cup. The README names its author and license.
-const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/trionda.glb");
+const MODEL: &str = "trionda.glb";
 
 #[derive(Component)]
 pub struct Ball;
@@ -50,8 +50,8 @@ pub(super) struct Model {
     normals: Image,
 }
 
-pub(super) fn load_model() -> color_eyre::Result<Model> {
-    let (document, blob) = read_glb(MODEL)?;
+pub(super) fn load_model(paths: &crate::Paths) -> color_eyre::Result<Model> {
+    let (document, blob) = read_glb(&paths.asset(MODEL))?;
     let primitive = document
         .meshes()
         .flat_map(|mesh| mesh.primitives())
@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn the_ball_is_round_and_its_textures_have_every_size() {
-        let model = load_model().unwrap();
+        let model = load_model(&crate::Paths::test()).unwrap();
         let positions = model.mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
         for position in positions.as_float3().unwrap() {
             assert!((Vec3::from(*position).length() - 1.0).abs() < 0.03);

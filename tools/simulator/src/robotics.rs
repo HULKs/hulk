@@ -5,7 +5,7 @@ use std::{
 };
 
 use bevy::prelude::Resource;
-use color_eyre::Result;
+use color_eyre::{Result, eyre::Context as _};
 use ros_z::{
     parameter::NodeParameters,
     prelude::*,
@@ -30,8 +30,7 @@ use types::time_wrapper::TimeWrapper;
 pub struct Configuration {
     pub referee: crate::RefereeMode,
     pub competition: crate::Competition,
-    pub parameter_root: PathBuf,
-    pub model_directory: PathBuf,
+    pub paths: crate::Paths,
     pub router: Option<String>,
     pub location: String,
     pub robot_count: u8,
@@ -132,11 +131,13 @@ impl RobotStack {
             )?;
         }
         write_calibration(overrides.path())?;
+        let models = &configuration.paths.model_directory;
+        let models = models
+            .canonicalize()
+            .wrap_err_with(|| format!("Cannot find motion models in {}", models.display()))?;
         std::fs::write(
             overrides.path().join("motion_inference.json5"),
-            serde_json::to_vec(
-                &serde_json::json!({"neural_networks_folder": configuration.model_directory.canonicalize()?}),
-            )?,
+            serde_json::to_vec(&serde_json::json!({"neural_networks_folder": models}))?,
         )?;
         std::fs::write(
             overrides.path().join("message_receiver.json5"),
@@ -154,16 +155,12 @@ impl RobotStack {
         )?;
         let namespace = crate::robot_namespace(settings.id);
 
-        let layers = vec![
-            configuration.parameter_root.join("base"),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parameters"),
+        let mut layers = Vec::from(
             configuration
-                .parameter_root
-                .join("location")
-                .join(&configuration.location),
-            overrides.path().to_owned(),
-            overrides.path().join("live"),
-        ];
+                .paths
+                .parameter_layers(&configuration.location),
+        );
+        layers.extend([overrides.path().to_owned(), overrides.path().join("live")]);
         let builder = transport(configuration.router.as_deref())?
             .with_clock(settings.clock.clone())
             .with_namespace(&namespace)

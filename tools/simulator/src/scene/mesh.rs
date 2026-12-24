@@ -59,11 +59,11 @@ impl MeshParts {
 }
 
 /// Read a binary glTF file with its geometry.
-pub fn read_glb(path: &str) -> color_eyre::Result<(gltf::Document, Vec<u8>)> {
+pub fn read_glb(path: &std::path::Path) -> color_eyre::Result<(gltf::Document, Vec<u8>)> {
     let read = || -> color_eyre::Result<_> {
         let model = gltf::Gltf::from_slice(&std::fs::read(path)?)?;
         let blob = model.blob.wrap_err("the model has no geometry")?;
         Ok((model.document, blob))
     };
-    read().wrap_err_with(|| format!("Cannot load {path}. Check Git LFS assets."))
+    read().wrap_err_with(|| format!("Cannot load {}. Check Git LFS assets.", path.display()))
 }

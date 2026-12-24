@@ -24,9 +24,8 @@ pub(crate) struct RobotFoot;
 #[derive(Component)]
 pub(crate) struct Jersey(pub Handle<StandardMaterial>);
 
-const ROBOT_MJCF: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/k1_robot.xml");
 /// Built from tools/models, see its README.
-const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/k1.glb");
+const MODEL: &str = "k1.glb";
 /// The model's material for the torso shell, which wears the jersey.
 const SHELL: &str = "Pearl silver casing";
 
@@ -136,8 +135,8 @@ pub(super) struct Model {
     palette: [Image; 2],
 }
 
-pub(super) fn load_model() -> color_eyre::Result<Model> {
-    let (document, blob) = read_glb(MODEL)?;
+pub(super) fn load_model(paths: &crate::Paths) -> color_eyre::Result<Model> {
+    let (document, blob) = read_glb(&paths.asset(MODEL))?;
     let count = document.materials().count();
 
     // Reflections depend on roughness and metal, so each material keeps its own. One texel per
@@ -272,8 +271,8 @@ impl RobotAssets {
     }
 }
 
-pub(crate) fn mjcf_object() -> MjcfObject {
-    MjcfObject::from_shared_file(ROBOT_MJCF, "Trunk")
+pub(crate) fn mjcf_object(paths: &crate::Paths) -> MjcfObject {
+    MjcfObject::from_shared_file(paths.robot(), "Trunk")
         .with_free_joint("world_joint")
         .grounded()
 }
@@ -281,11 +280,12 @@ pub(crate) fn mjcf_object() -> MjcfObject {
 pub fn spawn(
     commands: &mut Commands,
     assets: &RobotAssets,
+    paths: &crate::Paths,
     jersey: Handle<StandardMaterial>,
     transform: Transform,
 ) -> Entity {
     let owner = commands
-        .spawn((mjcf_object(), transform, Jersey(jersey.clone())))
+        .spawn((mjcf_object(paths), transform, Jersey(jersey.clone())))
         .id();
     let bound = |body: &str| {
         (
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn ankle_rods_keep_their_length_and_stay_on_crank_and_foot() {
-        for linkage in load_model().unwrap().linkages {
+        for linkage in load_model(&crate::Paths::test()).unwrap().linkages {
             let (crank, rod) = linkage.solve(linkage.rest);
             assert!(crank.rotation.angle_between(Quat::IDENTITY) < 1e-2);
             assert!(rod.rotation.angle_between(linkage.bearing.rotation) < 1e-2);

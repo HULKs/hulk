@@ -72,6 +72,7 @@ projection = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 rayon = "1.11"
+repository = { workspace = true }
 ros-z = { workspace = true }
 ros-z-protocol = { workspace = true }
 ros-z-streams = { workspace = true }

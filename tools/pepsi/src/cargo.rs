@@ -46,6 +46,7 @@ lazy_static! {
             ("depp", "tools/depp"),
             ("pepsi", "tools/pepsi"),
             ("ros-z-cli", "crates/ros-z-cli"),
+            ("simulator", "tools/simulator"),
             ("twix", "tools/twix"),
             ("widget_gallery", "tools/widget_gallery"),
         ])

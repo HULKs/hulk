@@ -19,11 +19,11 @@ pub(crate) struct PreparedAssets {
 }
 
 impl PreparedAssets {
-    pub fn load() -> color_eyre::Result<Self> {
+    pub fn load(paths: &crate::Paths) -> color_eyre::Result<Self> {
         Ok(Self {
-            robot: super::robot::load_model()?,
-            ball: super::ball::load_model()?,
-            fans: super::crowd::Fans::load()?,
+            robot: super::robot::load_model(paths)?,
+            ball: super::ball::load_model(paths)?,
+            fans: super::crowd::Fans::load(paths)?,
             grass: super::turf::grass_texture(),
         })
     }
@@ -38,4 +38,12 @@ impl PreparedAssets {
         world.insert_resource(assets);
         world.insert_resource(self.fans);
     }
+}
+
+/// Release the match assets when returning to setup.
+pub(crate) fn clear(world: &mut World) {
+    world.remove_resource::<ObjectVisualAssets>();
+    world.remove_resource::<super::crowd::Fans>();
+    world.remove_resource::<super::stadium::Scoreboard>();
+    world.remove_resource::<super::turf::Lawn>();
 }

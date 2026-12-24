@@ -89,7 +89,8 @@ async fn failed_startup_preserves_a_previous_attempt_that_finishes_later() -> Re
     .await?;
 
     let retry = robot_directory(session.path(), &namespace)?;
-    let mut configuration = crate::setup::Settings::default().configuration(None)?;
+    let mut configuration =
+        crate::setup::Settings::default().configuration(&crate::Paths::test(), None)?;
     configuration.mcap_enabled = Some(true);
     // Trigger validation after the recorder is running, before loading any models.
     configuration.field.goal_height += 1.0;
@@ -132,14 +133,14 @@ fn retry_failed_player_addition_with_recording_enabled() -> Result<()> {
     use crate::{TeamId, setup::Settings, team::Team};
 
     let models = tempfile::tempdir()?;
-    let mut configuration = Settings::default().configuration(None)?;
-    for entry in std::fs::read_dir(&configuration.model_directory)? {
+    let mut configuration = Settings::default().configuration(&crate::Paths::test(), None)?;
+    for entry in std::fs::read_dir(&configuration.paths.model_directory)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with("K1_") {
             std::fs::copy(entry.path(), models.path().join(entry.file_name()))?;
         }
     }
-    configuration.model_directory = models.path().to_owned();
+    configuration.paths.model_directory = models.path().to_owned();
     configuration.mcap_enabled = Some(true);
     let pose = crate::team::spawn_pose(&configuration.field.dimensions, 1);
     let runtime = tokio::runtime::Runtime::new()?;

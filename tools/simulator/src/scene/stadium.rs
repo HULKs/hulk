@@ -796,7 +796,7 @@ mod tests {
     #[test]
     fn barrier_stops_robots() {
         let field = FieldDimensions::SPL_2025;
-        let (app, robot) = world(&field, robot::mjcf_object());
+        let (app, robot) = world(&field, robot::mjcf_object(&crate::Paths::test()));
         let mut world = app.world().resource::<SharedPhysics>().lock();
         let wall = pitch_half_extent(&field).y + APRON;
         let start = Transform::from_xyz(0.0, 0.6, wall - 0.8);

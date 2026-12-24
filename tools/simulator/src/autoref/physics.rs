@@ -177,7 +177,7 @@ fn substitute_leaves_the_original_touchline_slot_clear_for_a_kick_in() {
     use game_controller_core::types::SetPlay;
 
     let field = crate::setup::Settings::default()
-        .configuration(None)
+        .configuration(&crate::Paths::test(), None)
         .unwrap()
         .field;
     let competition = Competition {

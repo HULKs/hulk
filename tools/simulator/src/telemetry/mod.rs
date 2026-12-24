@@ -173,7 +173,7 @@ pub fn session(configuration: &crate::Configuration, clock: &Clock) -> Result<Pa
         serde_json::to_vec_pretty(&serde_json::json!({
             "profile": configuration.profile, "location": configuration.location,
             "initial_robot_count": configuration.robot_count, "initial_opponent_count": configuration.opponent_count,
-            "model_directory": configuration.model_directory, "simulation_start": clock.now().as_nanos(),
+            "model_directory": configuration.paths.model_directory, "simulation_start": clock.now().as_nanos(),
             "field": configuration.field, "referee": configuration.referee, "competition": configuration.competition,
             "mcap_enabled_override": configuration.mcap_enabled,
             "clock": "MCAP log_time is simulation time; publish_time preserves each publisher's clock",
