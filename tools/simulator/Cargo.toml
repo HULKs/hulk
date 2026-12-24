@@ -7,7 +7,7 @@ homepage.workspace = true
 default-run = "simulator"
 
 [features]
-mcp = ["dep:rmcp", "dep:schemars", "tokio/process", "tokio/io-std"]
+mcp = ["dep:rmcp", "dep:ros-z-debug", "dep:schemars", "tokio/process", "tokio/io-std"]
 
 [[bin]]
 name = "simulator-mcp"
@@ -84,6 +84,7 @@ rayon = "1.11"
 repository = { workspace = true }
 rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io"], optional = true }
 ros-z = { workspace = true }
+ros-z-debug = { workspace = true, optional = true }
 ros-z-protocol = { workspace = true }
 ros-z-streams = { workspace = true }
 ros2 = { workspace = true }

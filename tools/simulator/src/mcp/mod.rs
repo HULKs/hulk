@@ -1,4 +1,5 @@
-//! Local stdio server. Each match has one child process.
+//! Local stdio server. Each match has one child process, including its ROS-Z observations.
+mod inspection;
 mod scene;
 mod server;
 mod worker;
@@ -127,4 +128,18 @@ session_tools! {
         "Make one revision-checked edit while paused. Advance after resetting a robot to finish startup.";
     Input(Change<scene::Input>) -> worker::Status => "simulator_input",
         "Apply a referee call, whistle, body button or bounded controller input.";
+    Graph(inspection::Graph) -> inspection::Catalog => "rosz_graph",
+        "List robot nodes and published topics, optionally filtered by substring.";
+    Schema(inspection::Schema) -> inspection::TypeInfo => "rosz_schema",
+        "Inspect a topic schema or a node's parameter type.";
+    Observe(inspection::Topic) -> inspection::Subscription => "rosz_observe",
+        "Arm a bounded live topic subscription before advancing. Idempotent per robot and topic.";
+    Read(inspection::Read) -> inspection::Samples => "rosz_read",
+        "Read latest or a source-time window from an armed observation. Physics completion does not guarantee fresh output.";
+    Unobserve(inspection::Topic) -> inspection::Subscription => "rosz_unobserve",
+        "Release a subscription and discard its retained samples.";
+    ParameterRead(inspection::Parameter) -> inspection::ParameterValue => "rosz_parameter_read",
+        "Read effective parameters and their revision. Omit path for the full node.";
+    ParameterWrite(Change<inspection::Write>) -> inspection::Commit => "rosz_parameter_write",
+        "Set or reset a value only in this robot's temporary parameter layer.";
 }

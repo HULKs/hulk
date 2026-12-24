@@ -554,6 +554,17 @@ impl RobotStack {
             .block_on(crate::buttons::publish(&self.sdk, button, event))
     }
 
+    #[cfg(feature = "mcp")]
+    pub(crate) fn live_layer(&self) -> String {
+        self._overrides
+            .as_ref()
+            .expect("running simulator owns its overrides")
+            .path()
+            .join("live")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[cfg(any(test, feature = "mcp"))]
     pub(crate) fn node(&self) -> &Arc<Node> {
         &self._node
