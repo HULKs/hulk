@@ -19,7 +19,10 @@ mod robotics;
 mod scene;
 mod sensors;
 mod simulated_sdk;
+mod telemetry;
 pub mod transport;
 mod whistle;
 
 pub use profiles::{Estimators, Profile};
+pub use robotics::Configuration;
+pub use telemetry::finish_recordings;

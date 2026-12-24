@@ -9548,6 +9548,7 @@ dependencies = [
  "localization-3d",
  "log",
  "low_state_bridge",
+ "mcap",
  "message_filter",
  "message_handler",
  "motion",
