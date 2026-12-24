@@ -10,7 +10,7 @@ pub struct FieldPlugin;
 
 impl Plugin for FieldPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((super::net::NetPlugin,))
+        app.add_plugins((super::stadium::StadiumPlugin, super::net::NetPlugin))
             .add_systems(crate::MatchStart, spawn_goals);
     }
 }

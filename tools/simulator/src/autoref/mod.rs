@@ -1,5 +1,6 @@
 //! Adapt upstream match state and referee decisions to simulator physics and transport.
 pub(crate) mod calls;
+pub(crate) mod desk;
 mod engine;
 mod physics;
 #[cfg(test)]
@@ -149,5 +150,14 @@ impl AutoRef {
             states,
             dt,
         )
+    }
+    pub fn score(&self) -> [u8; 2] {
+        let engine = self.engine.lock().unwrap();
+        let teams = &engine.core.get_game(false).teams;
+        [Side::Home, Side::Away].map(|side| teams[side].score)
+    }
+    /// Score and clock for the LED scoreboard in the scene.
+    pub fn scoreboard(&self) -> [String; 2] {
+        desk::scoreboard(self.engine.lock().unwrap().core.get_game(false))
     }
 }
