@@ -1,6 +1,7 @@
 pub mod ball;
 pub mod command_vectors;
 mod crowd;
+pub(crate) mod display;
 pub mod field;
 pub mod goal;
 mod led;
