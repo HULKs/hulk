@@ -126,6 +126,7 @@ unsafe impl Send for SceneSpec {}
 
 pub struct MujocoWorld {
     pub mode: SimulationMode,
+    pub remaining_steps: Option<u64>,
     pub robots: Vec<Entity>,
     pub balls: Vec<Entity>,
     spec: SyncCell<SceneSpec>,
@@ -144,6 +145,7 @@ impl Default for MujocoWorld {
 
         Self {
             mode: SimulationMode::Paused,
+            remaining_steps: None,
             robots: Vec::new(),
             balls: Vec::new(),
             spec: SyncCell::new(SceneSpec(spec)),

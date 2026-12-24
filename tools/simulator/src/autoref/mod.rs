@@ -1,6 +1,7 @@
 //! Adapt upstream match state and referee decisions to simulator physics and transport.
 pub(crate) mod calls;
 mod engine;
+mod physics;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transport;
@@ -9,12 +10,13 @@ use crate::TeamId;
 pub(crate) use engine::{Ball, Engine, Robot, Snapshot};
 use game_controller_core::types::Side;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum RefereeMode {
-    #[default]
     External,
+    #[default]
     Automatic,
 }
 /// HSL division; field size is chosen separately because divisions share fields.
@@ -35,9 +37,13 @@ impl Division {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
 pub struct Competition {
+    /// HSL division for the automatic referee.
+    #[arg(long, value_enum, default_value_t = Self::default().division)]
     pub division: Division,
+    /// Use advanced rules (false selects foundation).
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = Self::default().advanced)]
     pub advanced: bool,
 }
 
@@ -97,5 +103,51 @@ pub(crate) fn team(side: Side) -> TeamId {
     match side {
         Side::Home => TeamId::Hulks,
         Side::Away => TeamId::Opponents,
+    }
+}
+
+pub(crate) struct AutoRef {
+    pub engine: Arc<Mutex<Engine>>,
+    transport: transport::Transport,
+    observer: Mutex<physics::Observer>,
+}
+impl AutoRef {
+    pub async fn new(configuration: &crate::Configuration) -> color_eyre::Result<Self> {
+        let engine = Arc::new(Mutex::new(Engine::new(
+            configuration.competition,
+            configuration.field.clone(),
+            [configuration.robot_count, configuration.opponent_count],
+        )?));
+        let transport = transport::Transport::new(engine.clone()).await?;
+        Ok(Self {
+            engine,
+            transport,
+            observer: Mutex::new(physics::Observer::default()),
+        })
+    }
+    pub fn network(&self) -> transport::Endpoints {
+        self.transport.endpoints()
+    }
+    pub fn connect(&mut self, destination: std::net::SocketAddr, clock: ros_z::time::Clock) {
+        self.transport
+            .connect(destination, self.engine.clone(), clock);
+    }
+    pub fn poll(&self) -> Option<String> {
+        self.transport.poll()
+    }
+    pub fn update(
+        &self,
+        world: &mut crate::bevy_mujoco::MujocoWorld,
+        members: &[crate::team::Member],
+        states: &mut crate::simulation::RobotStates,
+        dt: std::time::Duration,
+    ) -> Result<(), String> {
+        self.observer.lock().unwrap().update(
+            &mut self.engine.lock().unwrap(),
+            world,
+            members,
+            states,
+            dt,
+        )
     }
 }

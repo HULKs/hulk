@@ -2,6 +2,8 @@
 mod controller;
 mod demand;
 mod field;
+mod headless;
+pub use headless::run_headless;
 mod network;
 mod team;
 pub use field::{BallSize, FieldConfiguration};
@@ -20,11 +22,14 @@ mod robot_io;
 mod robotics;
 mod scene;
 mod sensors;
+pub mod setup;
 mod simulated_sdk;
+mod simulation;
 mod telemetry;
 pub mod transport;
 mod whistle;
 
 pub use profiles::{Estimators, Profile};
 pub use robotics::Configuration;
+pub use scene::Graphics;
 pub use telemetry::finish_recordings;
