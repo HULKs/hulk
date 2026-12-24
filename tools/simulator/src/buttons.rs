@@ -1,6 +1,7 @@
 //! K1 body buttons enter through the same raw transport as real hardware.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bevy_egui::egui;
 use booster::{ButtonEventMsg, ButtonEventType};
 use color_eyre::{Result, eyre::eyre};
 use ros_z::time::Time;
@@ -17,8 +18,81 @@ pub async fn publish(session: &zenoh::Session, button: i32, event: ButtonEventTy
         .map_err(|error| eyre!("{error}"))
 }
 
+// One second is the simulator's hold threshold, not a firmware timing guarantee.
+const HOLD: Duration = Duration::from_secs(1);
 pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+pub struct BodyButtons {
+    held: Option<(i32, Instant, bool)>,
+}
+impl BodyButtons {
+    pub fn cancel(&mut self, io: &Robotics) -> Result<()> {
+        if let Some((button, _, long)) = self.held.take() {
+            if long {
+                io.button_event(button, ButtonEventType::LongPressEnd)?;
+            }
+            io.button_event(button, ButtonEventType::PressUp)?;
+        }
+        Ok(())
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, io: &Robotics) -> Result<()> {
+        let mut rects = [egui::Rect::NOTHING; 3];
+        for (button, label, help) in [
+            (0, "F1", "Tap to enter Damping"),
+            (
+                1,
+                "Stand",
+                "Tap for Prepare; hold 1 second and release for Initial",
+            ),
+            (
+                2,
+                "Walk",
+                "Hold 1 second and release to enter Playing from Initial",
+            ),
+        ] {
+            let response = ui
+                .add(egui::Button::new(label).min_size(crate::theme::CARD_BUTTON))
+                .on_hover_text(help);
+            rects[button as usize] = response.rect;
+            if self.held.is_none() {
+                if response.is_pointer_button_down_on() {
+                    io.button_event(button, ButtonEventType::PressDown)?;
+                    self.held = Some((button, Instant::now(), false));
+                } else if response.clicked() {
+                    press(io, button, false)?;
+                }
+            }
+        }
+        if let Some((button, started, long)) = &mut self.held {
+            if !*long && started.elapsed() >= HOLD {
+                io.button_event(*button, ButtonEventType::LongPressStart)?;
+                io.button_event(*button, ButtonEventType::LongPressHold)?;
+                *long = true;
+            }
+            // Fills while the press counts toward the long-press threshold.
+            let rect = rects[*button as usize].shrink2(egui::vec2(3.0, 2.0));
+            let progress = (started.elapsed().as_secs_f32() / HOLD.as_secs_f32()).min(1.0);
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.bottom() - 3.0),
+                egui::pos2(rect.left() + rect.width() * progress, rect.bottom()),
+            );
+            let color = if *long {
+                crate::theme::GREEN
+            } else {
+                crate::theme::CHALK
+            };
+            ui.painter().rect_filled(bar, 1.5, color);
+            ui.ctx().request_repaint();
+            if ui.input(|input| !input.pointer.primary_down() || !input.focused) {
+                release(io, *button, *long)?;
+                self.held = None;
+            }
+        }
+        Ok(())
+    }
+}
 fn release(io: &Robotics, button: i32, long: bool) -> Result<()> {
     if long {
         io.button_event(button, ButtonEventType::LongPressEnd)?;

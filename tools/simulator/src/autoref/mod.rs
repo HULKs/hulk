@@ -8,6 +8,7 @@ mod tests;
 pub(crate) mod transport;
 
 use crate::TeamId;
+pub(crate) use calls::{name, short};
 pub(crate) use engine::{Ball, Engine, Robot, Snapshot};
 use game_controller_core::types::Side;
 use serde::{Deserialize, Serialize};
