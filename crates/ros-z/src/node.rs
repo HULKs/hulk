@@ -58,6 +58,7 @@ impl std::fmt::Debug for Node {
 }
 
 pub struct NodeBuilder {
+    pub(crate) local_schemas: Option<crate::dynamic::schema_service::LocalSchemas>,
     pub(crate) name: String,
     pub(crate) namespace: String,
     pub(crate) session: Session,
@@ -163,6 +164,9 @@ impl NodeBuilder {
                 None,
             );
             let service = SchemaService::new(schema_context).await?;
+            if let Some(local) = self.local_schemas {
+                local.retain(&service);
+            }
 
             info!("[NOD] SchemaService created (callback mode)");
 
