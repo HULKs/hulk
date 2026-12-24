@@ -264,6 +264,39 @@ pub(crate) struct SchemaRegistrar {
     schemas: Arc<RwLock<SchemaRegistry>>,
 }
 
+/// Read access to schema registries from nodes created after retention starts.
+/// Retaining the registry keeps neither the node nor its Zenoh services alive.
+#[derive(Clone, Default)]
+pub struct LocalSchemas(Arc<RwLock<Vec<SchemaRegistrar>>>);
+
+impl LocalSchemas {
+    pub(crate) fn retain(&self, service: &SchemaService) {
+        self.0
+            .write()
+            .expect("local schema list poisoned")
+            .push(service.registrar());
+    }
+
+    pub fn get(
+        &self,
+        name: &str,
+        hash: &SchemaHash,
+    ) -> Result<Option<RegisteredSchema>, DynamicError> {
+        let registries = self
+            .0
+            .read()
+            .map_err(|_| DynamicError::RegistryLockPoisoned)?;
+        for registry in registries.iter() {
+            if let Some(schema) =
+                SchemaService::lookup_registered_schema(&registry.schemas, name, hash)?
+            {
+                return Ok(Some(schema));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl SchemaRegistrar {
     pub(crate) fn register_schema(
         &self,
@@ -531,5 +564,45 @@ impl SchemaService {
                 schema: empty_schema_bundle(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod local_schema_tests {
+    use super::*;
+    use crate::context::ContextBuilder;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_schemas_are_local_to_their_context_and_outlive_the_node() {
+        let mut first = ContextBuilder::isolated_for_test().build().await.unwrap();
+        let mut second = ContextBuilder::isolated_for_test().build().await.unwrap();
+        let local = first.retain_local_schemas();
+        let other = second.retain_local_schemas();
+        let node = first.create_node("producer").build().await.unwrap();
+        let publisher = node
+            .publisher::<Option<u64>>("reading")
+            .build()
+            .await
+            .unwrap();
+        let info = Option::<u64>::type_info();
+        drop((publisher, node));
+        first.shutdown().unwrap();
+        drop(first);
+        assert!(other.get(&info.name, &info.hash).unwrap().is_none());
+        assert!(
+            local
+                .get(&info.name, &u64::type_info().hash)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            local
+                .get(&info.name, &info.hash)
+                .unwrap()
+                .unwrap()
+                .schema_hash,
+            info.hash
+        );
+        second.shutdown().unwrap();
     }
 }
