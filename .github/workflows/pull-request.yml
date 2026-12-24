@@ -30,7 +30,7 @@ jobs:
         with:
           lfs: true
       - name: Check
-        run: ./pepsi clippy --locked . -- --deny warnings
+        run: ./pepsi clippy --locked --features simulator/mcp . -- --deny warnings
 
   check-cargo-lock:
     name: Check Cargo.lock
@@ -87,9 +87,12 @@ jobs:
       # Reused runners can retain LFS pointers for files unchanged between refs.
       - name: Check out simulator test assets
         shell: sh
-        run: git lfs checkout 'tools/simulator/assets/*.glb'
+        run: git lfs checkout 'tools/simulator/assets/*.glb' 'etc/neural_networks/K1_*.onnx'
       - name: Test
         run: ./pepsi nextest
+      - name: Test simulator MCP
+        timeout-minutes: 15
+        run: cargo test --locked -p simulator --features mcp --test mcp -- --include-ignored --test-threads=1
       - name: Doctests
         run: ./pepsi test --doc
 

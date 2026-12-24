@@ -175,6 +175,10 @@ nodes, without opening a window or connecting a gamepad.
 Headless runs default to ten seconds of simulation time. The command prints
 the session directory after finalizing recordings.
 
+For programmatic control, configure an MCP client to launch [the local stdio
+server](MCP.md) with `./simulator-mcp`. It starts matches paused and supports
+exact physics steps, scene edits, live ROS-Z observations and temporary parameters.
+
 ## Parameters and recording
 
 Layers load in order from the base parameters, [simulator defaults](parameters),
