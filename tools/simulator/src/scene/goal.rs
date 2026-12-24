@@ -5,15 +5,25 @@ use bevy::{
 use mujoco_rs::prelude::{MjSpec, MjtGeomBase, SpecItem};
 use types::field_dimensions::FieldDimensions;
 
-use crate::bevy_mujoco::MjcfObject;
+use crate::{
+    bevy_mujoco::{MjcfObject, MujocoBody, from_mujoco},
+    team::Team,
+};
+
+use super::net::{Net, NetMaterial};
 
 pub(crate) const GOAL_HEIGHT: f64 = 1.6;
 /// Tubes that carry the net behind the posts.
 const TUBE_RADIUS: f64 = 0.02;
+/// Radius of the bend where a side tube turns down behind the crossbar.
+const BEND: f64 = 0.22;
 /// The net is soft: a hard shot sinks in by a few centimeters before it drops.
 const NET_THICKNESS: f64 = 0.4;
 /// Collision bit that only balls respond to, so robots never trip over an invisible panel.
 pub(crate) const NET_COLLISION: i32 = 2;
+
+#[derive(Component)]
+pub struct Goal;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GoalDimensions {
@@ -33,6 +43,25 @@ impl GoalDimensions {
     fn top_depth(self) -> f64 {
         (0.5 * self.depth).max(0.4).min(self.depth)
     }
+
+    /// Side view of the net's back from the crossbar to the ground, as distances behind the
+    /// goal line and heights. The bend is rounded.
+    pub(crate) fn profile(self) -> Vec<Vec2> {
+        let bar = Vec2::new(0.0, self.height as f32);
+        let corner = Vec2::new(self.top_depth() as f32, self.height as f32);
+        let foot = Vec2::new(self.depth as f32, TUBE_RADIUS as f32);
+        let down = (foot - corner).normalize();
+        // Distance from the corner to where the arc touches both tubes.
+        let reach = BEND as f32 * (Vec2::X.angle_to(down).abs() / 2.0).tan();
+        let mut points = vec![bar];
+        points.extend((0..=8).map(|step| {
+            let t = step as f32 / 8.0;
+            let [from, to] = [corner - Vec2::X * reach, corner + down * reach];
+            from.lerp(corner, t).lerp(corner.lerp(to, t), t)
+        }));
+        points.push(foot);
+        points
+    }
 }
 
 impl From<&FieldDimensions> for GoalDimensions {
@@ -44,6 +73,61 @@ impl From<&FieldDimensions> for GoalDimensions {
             height: GOAL_HEIGHT,
         }
     }
+}
+
+pub struct GoalAssets {
+    frame: Handle<Mesh>,
+    paint: Handle<StandardMaterial>,
+    net: Handle<NetMaterial>,
+    dimensions: GoalDimensions,
+}
+
+impl GoalAssets {
+    pub fn load(world: &mut World) -> Self {
+        let field = &world.resource::<Team>().configuration().field;
+        let mut dimensions = GoalDimensions::from(&field.dimensions);
+        dimensions.height = field.goal_height.into();
+        let frame = frame_mesh(dimensions);
+        Self {
+            frame: world.resource_mut::<Assets<Mesh>>().add(frame),
+            paint: world
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial {
+                    base_color: Color::srgb(0.90, 0.91, 0.92),
+                    perceptual_roughness: 0.42,
+                    ..default()
+                }),
+            net: world
+                .resource_mut::<Assets<NetMaterial>>()
+                .add(super::net::material()),
+            dimensions,
+        }
+    }
+}
+
+pub fn spawn(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    assets: &GoalAssets,
+    transform: Transform,
+) {
+    let net = Net::new(assets.dimensions);
+    let mut goal = commands.spawn_empty();
+    let entity = goal.id();
+    goal.insert((
+        Goal,
+        mjcf_object(assets.dimensions),
+        MujocoBody::new(entity, "goal"),
+        Mesh3d(assets.frame.clone()),
+        MeshMaterial3d(assets.paint.clone()),
+        transform,
+        Visibility::default(),
+        children![(
+            Mesh3d(meshes.add(net.mesh())),
+            MeshMaterial3d(assets.net.clone()),
+            net,
+        )],
+    ));
 }
 
 pub(crate) fn mjcf_object(dimensions: GoalDimensions) -> MjcfObject {
@@ -163,6 +247,19 @@ impl Tube {
         let DQuat { x, y, z, w } = DQuat::from_rotation_arc(DVec3::Z, along);
         (((self.from + self.to) / 2.0).to_array(), [w, x, y, z])
     }
+
+    fn mesh(&self, color: Color) -> Mesh {
+        let [radius, length] = [self.radius, self.from.distance(self.to)].map(|v| v as f32);
+        let mesh = if self.kind == MjtGeomBase::mjGEOM_CAPSULE {
+            Capsule3d::new(radius, length).mesh().build()
+        } else {
+            Cylinder::new(radius, length).mesh().build()
+        };
+        let colors = vec![color.to_linear().to_f32_array(); mesh.count_vertices()];
+        let (position, rotation) = self.pose();
+        mesh.transformed_by(from_mujoco(position, rotation))
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    }
 }
 
 /// Posts and crossbar.
@@ -198,10 +295,24 @@ fn net_frame(goal: GoalDimensions, profile: &[Vec2]) -> Vec<Tube> {
     tubes
 }
 
+/// The bright mouth of the goal with its slightly darker net frame, as one mesh.
+fn frame_mesh(goal: GoalDimensions) -> Mesh {
+    let mouth = mouth(goal).map(|tube| tube.mesh(Color::srgb(0.98, 0.98, 0.97)));
+    let profile = goal.profile();
+    let [mut frame, posts @ ..] = mouth;
+    let net_frame = net_frame(goal, &profile[..profile.len() - 1]);
+    let tubes = net_frame
+        .iter()
+        .map(|tube| tube.mesh(Color::srgb(0.70, 0.72, 0.75)));
+    for part in posts.into_iter().chain(tubes) {
+        frame.merge(&part).expect("goal parts share one layout");
+    }
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bevy_mujoco::from_mujoco;
 
     #[test]
     fn goal_primitives_use_radian_rotations() {
