@@ -13,6 +13,7 @@ pub struct ObjectVisualAssets {
 pub(crate) struct PreparedAssets {
     robot: super::robot::Model,
     ball: super::ball::Model,
+    fans: super::crowd::Fans,
 }
 
 impl PreparedAssets {
@@ -20,6 +21,7 @@ impl PreparedAssets {
         Ok(Self {
             robot: super::robot::load_model()?,
             ball: super::ball::load_model()?,
+            fans: super::crowd::Fans::load()?,
         })
     }
 
@@ -30,5 +32,6 @@ impl PreparedAssets {
             robot: RobotAssets::load(world, self.robot),
         };
         world.insert_resource(assets);
+        world.insert_resource(self.fans);
     }
 }

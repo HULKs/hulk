@@ -14,7 +14,7 @@ use color_eyre::{
 use crate::{
     Configuration,
     bevy_mujoco::{MujocoWorldPlugin, SharedPhysics, SimulationMode},
-    scene::{ball, field, goal, robot},
+    scene::{ball, field, goal, robot, stadium},
     simulation::PhysicsWorker,
     team::Team,
 };
@@ -41,6 +41,7 @@ pub(crate) fn scene(team: &Team, with_ball: bool) -> (App, SharedPhysics) {
     for pose in field::goal_transforms(&field.dimensions) {
         app.world_mut().spawn((goal::mjcf_object(dimensions), pose));
     }
+    app.world_mut().spawn(stadium::barrier(&field.dimensions));
     if with_ball {
         let member = team.selected().expect("a new team has a starting player");
         let parameters = member.io.parameters.snapshot().typed().ball.clone();

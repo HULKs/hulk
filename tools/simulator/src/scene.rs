@@ -1,14 +1,20 @@
 pub mod ball;
 pub mod command_vectors;
+mod crowd;
 pub mod field;
 pub mod goal;
+mod led;
 mod mesh;
 mod net;
 pub mod object;
 pub mod robot;
+pub mod stadium;
 pub mod visual;
 
-use bevy::prelude::*;
+use bevy::{
+    light::{DirectionalLightShadowMap, ShadowFilteringMethod},
+    prelude::*,
+};
 
 use crate::bevy_mujoco::{MujocoModelUpdateSet, MujocoPoseUpdateSet};
 
@@ -51,6 +57,41 @@ impl Default for Graphics {
     }
 }
 
+#[derive(Component)]
+enum StadiumPart {
+    Scenery,
+    ExtraFans,
+}
+
+fn apply_graphics(
+    graphics: Res<Graphics>,
+    mut shadow_map: ResMut<DirectionalLightShadowMap>,
+    mut shadow_filters: Query<&mut ShadowFilteringMethod>,
+    mut stadium: Query<(&StadiumPart, &mut Visibility)>,
+) {
+    let (size, filter) = match graphics.quality {
+        Quality::Full => (4096, ShadowFilteringMethod::Gaussian),
+        Quality::Reduced => (2048, ShadowFilteringMethod::Hardware2x2),
+    };
+    if shadow_map.size != size {
+        shadow_map.size = size;
+    }
+    for mut current in &mut shadow_filters {
+        current.set_if_neq(filter);
+    }
+    for (part, mut visibility) in &mut stadium {
+        let show = match part {
+            StadiumPart::Scenery => graphics.stadium,
+            StadiumPart::ExtraFans => graphics.stadium && graphics.quality == Quality::Full,
+        };
+        visibility.set_if_neq(if show {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+}
+
 pub struct ObjectsPlugin;
 
 impl Plugin for ObjectsPlugin {
@@ -69,9 +110,51 @@ impl Plugin for ObjectsPlugin {
             .add_systems(
                 Update,
                 (
+                    apply_graphics.run_if(resource_changed::<Graphics>),
                     object::cleanup_parts,
                     robot::drive_ankles.after(MujocoPoseUpdateSet),
                 ),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_graphics_preserves_the_field_and_restores_the_scenery() {
+        let mut app = App::new();
+        app.init_resource::<DirectionalLightShadowMap>()
+            .add_systems(Update, apply_graphics);
+        let scenery = app
+            .world_mut()
+            .spawn((StadiumPart::Scenery, Visibility::Inherited))
+            .id();
+        let fans = app
+            .world_mut()
+            .spawn((StadiumPart::ExtraFans, Visibility::Inherited))
+            .id();
+        let field = app.world_mut().spawn(Visibility::Inherited).id();
+        use Visibility::{Hidden, Inherited};
+        for (quality, stadium, backdrop, crowd, shadow_size) in [
+            (Quality::Full, false, Hidden, Hidden, 4096),
+            (Quality::Reduced, false, Hidden, Hidden, 2048),
+            (Quality::Reduced, true, Inherited, Hidden, 2048),
+            (Quality::Full, true, Inherited, Inherited, 4096),
+        ] {
+            app.insert_resource(Graphics { quality, stadium });
+            app.update();
+            assert_eq!(
+                app.world().resource::<DirectionalLightShadowMap>().size,
+                shadow_size
+            );
+            assert_eq!(app.world().get::<Visibility>(scenery), Some(&backdrop));
+            assert_eq!(app.world().get::<Visibility>(fans), Some(&crowd));
+            assert_eq!(
+                app.world().get::<Visibility>(field),
+                Some(&Visibility::Inherited)
+            );
+        }
     }
 }
