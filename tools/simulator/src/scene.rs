@@ -9,6 +9,7 @@ mod net;
 pub mod object;
 pub mod robot;
 pub mod stadium;
+pub mod turf;
 pub mod visual;
 
 use bevy::{
