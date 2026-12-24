@@ -1,5 +1,295 @@
+use crate::{
+    network::Network,
+    robotics::{Configuration, RobotSettings, Robotics},
+};
 use bevy::prelude::*;
+use color_eyre::{
+    Result,
+    eyre::{ensure, eyre},
+};
+use ros_z::time::Clock;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use tokio::runtime::Handle;
 
+#[derive(Clone)]
+pub(crate) struct Member {
+    pub id: RobotId,
+    pub io: Robotics,
+    pub entity: Option<Entity>,
+    pub pose: Transform,
+    _network: Arc<crate::network::Connection>,
+}
+#[derive(Resource, Clone)]
+pub(crate) struct Team(Arc<Inner>);
+struct Inner {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    runtime: Handle,
+    configuration: Configuration,
+    clock: Clock,
+    recording_directory: std::path::PathBuf,
+    referee: Option<crate::autoref::AutoRef>,
+    network: tokio::sync::Mutex<Network>,
+    members: Mutex<BTreeMap<RobotId, Member>>,
+    selected: Mutex<RobotId>,
+    controller: Mutex<Option<crate::controller::Controller>>,
+}
+impl Team {
+    pub async fn new(runtime: Handle, configuration: Configuration) -> Result<Self> {
+        Self::new_cancellable(
+            runtime,
+            configuration,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
+    }
+    pub async fn new_cancellable(
+        runtime: Handle,
+        configuration: Configuration,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=5).contains(&configuration.robot_count),
+            "Choose one to five robots"
+        );
+        ensure!(
+            configuration.opponent_count <= 5,
+            "Choose zero to five opponents"
+        );
+        let field = &configuration.field;
+        field.validate().map_err(|error| eyre!(error))?;
+        let clock = Clock::logical(Clock::wallclock().now());
+        let recording_directory = crate::telemetry::session(&configuration, &clock)?;
+        let mut referee = if configuration.referee == crate::RefereeMode::Automatic {
+            Some(crate::autoref::AutoRef::new(&configuration).await?)
+        } else {
+            None
+        };
+        let network = if let Some(referee) = &mut referee {
+            let network = Network::automatic(referee.network()).await?;
+            referee.connect(network.address()?, clock.clone());
+            network
+        } else {
+            Network::new(3838, 3939).await?
+        };
+        let team = Self(Arc::new(Inner {
+            cancelled,
+            runtime,
+            clock,
+            recording_directory,
+            network: tokio::sync::Mutex::new(network),
+            referee,
+            members: Mutex::new(BTreeMap::new()),
+            selected: Mutex::new(RobotId::FIRST),
+            controller: Mutex::new(None),
+            configuration: configuration.clone(),
+        }));
+        // Initial players have fixed, distinct identities and a frozen shared clock.
+        // Allocate network endpoints serially, then warm their independent stacks
+        // concurrently. Dynamic additions still serialize allocation and startup.
+        let mut initial = Vec::new();
+        for (side, count) in [
+            (TeamId::Hulks, configuration.robot_count),
+            (TeamId::Opponents, configuration.opponent_count),
+        ] {
+            for index in 0..count {
+                let connection = Arc::new(team.0.network.lock().await.add_robot(side).await?);
+                initial.push((
+                    RobotId {
+                        team: side,
+                        number: index + 1,
+                    },
+                    on_field_side(spawn_pose(&field.dimensions, index), side.default_away()),
+                    connection,
+                ));
+            }
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let workers: Vec<_> = initial
+                .into_iter()
+                .map(|(id, pose, connection)| {
+                    let team = &team;
+                    scope.spawn(move || {
+                        let result = team
+                            .runtime()
+                            .block_on(team.add_connected(id, pose, connection));
+                        if result.is_err() {
+                            team.cancel();
+                        }
+                        result
+                    })
+                })
+                .collect();
+            // Join every initializer before releasing the team or its recorder owners.
+            let results: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+            for result in results {
+                result.map_err(|_| eyre!("Robot initialization panicked"))??;
+            }
+            Ok(())
+        })?;
+        for member in team.0.members.lock().unwrap().values_mut() {
+            if member.io.away() != member.id.team.default_away() {
+                member.pose = on_field_side(member.pose, true);
+            }
+        }
+        Ok(team)
+    }
+
+    pub async fn enable_controller(&self) -> Result<()> {
+        let ids = self.members().into_iter().map(|member| member.id);
+        let controller = crate::controller::Controller::new(
+            self.configuration().router.as_deref(),
+            ids,
+            controller_handler::run_boxed,
+        )
+        .await?;
+        *self.0.controller.lock().unwrap() = Some(controller);
+        Ok(())
+    }
+    pub fn referee(&self) -> Option<&crate::autoref::AutoRef> {
+        self.0.referee.as_ref()
+    }
+    pub fn poll_controller(&self) -> Option<String> {
+        if let Some(error) = self.referee().and_then(|r| r.poll()) {
+            return Some(error);
+        }
+        crate::controller::Controller::poll(&self.0.controller, self.runtime())
+    }
+    pub fn now(&self) -> ros_z::time::Time {
+        self.0.clock.now()
+    }
+    pub fn advance(&self, period: std::time::Duration) -> Result<()> {
+        // Serialize joining a new robot with the clock update, so it cannot
+        // miss a tick between finishing its private startup and being inserted.
+        let members = self.0.members.lock().unwrap();
+        let time = self.0.clock.advance(period)?;
+        for member in members.values() {
+            member.io.synchronize_time(time)?;
+        }
+        Ok(())
+    }
+    pub fn cancel(&self) {
+        self.0
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn runtime(&self) -> &Handle {
+        &self.0.runtime
+    }
+    pub fn recording_directory(&self) -> &std::path::Path {
+        &self.0.recording_directory
+    }
+    pub fn configuration(&self) -> &Configuration {
+        &self.0.configuration
+    }
+    pub fn members(&self) -> Vec<Member> {
+        self.0.members.lock().unwrap().values().cloned().collect()
+    }
+    pub fn selected(&self) -> Option<Member> {
+        self.0
+            .members
+            .lock()
+            .unwrap()
+            .get(&*self.0.selected.lock().unwrap())
+            .cloned()
+    }
+    pub fn select(&self, id: RobotId) {
+        if let Some(controller) = self.0.controller.lock().unwrap().as_ref() {
+            controller.select(Some(id));
+        }
+        *self.0.selected.lock().unwrap() = id;
+    }
+    pub fn away(&self, side: TeamId) -> bool {
+        let members = self.members();
+        members
+            .iter()
+            .find(|member| member.id.team == side)
+            .map(|member| member.io.away())
+            .or_else(|| members.first().map(|member| !member.io.away()))
+            .unwrap_or(side.default_away())
+    }
+    pub fn starting_pose(&self, id: RobotId, slot: Transform) -> Transform {
+        self.referee().map_or(slot, |referee| {
+            referee.engine.lock().unwrap().starting_pose(id, slot)
+        })
+    }
+    pub fn bind(&self, id: RobotId, entity: Entity) {
+        self.0.members.lock().unwrap().get_mut(&id).unwrap().entity = Some(entity);
+    }
+    pub async fn add(&self, side: TeamId, pose: Transform) -> Result<RobotId> {
+        ensure!(
+            !self.0.cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "Simulator stopped"
+        );
+        // Serializes allocation and startup, including dynamic additions.
+        let mut network = self.0.network.lock().await;
+        let number = (1..=5)
+            .find(|number| {
+                !self.0.members.lock().unwrap().contains_key(&RobotId {
+                    team: side,
+                    number: *number,
+                })
+            })
+            .ok_or_else(|| eyre!("All five player numbers are in use"))?;
+        let id = RobotId { team: side, number };
+        let connection = Arc::new(network.add_robot(side).await?);
+        self.add_connected(id, pose, connection).await?;
+        if let Some(referee) = self.referee() {
+            referee.engine.lock().unwrap().add_player(id);
+        }
+        Ok(id)
+    }
+    async fn add_connected(
+        &self,
+        id: RobotId,
+        pose: Transform,
+        connection: Arc<crate::network::Connection>,
+    ) -> Result<RobotId> {
+        let player = [
+            hsl_network_messages::PlayerNumber::One,
+            hsl_network_messages::PlayerNumber::Two,
+            hsl_network_messages::PlayerNumber::Three,
+            hsl_network_messages::PlayerNumber::Four,
+            hsl_network_messages::PlayerNumber::Five,
+        ][usize::from(id.number - 1)];
+        let io = Robotics::new_robot(
+            self.0.configuration.clone(),
+            RobotSettings {
+                recording_directory: crate::telemetry::robot_directory(
+                    &self.0.recording_directory,
+                    &robot_namespace(id),
+                )?,
+                player,
+                id,
+                clock: Clock::logical(self.now() - crate::simulation::STARTUP_WARMUP),
+                ports: connection.ports,
+            },
+        )
+        .await?;
+        let pose = self.starting_pose(id, pose);
+        crate::simulation::bootstrap(&io, pose, &self.0.clock, &self.0.cancelled)
+            .inspect_err(|error| io.report_startup_error(error))?;
+        let member = Member {
+            id,
+            io,
+            entity: None,
+            pose,
+            _network: connection,
+        };
+        if let Some(controller) = self.0.controller.lock().unwrap().as_ref() {
+            controller.add(id);
+        }
+        let mut members = self.0.members.lock().unwrap();
+        member
+            .io
+            .synchronize_time(self.now())
+            .inspect_err(|error| member.io.report_startup_error(error))?;
+        members.insert(id, member);
+        Ok(id)
+    }
+}
 /// A team keeps its wire identity separate from its readable transport namespace.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TeamId {
