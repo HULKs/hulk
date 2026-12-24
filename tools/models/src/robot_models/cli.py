@@ -5,9 +5,11 @@ import argparse
 import bpy
 
 from .export_glb import export
+from .fans import build as build_fans
 from .models import CONTROLS, load, require
 from .optimize import optimize
 from .render import render
+from .simulator import export as simulator
 from .validate import validate
 
 
@@ -25,6 +27,7 @@ def main() -> None:
         "validate": validate,
         "render": render,
         "export": export,
+        "simulator": simulator,
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=commands)
@@ -49,3 +52,10 @@ def main() -> None:
     )
     for name in args.robots or CONTROLS:
         commands[args.command](name, load(name, optimized=args.optimized))
+
+
+def fans() -> None:
+    require(
+        bpy.app.background and not bpy.data.filepath, "Run in a fresh session"
+    )
+    build_fans()
