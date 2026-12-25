@@ -1,4 +1,5 @@
-use ros_z::message::{SerdeCdrCodec, WireDecoder, WireEncoder};
+use ros_z::gpu::BufferDescriptor;
+use ros_z::message::{CDR_HEADER_LE, SerdeCdrCodec, WireDecoder, WireEncoder};
 use ros_z::schema::{MessageSchema, SchemaBuilder};
 use ros_z::{ENDPOINT_GLOBAL_ID_SIZE, EndpointGlobalId, Message};
 use ros_z_schema::{
@@ -137,6 +138,23 @@ fn serde_cdr_codec_roundtrips_message() {
     let decoded = <ApiSmokeMessage as Message>::Codec::deserialize(&encoded.contiguous())
         .expect("wire codec should decode encoded message");
     assert_eq!(decoded, original);
+}
+
+#[test]
+fn buffer_descriptor_roundtrips_fixed_size_cdr() {
+    let original = BufferDescriptor {
+        endpoint: EndpointGlobalId::new(*b"\xff\0abcdefghijklmn"),
+        allocation: 42,
+        size: 4096,
+    };
+    let encoded = <BufferDescriptor as Message>::Codec::serialize_to_zbuf(&original).unwrap();
+    let bytes = encoded.contiguous();
+    assert_eq!(bytes.len(), CDR_HEADER_LE.len() + 32);
+
+    let decoded = <BufferDescriptor as Message>::Codec::deserialize(&bytes).unwrap();
+    assert_eq!(decoded.endpoint, original.endpoint);
+    assert_eq!(decoded.allocation, original.allocation);
+    assert_eq!(decoded.size, original.size);
 }
 
 #[test]
