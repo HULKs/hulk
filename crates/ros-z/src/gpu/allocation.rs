@@ -30,7 +30,7 @@ enum State {
     Handle,
     Reserved,
     Mapped,
-    Writable,
+    PendingWrites,
     ReadOnly,
 }
 
@@ -104,10 +104,9 @@ impl GpuBuffer {
             );
             return Err(error).wrap_err("synchronize GPU initialization stream");
         }
-        let mut buffer = ManuallyDrop::into_inner(buffer);
+        let buffer = ManuallyDrop::into_inner(buffer);
         unsafe { stream::destroy(init) }.wrap_err("destroy GPU initialization stream")?;
         zero.wrap_err("zero shared GPU allocation including padding")?;
-        buffer.state = State::Writable;
         Ok(buffer)
     }
 
@@ -178,18 +177,19 @@ impl GpuBuffer {
     /// # Safety
     /// Bind the allocation context and enqueue writes within `size()` on the exact
     /// allocation stream before finish or drop. Exclude concurrent graph capture
-    /// during submission. Never capture or reuse the pointer.
+    /// through finish or drop. Never capture or reuse the pointer.
     pub(super) unsafe fn writable_ptr(&mut self) -> sys::CUdeviceptr {
-        assert!(self.state == State::Writable);
+        assert!(matches!(self.state, State::Mapped | State::PendingWrites));
+        self.state = State::PendingWrites;
         self.address
     }
 
     pub(super) fn finish(&mut self) -> Result<()> {
         ensure!(
-            self.state == State::Writable,
+            matches!(self.state, State::Mapped | State::PendingWrites),
             "GPU buffer already read-only"
         );
-        self.stream.synchronize().wrap_err("finish GPU writes")?;
+        self.bind_and_finish_writes()?;
         self.make_read_only()
     }
 
@@ -221,9 +221,10 @@ impl GpuBuffer {
     ///
     /// # Safety
     /// Read only the first `size()` bytes, exclusively on the supplied stream.
-    /// Keep the buffer alive until all GPU reads complete. Exclude concurrent
-    /// graph capture during submission. Never capture the pointer in a graph,
-    /// change mapping permissions, or free the mapping.
+    /// Keep the buffer alive until all GPU reads complete; drop does not wait for
+    /// reads. Exclude concurrent graph capture during submission.
+    /// Never capture the pointer in a graph, change mapping permissions, or
+    /// free the mapping.
     pub unsafe fn device_ptr(&self, stream: &CudaStream) -> Result<sys::CUdeviceptr> {
         ensure!(self.state == State::ReadOnly, "unfinished GPU buffer");
         ensure!(
@@ -253,19 +254,22 @@ impl GpuBuffer {
         self.mapped_size
     }
 
-    fn release(&self) -> Result<()> {
-        if matches!(self.state, State::Writable | State::ReadOnly) {
+    fn bind_and_finish_writes(&mut self) -> Result<()> {
+        if self.state == State::PendingWrites {
             // cudarc binds the retained context before synchronizing the stream.
             self.stream
                 .synchronize()
                 .wrap_err("synchronize GPU buffer stream")?;
+            self.state = State::Mapped;
         } else {
             self.stream.context().bind_to_thread()?;
         }
-        if matches!(
-            self.state,
-            State::Mapped | State::Writable | State::ReadOnly
-        ) {
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        self.bind_and_finish_writes()?;
+        if matches!(self.state, State::Mapped | State::ReadOnly) {
             unsafe { sys::cuMemUnmap(self.address, self.mapped_size).result() }
                 .wrap_err("unmap GPU allocation")?;
         }

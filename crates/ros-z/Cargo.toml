@@ -13,8 +13,6 @@ crate-type = ["lib"]
 arc-swap = { workspace = true }
 byteorder = { workspace = true }
 color-eyre = { workspace = true }
-cudarc = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
 event-listener = { workspace = true }
 itertools = { workspace = true }
 json5 = { workspace = true }
@@ -35,13 +33,18 @@ zenoh = { workspace = true, features = ["unstable"] }
 zenoh-buffers = { workspace = true }
 zenoh-ext = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cudarc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+nix = { workspace = true, optional = true, features = ["socket", "uio", "user", "poll"] }
+
 [dev-dependencies]
 serial_test = { workspace = true }
 tracing-chrome = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-gpu = ["dep:cudarc", "dep:libc"]
+gpu = ["dep:cudarc", "dep:libc", "dep:nix"]
 nalgebra = ["dep:nalgebra"]
 ndarray = ["dep:ndarray"]
 

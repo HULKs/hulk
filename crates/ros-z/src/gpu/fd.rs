@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, IoSlice},
     mem::{offset_of, size_of, zeroed},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -8,6 +8,10 @@ use std::{
 };
 
 use color_eyre::eyre::{Result, ensure};
+use nix::{
+    sys::socket::{ControlMessage, MsgFlags, getsockopt, sendmsg, sockopt::PeerCredentials},
+    unistd::Uid,
+};
 
 #[repr(C)]
 struct Rights {
@@ -21,62 +25,29 @@ const _: () = assert!(offset_of!(Rights, fd) + size_of::<RawFd>() == RIGHTS_LEN)
 pub(super) const SIZE_MISMATCH: u8 = 2;
 
 pub(super) fn check_peer(stream: &UnixStream) -> Result<()> {
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &mut size,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
     ensure!(
-        size as usize == size_of::<libc::ucred>(),
-        "incomplete GPU transport peer credentials"
-    );
-    ensure!(
-        credentials.uid == unsafe { libc::geteuid() },
+        getsockopt(stream, PeerCredentials)?.uid() == Uid::effective().as_raw(),
         "GPU transport peer has a different UID"
     );
     Ok(())
 }
 
 pub(super) fn send(stream: &UnixStream, fd: Option<&OwnedFd>) -> Result<()> {
-    let mut status = u8::from(fd.is_some());
-    let mut iov = libc::iovec {
-        iov_base: (&raw mut status).cast(),
-        iov_len: 1,
-    };
-    let mut control: Rights = unsafe { zeroed() };
-    let mut message: libc::msghdr = unsafe { zeroed() };
-    message.msg_iov = &mut iov;
-    message.msg_iovlen = 1;
-    if let Some(fd) = fd {
-        control.header.cmsg_level = libc::SOL_SOCKET;
-        control.header.cmsg_type = libc::SCM_RIGHTS;
-        control.header.cmsg_len = RIGHTS_LEN as _;
-        control.fd = fd.as_raw_fd();
-        message.msg_control = (&raw mut control).cast();
-        message.msg_controllen = RIGHTS_LEN as _;
-    }
-    let result = unsafe { libc::sendmsg(stream.as_raw_fd(), &message, libc::MSG_NOSIGNAL) };
-    if result < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    let rights = fd.map(|fd| [fd.as_raw_fd()]);
+    let control = rights.as_ref().map(|fds| ControlMessage::ScmRights(fds));
+    let result = sendmsg::<()>(
+        stream.as_raw_fd(),
+        &[IoSlice::new(&[u8::from(fd.is_some())])],
+        control.as_slice(),
+        MsgFlags::MSG_NOSIGNAL,
+        None,
+    )?;
     ensure!(result == 1, "incomplete GPU descriptor response");
     Ok(())
 }
 
 pub(super) fn receive(stream: &UnixStream) -> Result<Option<OwnedFd>> {
+    // nix's cmsgs() refuses MSG_CTRUNC, hiding the FD Linux may already have installed.
     let mut status = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&raw mut status).cast(),
@@ -165,20 +136,8 @@ mod tests {
     #[test]
     fn rejects_unexpected_credentials() -> Result<()> {
         let (sender, receiver) = UnixStream::pair()?;
-        let enabled: libc::c_int = 1;
         // Ask Linux to attach SCM_CREDENTIALS to an otherwise valid empty reply.
-        let result = unsafe {
-            libc::setsockopt(
-                receiver.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PASSCRED,
-                (&raw const enabled).cast(),
-                size_of::<libc::c_int>() as _,
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        nix::sys::socket::setsockopt(&receiver, nix::sys::socket::sockopt::PassCred, &true)?;
         send(&sender, None)?;
         assert!(receive(&receiver).is_err());
         Ok(())
@@ -186,30 +145,16 @@ mod tests {
 
     #[test]
     fn closes_rights_on_status_mismatch_and_truncation() -> Result<()> {
-        #[repr(C)]
-        struct TwoRights {
-            header: libc::cmsghdr,
-            fds: [RawFd; 2],
-        }
-
-        for (mut status, len) in [(0u8, RIGHTS_LEN), (1, size_of::<TwoRights>())] {
+        for (status, count) in [(0, 1), (1, 2)] {
             let (sender, receiver) = UnixStream::pair()?;
             let (socket, mut peer) = UnixStream::pair()?;
-            let mut control: TwoRights = unsafe { zeroed() };
-            control.header.cmsg_level = libc::SOL_SOCKET;
-            control.header.cmsg_type = libc::SCM_RIGHTS;
-            control.header.cmsg_len = len as _;
-            control.fds = [socket.as_raw_fd(); 2];
-            let mut iov = libc::iovec {
-                iov_base: (&raw mut status).cast(),
-                iov_len: 1,
-            };
-            let mut message: libc::msghdr = unsafe { zeroed() };
-            message.msg_iov = &mut iov;
-            message.msg_iovlen = 1;
-            message.msg_control = (&raw mut control).cast();
-            message.msg_controllen = control.header.cmsg_len;
-            assert_eq!(unsafe { libc::sendmsg(sender.as_raw_fd(), &message, 0) }, 1);
+            sendmsg::<()>(
+                sender.as_raw_fd(),
+                &[IoSlice::new(&[status])],
+                &[ControlMessage::ScmRights(&[socket.as_raw_fd(); 2][..count])],
+                MsgFlags::empty(),
+                None,
+            )?;
             drop(socket);
             assert!(receive(&receiver).is_err());
 

@@ -1,7 +1,7 @@
 use std::{
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::AsFd,
         unix::net::{UnixListener, UnixStream},
     },
     sync::{
@@ -12,6 +12,10 @@ use std::{
 };
 
 use color_eyre::eyre::Result;
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, poll},
+};
 
 use super::{Allocations, TRANSPORT_TIMEOUT, fd};
 
@@ -21,7 +25,7 @@ struct Client {
     connection: UnixStream,
     request: [u8; 16],
     filled: usize,
-    deadline: Option<Instant>,
+    deadline: Instant,
 }
 
 impl Client {
@@ -32,7 +36,7 @@ impl Client {
             connection,
             request: [0; 16],
             filled: 0,
-            deadline: Some(Instant::now() + TRANSPORT_TIMEOUT),
+            deadline: Instant::now() + TRANSPORT_TIMEOUT,
         })
     }
 
@@ -45,8 +49,6 @@ impl Client {
         };
         self.filled += count;
         if self.filled < self.request.len() {
-            self.deadline
-                .get_or_insert_with(|| Instant::now() + TRANSPORT_TIMEOUT);
             return Ok(true);
         }
 
@@ -69,9 +71,7 @@ impl Client {
                     .write_all(&(allocation.mapped_size as u64).to_le_bytes())?;
             }
         }
-        self.filled = 0;
-        self.deadline = None;
-        Ok(true)
+        Ok(false)
     }
 }
 
@@ -82,65 +82,50 @@ fn transient(error: &io::Error) -> bool {
     )
 }
 
-fn poll_input(socket: &impl AsRawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }
-}
-
 pub(super) fn run(listener: UnixListener, allocations: Allocations, stop: Arc<AtomicBool>) {
     let mut clients = Vec::<Client>::with_capacity(MAX_CLIENTS);
-    let mut sockets = Vec::with_capacity(MAX_CLIENTS + 1);
     let mut accept_after = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        sockets.clear();
-        sockets.push(poll_input(&listener));
         let now = Instant::now();
         let mut timeout = TRANSPORT_TIMEOUT;
+        let mut sockets: [_; MAX_CLIENTS + 1] =
+            std::array::from_fn(|_| PollFd::new(listener.as_fd(), PollFlags::POLLIN));
         if now < accept_after {
-            // poll ignores negative descriptors while servicing established clients.
-            sockets[0].fd = -1;
+            sockets[0].set_events(PollFlags::empty());
             timeout = timeout.min(accept_after - now);
         }
-        for client in &clients {
-            sockets.push(poll_input(&client.connection));
-            if let Some(deadline) = client.deadline {
-                timeout = timeout.min(deadline.saturating_duration_since(now));
-            }
+        for (socket, client) in sockets[1..].iter_mut().zip(&clients) {
+            *socket = PollFd::new(client.connection.as_fd(), PollFlags::POLLIN);
+            timeout = timeout.min(client.deadline.saturating_duration_since(now));
         }
-        let millis = timeout.as_nanos().div_ceil(1_000_000);
-        // SAFETY: sockets holds one initialized entry per live socket for the entire call.
-        if unsafe { libc::poll(sockets.as_mut_ptr(), sockets.len() as _, millis as _) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
+        let millis = timeout.as_nanos().div_ceil(1_000_000) as u16;
+        match poll(&mut sockets[..=clients.len()], millis) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(error) => {
+                tracing::error!(%error, "GPU listener poll failed");
+                break;
             }
-            tracing::error!(%error, "GPU listener poll failed");
-            break;
         }
         if stop.load(Ordering::Acquire) {
             break;
         }
 
-        // One request per ready client and one accept per round, even under load.
-        let mut events = sockets[1..].iter();
+        // Service every ready client before accepting another connection.
+        let ready = sockets.map(|socket| socket.any() == Some(true));
+        let mut events = ready[1..].iter().copied();
         clients.retain_mut(|client| {
-            let ready = events.next().is_some_and(|socket| socket.revents != 0);
-            if client
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
+            let readable = events.next().unwrap_or(false);
+            if Instant::now() >= client.deadline {
                 return false;
             }
-            !ready
+            !readable
                 || client.service(&allocations).unwrap_or_else(|error| {
                     tracing::warn!(%error, "GPU descriptor request failed");
                     false
                 })
         });
-        if sockets[0].revents == 0 {
+        if !ready[0] {
             continue;
         }
         match listener.accept() {
@@ -214,8 +199,10 @@ mod tests {
         fragmented.write_all(&[0; 9])?;
         expect_missing(&mut fragmented)?;
 
-        fragmented.write_all(&[0])?;
-        assert_eq!(fragmented.read(&mut [0])?, 0);
+        let mut stalled = connect(&exporter)?;
+        stalled.write_all(&[0])?;
+        assert_eq!(stalled.read(&mut [0])?, 0);
+        let mut other = connect(&exporter)?;
         other.write_all(&[0; 16])?;
         expect_missing(&mut other)?;
         Ok(())
@@ -236,8 +223,6 @@ mod tests {
         };
         let slow_id = register(11)?;
         let healthy_id = register(42)?;
-        let mut healthy = connect(&exporter)?;
-        assert!(request(&mut healthy, 0, 1)?.is_none());
         let mut slow = connect(&exporter)?;
         let batch = [slow_id.to_le_bytes(), 1u64.to_le_bytes()]
             .concat()
@@ -259,7 +244,7 @@ mod tests {
             }
         }
 
-        let allocation = request(&mut healthy, healthy_id, 1)?
+        let allocation = request(&mut connect(&exporter)?, healthy_id, 1)?
             .ok_or_else(|| io::Error::other("missing healthy FD"))?;
         let mut byte = [0];
         File::from(allocation.fd).read_exact_at(&mut byte, 0)?;
@@ -275,10 +260,7 @@ mod tests {
         let exporter = BufferExporter::new()?;
         let mut clients = Vec::new();
         for _ in 0..MAX_CLIENTS {
-            let mut client = connect(&exporter)?;
-            client.write_all(&[0; 16])?;
-            expect_missing(&mut client)?;
-            clients.push(client);
+            clients.push(connect(&exporter)?);
         }
         assert_eq!(connect(&exporter)?.read(&mut [0])?, 0);
         let (done, stopped) = mpsc::channel();

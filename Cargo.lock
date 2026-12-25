@@ -6610,6 +6610,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -8483,6 +8484,7 @@ dependencies = [
  "libc",
  "nalgebra 0.34.2",
  "ndarray 0.16.1",
+ "nix",
  "parking_lot",
  "ros-z-cdr",
  "ros-z-derive",

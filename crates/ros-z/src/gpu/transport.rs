@@ -2,9 +2,8 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{self, Read, Write},
-    mem::offset_of,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd},
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
@@ -18,6 +17,7 @@ use std::{
 
 use color_eyre::eyre::{Result, ensure, eyre};
 use cudarc::driver::{CudaStream, sys};
+use nix::sys::socket::{self, AddressFamily, MsgFlags, SockFlag, SockType, UnixAddr};
 use parking_lot::Mutex;
 
 use super::{BufferDescriptor, GpuBuffer, MAX_BUFFER_SIZE, fd};
@@ -25,11 +25,10 @@ use super::{BufferDescriptor, GpuBuffer, MAX_BUFFER_SIZE, fd};
 mod worker;
 
 const RETAINED_ALLOCATIONS: usize = 8;
-const MAX_CONNECTIONS: usize = 8;
 const TRANSPORT_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn endpoint_name(endpoint: &[u8; 16]) -> String {
-    format!("ros-z-gpu-v3-{:032x}", u128::from_be_bytes(*endpoint))
+    format!("ros-z-gpu-{:032x}", u128::from_be_bytes(*endpoint))
 }
 
 struct Allocation {
@@ -104,13 +103,19 @@ impl BufferExporter {
             allocation: self.last_id,
             size: allocation.size as u64,
         };
+        let mut expired = [const { None }; RETAINED_ALLOCATIONS];
         let mut allocations = self.allocations.lock();
         allocations.push_back((self.last_id, Arc::new(allocation)));
-        if allocations.len() > RETAINED_ALLOCATIONS {
-            let expired = allocations.pop_front();
-            drop(allocations);
-            drop(expired);
+        let mut mapped_bytes: usize = allocations.iter().map(|(_, item)| item.mapped_size).sum();
+        for slot in &mut expired {
+            if allocations.len() <= RETAINED_ALLOCATIONS && mapped_bytes <= MAX_BUFFER_SIZE {
+                break;
+            }
+            mapped_bytes -= allocations[0].1.mapped_size;
+            *slot = allocations.pop_front();
         }
+        drop(allocations);
+        drop(expired);
         Ok(descriptor)
     }
 }
@@ -158,18 +163,14 @@ impl WritableGpuBuffer<'_> {
 #[error("GPU publisher not found")]
 pub struct PublisherNotFound;
 
-/// Imports buffers on one CUDA stream, reusing up to eight publisher connections.
+/// Imports buffers on one CUDA stream, opening a connection per acquisition.
 pub struct BufferImporter {
     stream: Arc<CudaStream>,
-    transport: Transport,
 }
 
 impl BufferImporter {
     pub fn new(stream: Arc<CudaStream>) -> Self {
-        Self {
-            stream,
-            transport: Transport::default(),
-        }
+        Self { stream }
     }
 
     pub fn stream(&self) -> &Arc<CudaStream> {
@@ -178,8 +179,8 @@ impl BufferImporter {
 
     /// Returns `None` for expired frames or a disconnected or interrupted exchange.
     /// A failed connection to an absent publisher returns [`PublisherNotFound`].
-    pub fn import(&mut self, descriptor: &BufferDescriptor) -> Result<Option<GpuBuffer>> {
-        let Some(allocation) = self.transport.acquire(descriptor)? else {
+    pub fn import(&self, descriptor: &BufferDescriptor) -> Result<Option<GpuBuffer>> {
+        let Some(allocation) = acquire(descriptor)? else {
             return Ok(None);
         };
         GpuBuffer::import(
@@ -188,67 +189,34 @@ impl BufferImporter {
             allocation.size,
             allocation.mapped_size,
         )
-        .inspect_err(|_| {
-            self.transport.connections.pop_front();
-        })
         .map(Some)
     }
 }
 
-struct Transport {
-    connections: VecDeque<([u8; 16], UnixStream)>,
-}
-
-impl Default for Transport {
-    fn default() -> Self {
-        Self {
-            connections: VecDeque::with_capacity(MAX_CONNECTIONS),
+fn acquire(descriptor: &BufferDescriptor) -> Result<Option<Allocation>> {
+    let size = usize::try_from(descriptor.size)?;
+    ensure!(
+        (1..=MAX_BUFFER_SIZE).contains(&size),
+        "invalid GPU image allocation size"
+    );
+    let result = connect(&endpoint_name(&descriptor.endpoint))
+        .and_then(|mut connection| request(&mut connection, descriptor.allocation, size));
+    match result {
+        Err(error)
+            if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::UnexpectedEof
+                )
+            }) =>
+        {
+            Ok(None)
         }
-    }
-}
-
-impl Transport {
-    fn acquire(&mut self, descriptor: &BufferDescriptor) -> Result<Option<Allocation>> {
-        let size = usize::try_from(descriptor.size)?;
-        ensure!(
-            (1..=MAX_BUFFER_SIZE).contains(&size),
-            "invalid GPU image allocation size"
-        );
-        let endpoint = descriptor.endpoint;
-        let cached = self
-            .connections
-            .iter()
-            .position(|(key, _)| *key == endpoint)
-            .and_then(|index| self.connections.remove(index));
-        let connection = match cached {
-            Some((_, connection)) => Ok(connection),
-            None => connect(&endpoint_name(&endpoint)),
-        };
-        let result = connection.and_then(|mut connection| {
-            let allocation = request(&mut connection, descriptor.allocation, size)?;
-            if self.connections.len() == MAX_CONNECTIONS {
-                self.connections.pop_back();
-            }
-            self.connections.push_front((endpoint, connection));
-            Ok(allocation)
-        });
-        match result {
-            Err(error)
-                if error.downcast_ref::<io::Error>().is_some_and(|error| {
-                    matches!(
-                        error.kind(),
-                        io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::UnexpectedEof
-                    )
-                }) =>
-            {
-                Ok(None)
-            }
-            result => result,
-        }
+        result => result,
     }
 }
 
@@ -278,31 +246,15 @@ fn request(connection: &mut UnixStream, id: u64, size: usize) -> Result<Option<A
 
 // Linux AF_UNIX reports EAGAIN immediately on a full backlog with SOCK_NONBLOCK.
 fn connect(endpoint: &str) -> Result<UnixStream> {
-    // The leading zero selects the abstract namespace; the length excludes padding.
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as _;
-    ensure!(
-        endpoint.len() < address.sun_path.len(),
-        "GPU endpoint too long"
-    );
-    for (slot, byte) in address.sun_path[1..].iter_mut().zip(endpoint.bytes()) {
-        *slot = byte as _;
-    }
-    let length = offset_of!(libc::sockaddr_un, sun_path) + 1 + endpoint.len();
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: socket returned a new descriptor, and length fits the initialized address.
-    let stream = unsafe { UnixStream::from_raw_fd(raw) };
-    if unsafe { libc::connect(raw, (&raw const address).cast(), length as _) } < 0 {
-        let error = io::Error::last_os_error();
+    let address = UnixAddr::new_abstract(endpoint.as_bytes())?;
+    let stream = UnixStream::from(socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?);
+    if let Err(error) = socket::connect(stream.as_raw_fd(), &address) {
+        let error = io::Error::from(error);
         return match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                 Err(PublisherNotFound.into())
@@ -320,21 +272,12 @@ fn connect(endpoint: &str) -> Result<UnixStream> {
 fn receive_capacity(connection: &UnixStream) -> Result<u64> {
     // One timed receive prevents a slow peer from restarting the timeout per byte.
     let mut bytes = [0; 8];
-    let received = unsafe {
-        libc::recv(
-            connection.as_raw_fd(),
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            libc::MSG_WAITALL,
-        )
-    };
-    if received < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    let received = socket::recv(connection.as_raw_fd(), &mut bytes, MsgFlags::MSG_WAITALL)
+        .map_err(io::Error::from)?;
     if received == 0 {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
-    ensure!(received == bytes.len() as isize, "incomplete GPU metadata");
+    ensure!(received == bytes.len(), "incomplete GPU metadata");
     Ok(u64::from_le_bytes(bytes))
 }
 
@@ -353,108 +296,128 @@ mod tests {
     #[test]
     fn checks_logical_size_before_sending_fd_and_capacity() -> Result<()> {
         let mut exporter = BufferExporter::new()?;
-        let mut transport = Transport::default();
         let mut descriptor = exporter.register(allocation()?)?;
-        let received = transport
-            .acquire(&descriptor)?
-            .ok_or_else(|| eyre!("missing FD"))?;
+        let received = acquire(&descriptor)?.ok_or_else(|| eyre!("missing FD"))?;
         assert_eq!((received.size, received.mapped_size), (4095, 4096));
         for size in [4094, 4096] {
             descriptor.size = size;
             assert!(
-                matches!(transport.acquire(&descriptor), Err(error) if error.to_string() == "GPU descriptor size mismatch")
+                matches!(acquire(&descriptor), Err(error) if error.to_string() == "GPU descriptor size mismatch")
             );
         }
         for size in [0, MAX_BUFFER_SIZE as u64 + 1] {
             descriptor.size = size;
             assert!(
-                matches!(transport.acquire(&descriptor), Err(error) if error.to_string() == "invalid GPU image allocation size")
+                matches!(acquire(&descriptor), Err(error) if error.to_string() == "invalid GPU image allocation size")
             );
         }
         Ok(())
     }
 
     #[test]
-    fn disconnect_and_malformed_replies_force_reconnect() -> Result<()> {
-        let mut exporter = BufferExporter::new()?;
-        let descriptor = exporter.register(allocation()?)?;
-        for capacity_bytes in [None, Some(0), Some(4), Some(8)] {
-            let mut transport = Transport::default();
-            let (client, mut server) = UnixStream::pair()?;
-            client.set_read_timeout(Some(TRANSPORT_TIMEOUT))?;
-            transport
-                .connections
-                .push_front((descriptor.endpoint, client));
-            if let Some(count) = capacity_bytes {
-                fd::send(&server, Some(&allocation()?.fd))?;
-                server.write_all(&1_u64.to_le_bytes()[..count])?;
-            }
-            server.shutdown(std::net::Shutdown::Write)?;
-            let result = transport.acquire(&descriptor);
-            if matches!(capacity_bytes, Some(4 | 8)) {
-                assert!(result.is_err());
-            } else {
-                assert!(result?.is_none());
-            }
-            assert!(transport.acquire(&descriptor)?.is_some());
+    fn disconnect_and_malformed_replies_do_not_affect_next_request() -> Result<()> {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use std::os::fd::AsFd;
+
+        let endpoint = u128::from(std::process::id()).to_be_bytes();
+        let listener =
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(endpoint_name(&endpoint))?)?;
+        listener.set_nonblocking(true)?;
+        let descriptor = BufferDescriptor {
+            endpoint,
+            allocation: 1,
+            size: 4095,
+        };
+        enum Reply<'a> {
+            Disconnect,
+            Capacity(&'a [u8]),
+            Stall,
         }
+        let exchange = |reply: Reply| -> Result<Option<Allocation>> {
+            let descriptor = descriptor.clone();
+            let client = std::thread::spawn(move || acquire(&descriptor));
+            let mut sockets = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+            ensure!(poll(&mut sockets, 1000_u16)? == 1, "no GPU request");
+            let (mut server, _) = listener.accept()?;
+            server.set_read_timeout(Some(Duration::from_secs(1)))?;
+            server
+                .read_exact(&mut [0; 16])
+                .map_err(|e| eyre!("mock request failed: {e}"))?;
+            match reply {
+                Reply::Disconnect => {}
+                Reply::Capacity(bytes) => {
+                    fd::send(&server, Some(&allocation()?.fd))?;
+                    server.write_all(bytes)?;
+                }
+                Reply::Stall => assert!(matches!(server.read(&mut [0]), Ok(0))),
+            }
+            drop(server);
+            client.join().map_err(|_| eyre!("GPU client panicked"))?
+        };
+
+        assert!(exchange(Reply::Disconnect)?.is_none());
+        assert!(exchange(Reply::Capacity(&[]))?.is_none());
+        assert!(
+            matches!(exchange(Reply::Capacity(&[0; 4])), Err(e) if e.to_string() == "incomplete GPU metadata")
+        );
+        assert!(
+            matches!(exchange(Reply::Capacity(&[0; 8])), Err(e) if e.to_string() == "invalid GPU mapping size")
+        );
+        assert!(
+            matches!(exchange(Reply::Stall), Err(e) if e.downcast_ref::<io::Error>()
+            .is_some_and(|e| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)))
+        );
+        assert!(exchange(Reply::Capacity(&4096_u64.to_le_bytes()))?.is_some());
         Ok(())
     }
 
     #[test]
-    fn reuses_connection_after_missing_id() -> Result<()> {
-        let (client, mut server) = UnixStream::pair()?;
+    fn sends_id_and_logical_size_for_missing_id() -> Result<()> {
+        let (mut client, mut server) = UnixStream::pair()?;
         client.set_read_timeout(Some(TRANSPORT_TIMEOUT))?;
         server.set_read_timeout(Some(TRANSPORT_TIMEOUT))?;
-        let mut transport = Transport::default();
-        transport.connections.push_front(([0; 16], client));
-        for allocation in [1_u64, 2] {
-            fd::send(&server, None)?;
-            let descriptor = BufferDescriptor {
-                endpoint: [0; 16],
-                allocation,
-                size: 4095,
-            };
-            assert!(transport.acquire(&descriptor)?.is_none());
-            let mut request = [0; 16];
-            server.read_exact(&mut request)?;
-            assert_eq!(request[..8], allocation.to_le_bytes());
-            assert_eq!(request[8..], descriptor.size.to_le_bytes());
-        }
+        fd::send(&server, None)?;
+        let allocation = 2_u64;
+        assert!(request(&mut client, allocation, 4095)?.is_none());
+        let mut request = [0; 16];
+        server.read_exact(&mut request)?;
+        assert_eq!(request[..8], allocation.to_le_bytes());
+        assert_eq!(request[8..], 4095_u64.to_le_bytes());
         Ok(())
     }
 
     #[test]
-    fn distinguishes_eviction_disconnect_and_missing_publisher() -> Result<()> {
+    fn distinguishes_eviction_from_missing_publisher() -> Result<()> {
         let mut exporter = BufferExporter::new()?;
-        let mut transport = Transport::default();
         let first = exporter.register(allocation()?)?;
         for _ in 1..RETAINED_ALLOCATIONS {
             exporter.register(allocation()?)?;
         }
-        assert!(transport.acquire(&first)?.is_some());
+        assert!(acquire(&first)?.is_some());
         let last = exporter.register(allocation()?)?;
         assert_eq!(
             last.allocation,
             first.allocation + RETAINED_ALLOCATIONS as u64
         );
-        assert!(transport.acquire(&first)?.is_none());
-        assert!(transport.acquire(&last)?.is_some());
+        assert!(acquire(&first)?.is_none());
+        let large = exporter.register(Allocation {
+            mapped_size: MAX_BUFFER_SIZE - 4096,
+            ..allocation()?
+        })?;
+        assert!(acquire(&last)?.is_some());
+        let last = exporter.register(Allocation {
+            mapped_size: MAX_BUFFER_SIZE,
+            ..allocation()?
+        })?;
+        assert!(acquire(&large)?.is_none());
+        assert!(acquire(&last)?.is_some());
         drop(exporter);
-        assert!(transport.acquire(&last)?.is_none());
-        assert!(matches!(transport.acquire(&last), Err(error) if error.is::<PublisherNotFound>()));
+        assert!(matches!(acquire(&last), Err(error) if error.is::<PublisherNotFound>()));
         Ok(())
     }
 
     #[test]
     fn switches_publishers_even_for_equal_ids() -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-
-        fn socket_inode(transport: &Transport) -> Result<u64> {
-            let socket = transport.connections[0].1.try_clone()?;
-            Ok(File::from(OwnedFd::from(socket)).metadata()?.ino())
-        }
-
         let mut first = BufferExporter::new()?;
         let mut second = BufferExporter::new()?;
         let a = first.register(allocation()?)?;
@@ -462,47 +425,23 @@ mod tests {
             size: 42,
             ..allocation()?
         })?;
-        let mut transport = Transport::default();
-        assert!(transport.acquire(&a)?.is_some());
-        let original = socket_inode(&transport)?;
-        assert!(
-            transport
-                .acquire(&BufferDescriptor { size: 0, ..a })
-                .is_err()
-        );
-        assert_eq!(socket_inode(&transport)?, original);
-        assert!(transport.acquire(&b)?.is_some());
-        assert!(transport.acquire(&a)?.is_some());
-        assert_eq!(socket_inode(&transport)?, original);
-
+        assert!(acquire(&a)?.is_some());
+        assert!(acquire(&BufferDescriptor { size: 0, ..a }).is_err());
+        assert!(acquire(&b)?.is_some());
+        assert!(acquire(&a)?.is_some());
         drop(second);
-        assert!(transport.acquire(&b)?.is_none());
-        assert!(transport.acquire(&a)?.is_some());
-        assert_eq!(socket_inode(&transport)?, original);
+        assert!(matches!(acquire(&b), Err(error) if error.is::<PublisherNotFound>()));
+        assert!(acquire(&a)?.is_some());
         Ok(())
     }
 
     #[test]
-    fn evicts_least_recently_used_publisher() -> Result<()> {
-        let mut transport = Transport::default();
+    fn closes_connection_after_one_request() -> Result<()> {
         let mut exporter = BufferExporter::new()?;
         let descriptor = exporter.register(allocation()?)?;
-        assert!(transport.acquire(&descriptor)?.is_some());
-        for id in 1..MAX_CONNECTIONS {
-            transport
-                .connections
-                .push_front(([id as u8; 16], UnixStream::pair()?.0));
-        }
-        assert!(transport.acquire(&descriptor)?.is_some());
-        let mut another = BufferExporter::new()?;
-        assert!(
-            transport
-                .acquire(&another.register(allocation()?)?)?
-                .is_some()
-        );
-        assert_eq!(transport.connections.len(), MAX_CONNECTIONS);
-        assert_eq!(transport.connections[1].0, descriptor.endpoint);
-        assert!(!transport.connections.iter().any(|(key, _)| *key == [1; 16]));
+        let mut connection = connect(&endpoint_name(&descriptor.endpoint))?;
+        assert!(request(&mut connection, descriptor.allocation, 4095)?.is_some());
+        assert_eq!(connection.read(&mut [0])?, 0);
         Ok(())
     }
 

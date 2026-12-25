@@ -139,7 +139,7 @@ coordinate_systems = { path = "crates/coordinate_systems" }
 cudarc = { version = "0.19.8", default-features = false, features = [
   "cuda-12080",
   "driver",
-  "dynamic-loading",
+  "dynamic-linking",
   "std",
 ] }
 detection = { path = "crates/nodes/detection" }
