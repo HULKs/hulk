@@ -4,9 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(all(feature = "gpu", target_os = "linux"))]
-const MAX_BUFFER_SIZE: usize = 128 * 1024 * 1024;
-
+/// Identifies an export without extending its lifetime.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, crate::Message)]
 pub struct BufferDescriptor {
     pub endpoint: crate::EndpointGlobalId,
@@ -25,6 +23,4 @@ mod transport;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 pub use allocation::GpuBuffer;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
-pub use transport::{
-    BufferExporter, BufferImporter, ExportedGpuBuffer, PublisherNotFound, WritableGpuBuffer,
-};
+pub use transport::{BufferExporter, BufferImporter, ExportedGpuBuffer, PublisherNotFound};

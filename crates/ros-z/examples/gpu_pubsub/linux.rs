@@ -1,12 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
-use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
+use color_eyre::eyre::{Result, bail, ensure, eyre};
 use cudarc::driver::{CudaContext, CudaStream, sys};
 use ros_z::{
     config::{RouterConfigBuilder, SessionConfigBuilder},
-    gpu::{BufferDescriptor, BufferExporter, BufferImporter, GpuBuffer, PublisherNotFound},
+    gpu::{BufferDescriptor, BufferExporter, BufferImporter, PublisherNotFound},
     prelude::*,
 };
+
+#[path = "allocation.rs"]
+mod allocation;
 
 const ENDPOINT: &str = "tcp/127.0.0.1:17447";
 const IMAGE: &str = "/gpu_probe/image";
@@ -14,6 +17,7 @@ const ACK: &str = "/gpu_probe/ack";
 const RELEASE: &str = "/gpu_probe/release";
 const DISCOVERY: Duration = Duration::from_secs(10);
 const FRAME_BYTES: usize = 4 * 1024 * 1024;
+const ZERO_BYTES: usize = FRAME_BYTES - 1;
 type Images = [BufferDescriptor; 2];
 
 #[tokio::main]
@@ -62,28 +66,12 @@ async fn producer(node: &Node, stream: Arc<CudaStream>) -> Result<()> {
     let ready = release.wait_for_subscribers(1, DISCOVERY).await;
     ensure!(ready, "missing release subscriber");
 
-    let produce = |fill: Option<u8>| -> Result<_> {
-        let mut writable = exporter.allocate(stream.clone(), FRAME_BYTES)?;
-        if let Some(value) = fill {
-            // Safety: fill the entire allocation on its own stream before finish.
-            unsafe {
-                let ptr = writable.device_ptr();
-                sys::cuMemsetD8Async(ptr, value, FRAME_BYTES, stream.cu_stream()).result()?;
-            }
-        }
-        let exported = writable.finish()?;
-        // Safety: query the live stream before any other CUDA call can synchronize it.
-        unsafe { sys::cuStreamQuery(stream.cu_stream()).result() }
-            .wrap_err("producer stream incomplete or failed after finish")?;
-        check_read_only(exported.buffer(), &stream)?;
-        Ok(exported)
-    };
-    let written = produce(Some(41))?;
-    let untouched = produce(None)?;
-    let descriptors = [written.descriptor(), untouched.descriptor()];
+    let written = allocation::produce(&exporter, &stream, FRAME_BYTES, 41)?;
+    let zeroed = allocation::produce(&exporter, &stream, ZERO_BYTES, 0)?;
+    let descriptors = [written.descriptor(), zeroed.descriptor()];
     images.publish(node.clock().now(), &descriptors).await?;
     ensure!(ack.recv().await?, "expected import acknowledgement");
-    drop((written, untouched));
+    drop((written, zeroed));
 
     let importer = BufferImporter::new(stream);
     for descriptor in &descriptors {
@@ -110,7 +98,7 @@ async fn consumer(node: &Node, stream: Arc<CudaStream>) -> Result<()> {
     let ready = ack.wait_for_subscribers(1, DISCOVERY).await;
     ensure!(ready, "missing ack subscriber");
 
-    let [written, untouched] = images.recv().await?;
+    let [written, zeroed] = images.recv().await?;
     let other = BufferImporter::new(stream.context().new_stream()?);
     let importer = BufferImporter::new(stream);
     let import = |source: &BufferImporter, descriptor: &BufferDescriptor| {
@@ -120,7 +108,7 @@ async fn consumer(node: &Node, stream: Arc<CudaStream>) -> Result<()> {
     let first = import(&importer, &written)?;
     let second = import(&other, &written)?;
     let repeated = import(&importer, &written)?;
-    let zeroed = import(&importer, &untouched)?;
+    let zeroed = import(&importer, &zeroed)?;
     // Safety: never use the pointer if the wrong stream is accepted.
     let wrong_stream = unsafe { first.device_ptr(other.stream()) };
     ensure!(wrong_stream.is_err(), "accepted wrong stream");
@@ -129,16 +117,24 @@ async fn consumer(node: &Node, stream: Arc<CudaStream>) -> Result<()> {
 
     let mut frame = vec![0; FRAME_BYTES];
     // Drop each import before reading the next.
-    for (buffer, stream, expected) in [
-        (first, importer.stream(), 41),
-        (second, other.stream(), 41),
-        (repeated, importer.stream(), 41),
-        (zeroed, importer.stream(), 0),
+    for (buffer, stream, size, expected) in [
+        (first, importer.stream(), FRAME_BYTES, 41),
+        (second, other.stream(), FRAME_BYTES, 41),
+        (repeated, importer.stream(), FRAME_BYTES, 41),
+        (zeroed, importer.stream(), ZERO_BYTES, 0),
     ] {
-        ensure!(buffer.size() == FRAME_BYTES, "unexpected payload size");
-        check_read_only(&buffer, stream)?;
+        ensure!(buffer.size() == size, "unexpected payload size");
+        // Safety: query the live import on its own stream without reading its contents.
+        unsafe {
+            check_access(
+                buffer.device_ptr(stream)?,
+                stream,
+                sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READ,
+            )?;
+        }
+        let frame = &mut frame[..size];
         frame.fill(!expected); // Expose skipped or partial copies on repeated reads.
-        buffer.copy_to_host(&mut frame)?;
+        buffer.copy_to_host(frame)?;
         let matches = frame.iter().all(|&byte| byte == expected);
         ensure!(matches, "expected every GPU frame byte to be {expected}");
     }
@@ -146,20 +142,23 @@ async fn consumer(node: &Node, stream: Arc<CudaStream>) -> Result<()> {
     Ok(())
 }
 
-fn check_read_only(buffer: &GpuBuffer, stream: &CudaStream) -> Result<()> {
+/// # Safety
+/// The address must be mapped in the current CUDA context for `stream`.
+unsafe fn check_access(
+    address: sys::CUdeviceptr,
+    stream: &CudaStream,
+    expected: sys::CUmemAccess_flags,
+) -> Result<()> {
     let location = sys::CUmemLocation {
         type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
         id: stream.context().ordinal() as i32,
     };
     let mut flags = 0;
-    // Safety: query permissions while the mapping is live without accessing its contents.
-    unsafe {
-        sys::cuMemGetAccess(&mut flags, &location, buffer.device_ptr(stream)?).result()?;
-    }
-    let read_only = sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READ as u64;
+    // Safety: the caller keeps the mapping live and both query arguments are local.
+    unsafe { sys::cuMemGetAccess(&mut flags, &location, address).result()? };
     ensure!(
-        flags == read_only,
-        "expected read-only mapping, got flags {flags:#x}"
+        flags == expected as u64,
+        "expected {expected:?}, got flags {flags:#x}"
     );
     Ok(())
 }

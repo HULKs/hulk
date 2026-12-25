@@ -19,7 +19,7 @@ use cudarc::driver::{CudaStream, sys};
 use nix::sys::socket::{self, AddressFamily, MsgFlags, SockFlag, SockType, UnixAddr};
 use parking_lot::Mutex;
 
-use super::{BufferDescriptor, GpuBuffer, MAX_BUFFER_SIZE, fd};
+use super::{BufferDescriptor, GpuBuffer, allocation::export_fd, fd};
 use crate::EndpointGlobalId;
 
 mod worker;
@@ -40,12 +40,23 @@ struct Allocation {
 
 type Allocations = Arc<Mutex<HashMap<u64, Arc<Allocation>>>>;
 
-struct Registration {
+/// Keeps one export available while its [`BufferExporter`] lives. Dropping this
+/// guard deregisters it without waiting for in-flight acquisitions or consumers.
+#[must_use]
+pub struct ExportedGpuBuffer {
     descriptor: BufferDescriptor,
     allocations: Weak<Mutex<HashMap<u64, Arc<Allocation>>>>,
 }
 
-impl Drop for Registration {
+impl ExportedGpuBuffer {
+    /// Copies the descriptor for publication. Keep the guard and exporter alive
+    /// until subscribers have acquired the allocation.
+    pub fn descriptor(&self) -> BufferDescriptor {
+        self.descriptor
+    }
+}
+
+impl Drop for ExportedGpuBuffer {
     fn drop(&mut self) {
         if let Some(allocations) = self.allocations.upgrade() {
             // Release the lock before closing the shareable handle.
@@ -63,6 +74,9 @@ pub struct BufferExporter {
 }
 
 impl BufferExporter {
+    /// Binds the publisher's endpoint and starts its worker. Fails if the socket
+    /// cannot be set up (including an endpoint already in use) or the thread
+    /// cannot start. Dropping the exporter waits up to one second for shutdown.
     pub fn new(endpoint: EndpointGlobalId) -> Result<Self> {
         let listener =
             UnixListener::bind_addr(&SocketAddr::from_abstract_name(endpoint_name(&endpoint))?)?;
@@ -86,14 +100,50 @@ impl BufferExporter {
         })
     }
 
-    pub fn allocate(&self, stream: Arc<CudaStream>, size: usize) -> Result<WritableGpuBuffer<'_>> {
-        Ok(WritableGpuBuffer {
-            exporter: self,
-            buffer: GpuBuffer::allocate(stream, size)?,
+    /// Registers `size` bytes starting at offset zero in a caller-owned CUDA
+    /// allocation. Both `size` and `mapped_size` are byte counts.
+    /// Returns an error for zero or oversized logical lengths, CUDA export
+    /// failures, or a stopped worker. Does not synchronize producer work.
+    ///
+    /// Keep the returned guard and exporter alive through acquisition. A descriptor
+    /// alone keeps nothing alive: `.export(…)?.descriptor()` drops the temporary
+    /// guard at the end of the statement.
+    ///
+    /// The caller retains ownership of the handle and any mappings. On success
+    /// the CUDA FD holds an independent reference, so the caller may release
+    /// the original handle and unmap its own view immediately.
+    ///
+    /// # Safety
+    /// - Make the allocation's CUDA context current on this thread. Keep `handle`
+    ///   valid through the call. It must denote a single CUDA VMM allocation
+    ///   created for POSIX FD export. `mapped_size` must be its exact full
+    ///   capacity in bytes, including padding.
+    /// - Initialize the entire capacity, including padding, and complete all
+    ///   prior GPU work before calling. Only share with trusted same-UID peers:
+    ///   the FD lets them remap the entire allocation writable.
+    /// - Avoid spawning untrusted children during export. `FD_CLOEXEC` is set
+    ///   non-atomically after CUDA creates the FD, so a concurrent fork/exec
+    ///   can leak it to the child.
+    /// - Prevent writes and reuse through every alias until all exports of this
+    ///   allocation have been deregistered and all in-flight acquisitions and
+    ///   consumers (including their GPU work) have finished. Each repeated
+    ///   export counts independently. Neither publication completion nor an
+    ///   import acknowledgement establishes that consumers are done.
+    pub unsafe fn export(
+        &self,
+        handle: sys::CUmemGenericAllocationHandle,
+        size: usize,
+        mapped_size: usize,
+    ) -> Result<ExportedGpuBuffer> {
+        ensure!(size > 0 && size <= mapped_size, "invalid GPU buffer size");
+        self.register(Allocation {
+            size,
+            mapped_size,
+            fd: unsafe { export_fd(handle, mapped_size)? },
         })
     }
 
-    fn register(&self, allocation: Allocation) -> Result<Registration> {
+    fn register(&self, allocation: Allocation) -> Result<ExportedGpuBuffer> {
         ensure!(
             matches!(self.stopped.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "GPU descriptor worker stopped"
@@ -109,7 +159,7 @@ impl BufferExporter {
                 break id;
             }
         };
-        Ok(Registration {
+        Ok(ExportedGpuBuffer {
             descriptor: BufferDescriptor {
                 endpoint: self.endpoint,
                 allocation: id,
@@ -129,54 +179,6 @@ impl Drop for BufferExporter {
     }
 }
 
-/// An unpublished allocation. Dropping it discards the frame.
-pub struct WritableGpuBuffer<'a> {
-    exporter: &'a BufferExporter,
-    buffer: GpuBuffer,
-}
-
-impl WritableGpuBuffer<'_> {
-    /// # Safety
-    /// Bind the allocation context and enqueue accesses only within the requested
-    /// byte range on the exact stream passed to `allocate`. Exclude concurrent
-    /// CUDA graph capture on that stream through `finish` or drop. Never capture
-    /// the pointer or reuse it after `finish` or drop, including on failure.
-    pub unsafe fn device_ptr(&mut self) -> sys::CUdeviceptr {
-        unsafe { self.buffer.writable_ptr() }
-    }
-
-    /// Complete producer work before making this frame available to subscribers.
-    pub fn finish(mut self) -> Result<ExportedGpuBuffer> {
-        self.buffer.finish()?;
-        let registration = self.exporter.register(Allocation {
-            size: self.buffer.size(),
-            mapped_size: self.buffer.mapped_size(),
-            fd: self.buffer.export_fd()?,
-        })?;
-        Ok(ExportedGpuBuffer {
-            registration,
-            buffer: self.buffer,
-        })
-    }
-}
-
-/// A completed frame. Dropping it prevents new acquisitions.
-pub struct ExportedGpuBuffer {
-    // Fields drop in declaration order: unregister before releasing the mapping.
-    registration: Registration,
-    buffer: GpuBuffer,
-}
-
-impl ExportedGpuBuffer {
-    pub fn descriptor(&self) -> BufferDescriptor {
-        self.registration.descriptor
-    }
-
-    pub fn buffer(&self) -> &GpuBuffer {
-        &self.buffer
-    }
-}
-
 /// No local publisher is listening at the descriptor's endpoint.
 #[derive(Debug, thiserror::Error)]
 #[error("GPU publisher not found")]
@@ -188,16 +190,30 @@ pub struct BufferImporter {
 }
 
 impl BufferImporter {
+    /// Retains the stream for imported buffers. Per-thread default CUDA streams
+    /// are unsupported. Connection and CUDA setup happen on each [`Self::import`].
     pub fn new(stream: Arc<CudaStream>) -> Self {
         Self { stream }
     }
 
+    /// Returns the exact stream shared by this importer and its buffers.
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
     }
 
-    /// Returns `None` for expired frames or a disconnected or interrupted exchange.
-    /// A failed connection to an absent publisher returns [`PublisherNotFound`].
+    /// Acquires a buffer from a trusted same-UID publisher and maps it read-only
+    /// in the stream's context. The returned buffer owns the mapping and can
+    /// outlive the importer, export guard, and publisher. Read-only access is
+    /// local to this mapping; peers with the FD can create writable mappings.
+    ///
+    /// The stream must be outside CUDA graph capture during import. Complete
+    /// all asynchronous reads before dropping the buffer; drop does not wait.
+    ///
+    /// Blocks for the socket exchange (200 ms timeout per I/O operation) and
+    /// CUDA import. Returns `None` for expired frames or a disconnected or
+    /// interrupted exchange. An absent publisher yields [`PublisherNotFound`].
+    /// Timeouts, invalid sizes or replies, other socket errors, and CUDA
+    /// failures return errors.
     pub fn import(&self, descriptor: &BufferDescriptor) -> Result<Option<GpuBuffer>> {
         let Some(allocation) = acquire(descriptor)? else {
             return Ok(None);
@@ -214,10 +230,7 @@ impl BufferImporter {
 
 fn acquire(descriptor: &BufferDescriptor) -> Result<Option<Allocation>> {
     let size = usize::try_from(descriptor.size)?;
-    ensure!(
-        (1..=MAX_BUFFER_SIZE).contains(&size),
-        "invalid GPU image allocation size"
-    );
+    ensure!(size > 0, "invalid GPU buffer size");
     let result = connect(&endpoint_name(&descriptor.endpoint))
         .and_then(|mut connection| request(&mut connection, descriptor.allocation, size));
     match result {
@@ -252,10 +265,7 @@ fn request(connection: &mut UnixStream, id: u64, size: usize) -> Result<Option<A
         return Ok(None);
     };
     let mapped_size = usize::try_from(receive_capacity(connection)?)?;
-    ensure!(
-        (size..=MAX_BUFFER_SIZE).contains(&mapped_size),
-        "invalid GPU mapping size"
-    );
+    ensure!(mapped_size >= size, "invalid GPU mapping size");
     Ok(Some(Allocation {
         size,
         mapped_size,
@@ -325,7 +335,7 @@ mod tests {
     fn checks_logical_size_before_sending_fd_and_capacity() -> Result<()> {
         let exporter = BufferExporter::new(test_endpoint())?;
         let registration = exporter.register(allocation()?)?;
-        let mut descriptor = registration.descriptor;
+        let mut descriptor = registration.descriptor();
         let received = acquire(&descriptor)?.ok_or_else(|| eyre!("missing FD"))?;
         assert_eq!((received.size, received.mapped_size), (4095, 4096));
         for size in [4094, 4096] {
@@ -334,12 +344,10 @@ mod tests {
                 matches!(acquire(&descriptor), Err(error) if error.to_string() == "GPU descriptor size mismatch")
             );
         }
-        for size in [0, MAX_BUFFER_SIZE as u64 + 1] {
-            descriptor.size = size;
-            assert!(
-                matches!(acquire(&descriptor), Err(error) if error.to_string() == "invalid GPU image allocation size")
-            );
-        }
+        descriptor.size = 0;
+        assert!(
+            matches!(acquire(&descriptor), Err(error) if error.to_string() == "invalid GPU buffer size")
+        );
         Ok(())
     }
 
@@ -423,10 +431,7 @@ mod tests {
         let others = (0..8)
             .map(|_| exporter.register(allocation()?))
             .collect::<Result<Vec<_>>>()?;
-        let last = exporter.register(Allocation {
-            mapped_size: MAX_BUFFER_SIZE,
-            ..allocation()?
-        })?;
+        let last = exporter.register(allocation()?)?;
         assert!(acquire(&descriptor)?.is_some());
         drop(first);
         assert!(acquire(&descriptor)?.is_none());

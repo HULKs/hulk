@@ -11,25 +11,27 @@ and with the same effective UID. A peer can remap the allocation writable.
 
 ## Usage
 
-- **Producer:** Create the exporter with `BufferExporter::new(images.entity().into())?`,
-  where `images` is the publisher. Allocate a writable buffer with
-  `exporter.allocate(stream, size)?`. After writing, finish the buffer with
-  `let exported = writable.finish()?;`. Publish
-  `exported.descriptor()` and use `exported.buffer()` for local reads.
-- **Consumer:** Call `BufferImporter::import()` with the descriptor. Skip the
-  frame if the result is `Ok(None)`.
+**Producer:** Bind the CUDA context and create a VMM allocation exportable as
+a POSIX FD. Set `size` to the payload length and `mapped_size` to the exact
+allocation capacity in bytes. Initialize every byte, including padding, and
+synchronize all producer writes before exporting.
 
-Keep both the exporter and each `ExportedGpuBuffer` alive until all intended
-consumers have imported that buffer. Publish completion alone does not confirm
-import. The example waits for an acknowledgement from the consumer.
+```rust
+let exporter = BufferExporter::new(images.entity().into())?;
+let registration = unsafe { exporter.export(handle, size, mapped_size)? };
+```
 
-Dropping an export makes new imports return `Ok(None)` while the exporter is
-alive. Dropping the exporter makes new imports fail with `PublisherNotFound`.
-Existing imports remain valid in both cases.
+Publish `registration.descriptor()`. The FD holds a reference, so you may
+release your CUDA mapping and handle after export. Keep the exporter and
+registration alive until all intended consumers have imported the allocation.
 
-Keep buffers alive until GPU reads complete. See `device_ptr()` for safety requirements.
+**Consumer:** Call `importer.import(&descriptor)` and skip `Ok(None)` frames.
+Only the imported mapping is read-only. Keep it alive until GPU reads finish.
 
-## Example
+**Reuse:** Before writing to or reusing the allocation, drop all its registrations
+and wait for all in-flight acquisitions to finish. Rule out future reads by
+waiting for every consumer to finish GPU reads and drop all imports.
+An import acknowledgement alone is insufficient.
 
 ```sh
 cargo run -p ros-z --features gpu --example gpu_pubsub
