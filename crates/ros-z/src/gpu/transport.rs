@@ -1,34 +1,33 @@
 use std::{
-    collections::VecDeque,
-    fs::File,
-    io::{self, Read, Write},
+    collections::{HashMap, hash_map::Entry},
+    io::{self, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     time::Duration,
 };
 
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, ensure};
 use cudarc::driver::{CudaStream, sys};
 use nix::sys::socket::{self, AddressFamily, MsgFlags, SockFlag, SockType, UnixAddr};
 use parking_lot::Mutex;
 
 use super::{BufferDescriptor, GpuBuffer, MAX_BUFFER_SIZE, fd};
+use crate::EndpointGlobalId;
 
 mod worker;
 
-const RETAINED_ALLOCATIONS: usize = 8;
 const TRANSPORT_TIMEOUT: Duration = Duration::from_millis(200);
 
-fn endpoint_name(endpoint: &[u8; 16]) -> String {
-    format!("ros-z-gpu-{:032x}", u128::from_be_bytes(*endpoint))
+fn endpoint_name(endpoint: &EndpointGlobalId) -> String {
+    format!("ros-z-gpu-{endpoint}")
 }
 
 struct Allocation {
@@ -39,22 +38,32 @@ struct Allocation {
     fd: OwnedFd,
 }
 
-type Allocations = Arc<Mutex<VecDeque<(u64, Arc<Allocation>)>>>;
+type Allocations = Arc<Mutex<HashMap<u64, Arc<Allocation>>>>;
 
-/// Retains a bounded window for late subscribers. Every frame has a distinct
-/// allocation, so imported buffers are never overwritten by a later frame.
+struct Registration {
+    descriptor: BufferDescriptor,
+    allocations: Weak<Mutex<HashMap<u64, Arc<Allocation>>>>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(allocations) = self.allocations.upgrade() {
+            // Release the lock before closing the shareable handle.
+            let _removed = allocations.lock().remove(&self.descriptor.allocation);
+        }
+    }
+}
+
+/// Serves each allocation while both its exported buffer and this exporter live.
 pub struct BufferExporter {
-    endpoint: [u8; 16],
-    last_id: u64,
+    endpoint: EndpointGlobalId,
     allocations: Allocations,
     stop: Arc<AtomicBool>,
     stopped: Receiver<()>,
 }
 
 impl BufferExporter {
-    pub fn new() -> Result<Self> {
-        let mut endpoint = [0; 16];
-        File::open("/dev/urandom")?.read_exact(&mut endpoint)?;
+    pub fn new(endpoint: EndpointGlobalId) -> Result<Self> {
         let listener =
             UnixListener::bind_addr(&SocketAddr::from_abstract_name(endpoint_name(&endpoint))?)?;
         listener.set_nonblocking(true)?;
@@ -71,52 +80,43 @@ impl BufferExporter {
             })?;
         Ok(Self {
             endpoint,
-            last_id: 0,
             allocations,
             stop,
             stopped,
         })
     }
 
-    pub fn allocate(
-        &mut self,
-        stream: Arc<CudaStream>,
-        size: usize,
-    ) -> Result<WritableGpuBuffer<'_>> {
+    pub fn allocate(&self, stream: Arc<CudaStream>, size: usize) -> Result<WritableGpuBuffer<'_>> {
         Ok(WritableGpuBuffer {
             exporter: self,
             buffer: GpuBuffer::allocate(stream, size)?,
         })
     }
 
-    fn register(&mut self, allocation: Allocation) -> Result<BufferDescriptor> {
+    fn register(&self, allocation: Allocation) -> Result<Registration> {
         ensure!(
             matches!(self.stopped.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "GPU descriptor worker stopped"
         );
-        self.last_id = self
-            .last_id
-            .checked_add(1)
-            .ok_or_else(|| eyre!("GPU allocation identifier exhausted"))?;
-        let descriptor = BufferDescriptor {
-            endpoint: self.endpoint,
-            allocation: self.last_id,
-            size: allocation.size as u64,
-        };
-        let mut expired = [const { None }; RETAINED_ALLOCATIONS];
+        let size = allocation.size as u64;
+        let allocation = Arc::new(allocation);
         let mut allocations = self.allocations.lock();
-        allocations.push_back((self.last_id, Arc::new(allocation)));
-        let mut mapped_bytes: usize = allocations.iter().map(|(_, item)| item.mapped_size).sum();
-        for slot in &mut expired {
-            if allocations.len() <= RETAINED_ALLOCATIONS && mapped_bytes <= MAX_BUFFER_SIZE {
-                break;
+        // A recreated exporter can reuse the same endpoint.
+        let id = loop {
+            let id = rand::random::<u64>();
+            if let Entry::Vacant(entry) = allocations.entry(id) {
+                entry.insert(allocation);
+                break id;
             }
-            mapped_bytes -= allocations[0].1.mapped_size;
-            *slot = allocations.pop_front();
-        }
-        drop(allocations);
-        drop(expired);
-        Ok(descriptor)
+        };
+        Ok(Registration {
+            descriptor: BufferDescriptor {
+                endpoint: self.endpoint,
+                allocation: id,
+                size,
+            },
+            allocations: Arc::downgrade(&self.allocations),
+        })
     }
 }
 
@@ -131,7 +131,7 @@ impl Drop for BufferExporter {
 
 /// An unpublished allocation. Dropping it discards the frame.
 pub struct WritableGpuBuffer<'a> {
-    exporter: &'a mut BufferExporter,
+    exporter: &'a BufferExporter,
     buffer: GpuBuffer,
 }
 
@@ -146,15 +146,34 @@ impl WritableGpuBuffer<'_> {
     }
 
     /// Complete producer work before making this frame available to subscribers.
-    pub fn finish(mut self) -> Result<(Arc<GpuBuffer>, BufferDescriptor)> {
+    pub fn finish(mut self) -> Result<ExportedGpuBuffer> {
         self.buffer.finish()?;
-        let buffer = Arc::new(self.buffer);
-        let descriptor = self.exporter.register(Allocation {
-            size: buffer.size(),
-            mapped_size: buffer.mapped_size(),
-            fd: buffer.export_fd()?,
+        let registration = self.exporter.register(Allocation {
+            size: self.buffer.size(),
+            mapped_size: self.buffer.mapped_size(),
+            fd: self.buffer.export_fd()?,
         })?;
-        Ok((buffer, descriptor))
+        Ok(ExportedGpuBuffer {
+            registration,
+            buffer: self.buffer,
+        })
+    }
+}
+
+/// A completed frame. Dropping it prevents new acquisitions.
+pub struct ExportedGpuBuffer {
+    // Fields drop in declaration order: unregister before releasing the mapping.
+    registration: Registration,
+    buffer: GpuBuffer,
+}
+
+impl ExportedGpuBuffer {
+    pub fn descriptor(&self) -> BufferDescriptor {
+        self.registration.descriptor
+    }
+
+    pub fn buffer(&self) -> &GpuBuffer {
+        &self.buffer
     }
 }
 
@@ -282,7 +301,16 @@ fn receive_capacity(connection: &UnixStream) -> Result<u64> {
 }
 
 #[cfg(test)]
+fn test_endpoint() -> EndpointGlobalId {
+    EndpointGlobalId::new(rand::random())
+}
+
+#[cfg(test)]
 mod tests {
+    use std::{fs::File, io::Read};
+
+    use color_eyre::eyre::eyre;
+
     use super::*;
 
     fn allocation() -> Result<Allocation> {
@@ -295,8 +323,9 @@ mod tests {
 
     #[test]
     fn checks_logical_size_before_sending_fd_and_capacity() -> Result<()> {
-        let mut exporter = BufferExporter::new()?;
-        let mut descriptor = exporter.register(allocation()?)?;
+        let exporter = BufferExporter::new(test_endpoint())?;
+        let registration = exporter.register(allocation()?)?;
+        let mut descriptor = registration.descriptor;
         let received = acquire(&descriptor)?.ok_or_else(|| eyre!("missing FD"))?;
         assert_eq!((received.size, received.mapped_size), (4095, 4096));
         for size in [4094, 4096] {
@@ -319,7 +348,7 @@ mod tests {
         use nix::poll::{PollFd, PollFlags, poll};
         use std::os::fd::AsFd;
 
-        let endpoint = u128::from(std::process::id()).to_be_bytes();
+        let endpoint = test_endpoint();
         let listener =
             UnixListener::bind_addr(&SocketAddr::from_abstract_name(endpoint_name(&endpoint))?)?;
         listener.set_nonblocking(true)?;
@@ -334,7 +363,6 @@ mod tests {
             Stall,
         }
         let exchange = |reply: Reply| -> Result<Option<Allocation>> {
-            let descriptor = descriptor.clone();
             let client = std::thread::spawn(move || acquire(&descriptor));
             let mut sockets = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
             ensure!(poll(&mut sockets, 1000_u16)? == 1, "no GPU request");
@@ -387,44 +415,49 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_eviction_from_missing_publisher() -> Result<()> {
-        let mut exporter = BufferExporter::new()?;
+    fn registrations_remain_available_until_dropped_or_exporter_stops() -> Result<()> {
+        let endpoint = test_endpoint();
+        let exporter = BufferExporter::new(endpoint)?;
         let first = exporter.register(allocation()?)?;
-        for _ in 1..RETAINED_ALLOCATIONS {
-            exporter.register(allocation()?)?;
-        }
-        assert!(acquire(&first)?.is_some());
-        let last = exporter.register(allocation()?)?;
-        assert_eq!(
-            last.allocation,
-            first.allocation + RETAINED_ALLOCATIONS as u64
-        );
-        assert!(acquire(&first)?.is_none());
-        let large = exporter.register(Allocation {
-            mapped_size: MAX_BUFFER_SIZE - 4096,
-            ..allocation()?
-        })?;
-        assert!(acquire(&last)?.is_some());
+        let descriptor = first.descriptor;
+        let others = (0..8)
+            .map(|_| exporter.register(allocation()?))
+            .collect::<Result<Vec<_>>>()?;
         let last = exporter.register(Allocation {
             mapped_size: MAX_BUFFER_SIZE,
             ..allocation()?
         })?;
-        assert!(acquire(&large)?.is_none());
-        assert!(acquire(&last)?.is_some());
+        assert!(acquire(&descriptor)?.is_some());
+        drop(first);
+        assert!(acquire(&descriptor)?.is_none());
+        for registration in &others {
+            assert!(acquire(&registration.descriptor)?.is_some());
+        }
+        assert!(acquire(&last.descriptor)?.is_some());
         drop(exporter);
-        assert!(matches!(acquire(&last), Err(error) if error.is::<PublisherNotFound>()));
+        assert!(last.allocations.upgrade().is_none());
+        assert!(matches!(acquire(&last.descriptor), Err(error) if error.is::<PublisherNotFound>()));
+
+        let replacement = BufferExporter::new(endpoint)?;
+        let current = replacement.register(allocation()?)?;
+        assert!(acquire(&descriptor)?.is_none());
+        assert!(acquire(&last.descriptor)?.is_none());
+        drop(last);
+        assert!(acquire(&current.descriptor)?.is_some());
         Ok(())
     }
 
     #[test]
-    fn switches_publishers_even_for_equal_ids() -> Result<()> {
-        let mut first = BufferExporter::new()?;
-        let mut second = BufferExporter::new()?;
-        let a = first.register(allocation()?)?;
-        let b = second.register(Allocation {
+    fn switches_between_live_publishers() -> Result<()> {
+        let first = BufferExporter::new(test_endpoint())?;
+        let second = BufferExporter::new(test_endpoint())?;
+        let first_registration = first.register(allocation()?)?;
+        let second_registration = second.register(Allocation {
             size: 42,
             ..allocation()?
         })?;
+        let a = first_registration.descriptor;
+        let b = second_registration.descriptor;
         assert!(acquire(&a)?.is_some());
         assert!(acquire(&BufferDescriptor { size: 0, ..a }).is_err());
         assert!(acquire(&b)?.is_some());
@@ -437,8 +470,9 @@ mod tests {
 
     #[test]
     fn closes_connection_after_one_request() -> Result<()> {
-        let mut exporter = BufferExporter::new()?;
-        let descriptor = exporter.register(allocation()?)?;
+        let exporter = BufferExporter::new(test_endpoint())?;
+        let registration = exporter.register(allocation()?)?;
+        let descriptor = registration.descriptor;
         let mut connection = connect(&endpoint_name(&descriptor.endpoint))?;
         assert!(request(&mut connection, descriptor.allocation, 4095)?.is_some());
         assert_eq!(connection.read(&mut [0])?, 0);
@@ -446,11 +480,8 @@ mod tests {
     }
 
     #[test]
-    fn registration_rejects_id_wraparound_and_worker_exit() -> Result<()> {
-        let mut exporter = BufferExporter::new()?;
-        exporter.last_id = u64::MAX;
-        assert!(exporter.register(allocation()?).is_err());
-        exporter.last_id = 0;
+    fn registration_rejects_worker_exit() -> Result<()> {
+        let mut exporter = BufferExporter::new(test_endpoint())?;
         let (done, stopped) = mpsc::channel();
         let actual_worker = std::mem::replace(&mut exporter.stopped, stopped);
         done.send(())?;

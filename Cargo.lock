@@ -8486,6 +8486,7 @@ dependencies = [
  "ndarray 0.16.1",
  "nix",
  "parking_lot",
+ "rand 0.9.5",
  "ros-z-cdr",
  "ros-z-derive",
  "ros-z-protocol",

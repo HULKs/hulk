@@ -143,7 +143,7 @@ fn serde_cdr_codec_roundtrips_message() {
 #[test]
 fn buffer_descriptor_roundtrips_fixed_size_cdr() {
     let original = BufferDescriptor {
-        endpoint: *b"\xff\0abcdefghijklmn",
+        endpoint: EndpointGlobalId::new(*b"\xff\0abcdefghijklmn"),
         allocation: 42,
         size: 4096,
     };

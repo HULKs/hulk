@@ -53,11 +53,8 @@ impl Client {
         }
 
         let (id, size) = self.request.split_at(8);
-        let allocation = allocations
-            .lock()
-            .iter()
-            .find(|(key, _)| key.to_le_bytes() == id)
-            .map(|(_, allocation)| allocation.clone());
+        let id = u64::from_le_bytes(id.try_into()?);
+        let allocation = allocations.lock().get(&id).cloned();
 
         // Drop a backpressured connection: retrying a partial reply could duplicate the FD.
         match allocation {
@@ -170,7 +167,7 @@ mod tests {
         sync::mpsc,
     };
 
-    use super::super::{Allocation, BufferExporter, endpoint_name, request};
+    use super::super::{Allocation, BufferExporter, endpoint_name, request, test_endpoint};
     use super::*;
 
     fn connect(exporter: &BufferExporter) -> io::Result<UnixStream> {
@@ -190,7 +187,7 @@ mod tests {
 
     #[test]
     fn fragmented_requests_allow_other_clients_and_only_stalled_requests_expire() -> Result<()> {
-        let exporter = BufferExporter::new()?;
+        let exporter = BufferExporter::new(test_endpoint())?;
         let mut fragmented = connect(&exporter)?;
         fragmented.write_all(&[0; 7])?;
         let mut other = connect(&exporter)?;
@@ -210,20 +207,20 @@ mod tests {
 
     #[test]
     fn nonreader_cannot_block_or_redirect_another_clients_fd() -> Result<()> {
-        let mut exporter = BufferExporter::new()?;
-        let mut register = |byte| -> Result<u64> {
+        let exporter = BufferExporter::new(test_endpoint())?;
+        let register = |byte| {
             let file = tempfile::tempfile()?;
             file.write_all_at(&[byte], 0)?;
-            let descriptor = exporter.register(Allocation {
+            exporter.register(Allocation {
                 size: 1,
                 mapped_size: 1,
                 fd: file.into(),
-            })?;
-            Ok(descriptor.allocation)
+            })
         };
-        let slow_id = register(11)?;
-        let healthy_id = register(42)?;
+        let slow_registration = register(11)?;
+        let healthy_registration = register(42)?;
         let mut slow = connect(&exporter)?;
+        let slow_id = slow_registration.descriptor.allocation;
         let batch = [slow_id.to_le_bytes(), 1u64.to_le_bytes()]
             .concat()
             .repeat(256);
@@ -244,6 +241,7 @@ mod tests {
             }
         }
 
+        let healthy_id = healthy_registration.descriptor.allocation;
         let allocation = request(&mut connect(&exporter)?, healthy_id, 1)?
             .ok_or_else(|| io::Error::other("missing healthy FD"))?;
         let mut byte = [0];
@@ -257,7 +255,7 @@ mod tests {
 
     #[test]
     fn full_worker_shuts_down_with_idle_clients() -> Result<()> {
-        let exporter = BufferExporter::new()?;
+        let exporter = BufferExporter::new(test_endpoint())?;
         let mut clients = Vec::new();
         for _ in 0..MAX_CLIENTS {
             clients.push(connect(&exporter)?);

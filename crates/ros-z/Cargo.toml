@@ -37,6 +37,7 @@ zenoh-ext = { workspace = true }
 cudarc = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true, features = ["socket", "uio", "user", "poll"] }
+rand = { workspace = true, optional = true }
 
 [dev-dependencies]
 serial_test = { workspace = true }
@@ -44,7 +45,7 @@ tracing-chrome = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-gpu = ["dep:cudarc", "dep:libc", "dep:nix"]
+gpu = ["dep:cudarc", "dep:libc", "dep:nix", "dep:rand"]
 nalgebra = ["dep:nalgebra"]
 ndarray = ["dep:ndarray"]
 
