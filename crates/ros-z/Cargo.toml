@@ -13,6 +13,8 @@ crate-type = ["lib"]
 arc-swap = { workspace = true }
 byteorder = { workspace = true }
 color-eyre = { workspace = true }
+cudarc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 event-listener = { workspace = true }
 itertools = { workspace = true }
 json5 = { workspace = true }
@@ -39,8 +41,14 @@ tracing-chrome = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
+gpu = ["dep:cudarc", "dep:libc"]
 nalgebra = ["dep:nalgebra"]
 ndarray = ["dep:ndarray"]
+
+[[example]]
+name = "gpu_pubsub"
+path = "examples/gpu_pubsub.rs"
+required-features = ["gpu"]
 
 [[example]]
 name = "pubsub_talker"
