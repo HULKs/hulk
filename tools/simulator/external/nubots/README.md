@@ -52,11 +52,11 @@ Referee events use the selected team names, B-Human and NUbots.
   NUbots defends positive X, so the adapter rotates the slot by half a turn.
   The selected radius also sets the ball centre height for camera projection.
   See [Play on any field](../README.md#play-on-any-field) for a 5v5 example.
-* A coarser NLopt recovery search bounds the work per reset. A search can still take
-  several wall seconds, so the soccer tests allow 15 seconds per NUbots reply.
-  Simulated time stays fixed while waiting. The foot estimate can drift after
-  slips, falls and referee placements. Localization can reset and a fallen
-  robot can stay down. These limits make it hard to compare playing strength.
+* The overlay selects NUbots' greedy landmark matching (`use_hungarian: false`).
+  NLopt repeats the assignment for every candidate pose, so a full recovery
+  search with Hungarian matching can exceed the 15-second reply deadline.
+  Greedy matching reduces the cost but can take more attempts to recover
+  after a referee placement. Simulated time stays fixed during each search.
 
 ## Localization and recovery checks
 

@@ -46,7 +46,8 @@ inline void configureField(const std::filesystem::path &dir) {
   localisation["starting_side"] = "CUSTOM";
   localisation["initial_state"] =
       std::vector<float>{-p.x(), -p.y(), std::atan2(-std::sin(p.yaw()), -std::cos(p.yaw()))};
-  // Bound the CPU cost of a relocalisation sweep in the synchronous role.
+  // Match greedily on each NLopt evaluation so a reset fits the reply deadline.
+  localisation["use_hungarian"] = false;
   localisation["step_size"] = 0.8;
   localisation["num_angles"] = 4;
   localisation["uncertainty_opt"]["maxeval"] = 40;
