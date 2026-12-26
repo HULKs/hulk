@@ -41,18 +41,15 @@ fn main() -> Result<()> {
         .first()
         .wrap_err("The simulator router has no listening endpoint")?
         .to_string();
-    let prefix = if std::env::current_dir()? == paths.root {
-        String::new()
-    } else {
-        let root = paths.root.display().to_string().replace('\'', "'\\''");
-        format!("cd '{root}' && ")
-    };
-    println!("Twix: {prefix}./twix /hulks/1 --connect {endpoint}");
+    let roster = simulator::Roster::default();
     if args.headless {
+        let configuration = args.settings.configuration(&paths, Some(endpoint))?;
+        roster.print_twix(&configuration)?;
         let directory = simulator::run_headless(
             &runtime,
-            args.settings.configuration(&paths, Some(endpoint))?,
+            configuration,
             Duration::from_secs(args.seconds.get().into()),
+            roster,
         )?;
         println!("Session saved in {}", directory.display());
     } else {
@@ -61,7 +58,7 @@ fn main() -> Result<()> {
             endpoint,
             args.settings,
             paths,
-            args.start,
+            args.start.then_some(roster),
         )?;
     }
     Ok(())

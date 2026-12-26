@@ -15,7 +15,7 @@ use super::{
 use crate::{
     bevy_mujoco::{MjcfObject, MujocoBody},
     parameters::BallParameters,
-    robotics::Robotics,
+    team::Team,
 };
 
 /// The match ball of the 2026 World Cup. The README names its author and license.
@@ -111,9 +111,9 @@ fn read_texture(texture: gltf::Texture, blob: &[u8], srgb: bool) -> color_eyre::
 
 impl BallAssets {
     pub(super) fn load(world: &mut World, model: Model) -> Self {
-        let robot = world.resource::<Robotics>();
-        let radius = robot.field_dimensions.ball_radius;
-        let parameters = robot.parameters.snapshot().typed().ball.clone();
+        let team = world.resource::<Team>();
+        let radius = team.configuration().field.dimensions.ball_radius;
+        let parameters = team.ball_parameters();
         let mut images = world.resource_mut::<Assets<Image>>();
         let base_color_texture = images.add(model.color);
         let normal_map_texture = images.add(model.normals);
@@ -155,16 +155,15 @@ pub fn spawn(commands: &mut Commands, assets: &BallAssets, transform: Transform)
 // The field and ball size are fixed for the session. Only contact and joint
 // parameters can change while the scene is active.
 pub fn update_physics(
-    robot: Res<Robotics>,
+    team: Res<Team>,
     mut assets: ResMut<ObjectVisualAssets>,
     mut balls: Query<&mut MjcfObject, With<Ball>>,
 ) {
-    let parameters = robot.parameters.snapshot();
-    let ball = &parameters.typed().ball;
-    if assets.ball.parameters == *ball {
+    let ball = team.ball_parameters();
+    if assets.ball.parameters == ball {
         return;
     }
-    assets.ball.parameters = ball.clone();
+    assets.ball.parameters = ball;
     for mut object in &mut balls {
         *object = assets.ball.mjcf_object();
     }

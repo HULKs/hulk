@@ -48,6 +48,7 @@ pub(crate) struct Match {
 impl Drop for Match {
     fn drop(&mut self) {
         self.team.cancel();
+        self.worker.stop();
         if let Some(task) = self.pending_robot.take() {
             let _ = self.team.runtime().block_on(task);
         }
@@ -204,15 +205,19 @@ impl Match {
         };
         let Some(referee) = referee else {
             row("score", 0.0, &mut |ui| {
-                theme::fixture(ui, "VS", None, compact)
+                theme::fixture(ui, "VS", None, self.team.names().labels(compact))
                     .on_hover_text("Game state comes from an external HSL GameController");
             });
             return;
         };
         let engine = referee.engine.lock().unwrap();
         let game = engine.core.get_game(false);
-        row("score", 0.0, &mut |ui| desk::score(ui, game, compact));
-        row("status", 50.0, &mut |ui| desk::status(ui, game, compact));
+        row("score", 0.0, &mut |ui| {
+            desk::score(ui, game, compact, self.team.names())
+        });
+        row("status", 50.0, &mut |ui| {
+            desk::status(ui, game, compact, self.team.names())
+        });
         row("announcement", 94.0, &mut |ui| {
             desk::announcement(ui, &engine)
         });
@@ -268,10 +273,12 @@ impl Match {
                     let add = egui::Button::new(icons::ICON_ADD.codepoint)
                         .fill(theme::INK.gamma_multiply(0.7))
                         .min_size(vec2(38.0, 30.0));
+                    // External clients receive the full, fixed roster at startup.
                     count < 5
+                        && team.can_add()
                         && ui
                             .add_enabled(self.worker.ready(), add)
-                            .on_hover_text(format!("Add a player to {}", autoref::name(side)))
+                            .on_hover_text(format!("Add a player to {}", team.names().get(side)))
                             .clicked()
                 })
                 .inner
@@ -330,7 +337,7 @@ impl Match {
                         theme::jersey_color(&selected),
                         &selected.id.number.to_string(),
                     );
-                    let name = RichText::new(autoref::name(selected.id.team));
+                    let name = RichText::new(self.team.names().get(selected.id.team));
                     ui.label(name.font(theme::display(22.0)))
                         .on_hover_text(robot_namespace(selected.id));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -341,9 +348,8 @@ impl Match {
                             || "LED: no active command".to_owned(),
                             |led| format!("LED: RGB ({}, {}, {})", led.r, led.g, led.b),
                         ));
-                        if let Some(state) = selected.io.primary.get_latest() {
-                            ui.weak(format!("{:?}", *state))
-                                .on_hover_text("Primary state");
+                        if let Some(state) = selected.io.hulk().and_then(|io| io.state_label()) {
+                            ui.weak(state).on_hover_text("Primary state");
                         }
                     });
                 });
@@ -623,7 +629,7 @@ impl Match {
     /// its cause persists and reports it again.
     fn errors(&mut self, ui: &Ui, bounds: Rect, members: Option<&[Member]>) {
         let recordings = members.unwrap_or_default().iter().filter_map(|member| {
-            let (_, error) = member.io.recording_status()?;
+            let (_, error) = member.io.hulk()?.recording_status()?;
             Some(format!("{}: {}", robot_namespace(member.id), error?))
         });
         let errors: Vec<_> = self.error.clone().into_iter().chain(recordings).collect();
@@ -690,10 +696,13 @@ fn recording(ui: &mut Ui, team: &Team) {
     let Some(member) = team.selected() else {
         return;
     };
-    let Some((directory, _)) = member.io.recording_status() else {
+    let Some(io) = member.io.hulk() else {
         return;
     };
-    let (color, description) = if member.io.mcap_enabled() {
+    let Some((directory, _)) = io.recording_status() else {
+        return;
+    };
+    let (color, description) = if io.mcap_enabled() {
         (theme::RED, "Recording MCAP.")
     } else {
         (theme::MUTED, "MCAP recording is off; logs only.")

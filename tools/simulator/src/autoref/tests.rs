@@ -8,7 +8,13 @@ fn test_field() -> crate::FieldConfiguration {
     crate::FieldConfiguration::load(&crate::Paths::test(), "hsl_small").unwrap()
 }
 fn fixture() -> (Engine, Snapshot) {
-    let engine = Engine::new(Competition::default(), test_field(), [3, 3]).unwrap();
+    let engine = Engine::new(
+        Competition::default(),
+        test_field(),
+        [3, 3],
+        Default::default(),
+    )
+    .unwrap();
     let mut snapshot = Snapshot {
         second_half_initialized: true,
         ball: Some(Ball {
@@ -609,9 +615,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
             .unwrap_or(crate::Profile::Localization),
     };
     let real_localization = config.profile.localization();
-    let team = runtime
-        .block_on(Team::new(runtime.handle().clone(), config))
-        .unwrap();
+    let team = Team::new(&runtime, config, Default::default()).unwrap();
     {
         let mut e = team.referee().unwrap().engine.lock().unwrap();
         // Keep protocol delay real; shorten only fixture setup and penalty duration.
@@ -637,9 +641,13 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
     let (app, physics) = crate::headless::scene(&team, true);
     let members = team.members();
     let all_in = |state| {
-        members
-            .iter()
-            .all(|member| member.io.primary.get_latest().is_some_and(|p| *p == state))
+        members.iter().all(|member| {
+            member
+                .hulk()
+                .primary
+                .get_latest()
+                .is_some_and(|p| *p == state)
+        })
     };
     assert!(all_in(PrimaryState::Initial));
     let mut worker = PhysicsWorker::start_team(physics.clone(), team.clone());
@@ -648,7 +656,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
         for member in &members {
             caches.push(
                 member
-                    .io
+                    .hulk()
                     .node()
                     .subscriber::<Option<types::game_controller_state::GameControllerState>>(
                         "game_controller_state",
@@ -665,22 +673,23 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
         let mut caches = Vec::new();
         for m in &members {
             let pose = m
-                .io
+                .hulk()
                 .node()
                 .subscriber::<types::localization::LocalizationEstimate>("localization/estimate")
                 .cache(1)
                 .build()
                 .await
                 .unwrap();
-            let truth =
-                m.io.node()
-                    .subscriber::<Isometry2<Ground, Field>>("ground_truth/ground_to_field")
-                    .cache(1)
-                    .build()
-                    .await
-                    .unwrap();
+            let truth = m
+                .hulk()
+                .node()
+                .subscriber::<Isometry2<Ground, Field>>("ground_truth/ground_to_field")
+                .cache(1)
+                .build()
+                .await
+                .unwrap();
             let ground = m
-                .io
+                .hulk()
                 .node()
                 .subscriber::<Option<linear_algebra::Isometry3<coordinate_systems::Robot, Ground>>>(
                     "robot_to_ground",
@@ -702,7 +711,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
                 "{label}: condition timeout; primary states: {:?}",
                 members
                     .iter()
-                    .map(|m| (m.id, m.io.primary.get_latest()))
+                    .map(|m| (m.id, m.hulk().primary.get_latest()))
                     .collect::<Vec<_>>()
             );
             thread::sleep(Duration::from_millis(10));
@@ -718,7 +727,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
     let changes = runtime
         .block_on(
             members[0]
-                .io
+                .hulk()
                 .node()
                 .subscriber::<PrimaryState>("primary_state")
                 .build(),
@@ -735,7 +744,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
     worker.reset_robot(members[0].id);
     wait("reset while paused", &mut worker, &mut || {
         members[0]
-            .io
+            .hulk()
             .primary
             .get_latest()
             .is_some_and(|p| *p == PrimaryState::Damping)
@@ -764,7 +773,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
             .unwrap_or_else(|_| {
                 panic!(
                     "missing {expected:?} after reset, primary {:?}, error {:?}",
-                    members[0].io.primary.get_latest(),
+                    members[0].hulk().primary.get_latest(),
                     worker.poll()
                 )
             });
@@ -808,12 +817,8 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
                 (crate::TeamId::Opponents, 2) => TeamColor::Green,
                 (crate::TeamId::Opponents, _) => TeamColor::Red,
             };
-            member
-                .io
-                .jersey_color(member.id.number)
-                .is_some_and(|actual| {
-                    std::mem::discriminant(&actual) == std::mem::discriminant(&expected)
-                })
+            std::mem::discriminant(&member.jerseys.color(member.id))
+                == std::mem::discriminant(&expected)
         })
     });
     {
@@ -896,7 +901,8 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
         &mut worker,
         &mut || {
             members.iter().all(|m| {
-                m.io.primary
+                m.hulk()
+                    .primary
                     .get_latest()
                     .is_some_and(|p| *p == types::primary_state::PrimaryState::Ready)
                     && m.io.away() == (m.id.team == crate::TeamId::Hulks)
@@ -962,7 +968,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
         assert!((physical - robotics).abs() < 0.003);
         assert!((controller - robotics).abs() < 0.003);
         for member in &members {
-            assert_eq!(member.io.now(), team.now());
+            assert_eq!(member.hulk().now(), team.now());
         }
         let rate = physical / elapsed;
         assert!(
@@ -983,7 +989,7 @@ fn automatic_referee_robot_roundtrip_and_physical_penalty_handling() {
     );
     let recordings: Vec<_> = members
         .iter()
-        .map(|member| member.io.recording_status().unwrap().0.to_owned())
+        .map(|member| member.hulk().recording_status().unwrap().0.to_owned())
         .collect();
     drop(poses);
     drop(worker);
@@ -1214,7 +1220,8 @@ fn all_upstream_competition_presets_parse() {
     ] {
         for (advanced, players) in [false, true].into_iter().zip(limits) {
             let preset = Competition { division, advanced };
-            let mut e = Engine::new(preset, test_field(), [players; 2]).unwrap();
+            let mut e =
+                Engine::new(preset, test_field(), [players; 2], Default::default()).unwrap();
             assert_eq!(e.core.params.competition.players_per_team, players);
             step(&mut e, &s, 0.01);
             assert_eq!(e.core.get_game(false).state, State::Ready);
@@ -1286,6 +1293,24 @@ fn manual_restart_still_places_ball_and_sent_off_player_stays_removed() {
         Penalty::SentOff
     );
 }
+#[test]
+fn referee_decisions_and_hints_use_the_selected_teams() {
+    let (mut engine, snapshot) = fixture();
+    engine.names = crate::TeamNames(["B-Human", "NUbots"]);
+    step(&mut engine, &snapshot, 0.01);
+    assert!(
+        engine
+            .events
+            .iter()
+            .any(|e| e.text == "Kickoff for B-Human")
+    );
+    let goal = Call::Goal(TeamId::Opponents);
+    assert_eq!(
+        goal.hint(engine.core.get_game(false), engine.names),
+        "Award a goal to NUbots"
+    );
+}
+
 #[test]
 fn operator_calls_apply_immediately_and_follow_core_legality() {
     let (mut e, s) = fixture();
@@ -1813,7 +1838,8 @@ fn control_packets_follow_each_lineup_across_halftime_and_additions() {
         }
     };
     for [home, away] in [[2, 3], [3, 2], [4, 0]] {
-        let mut engine = Engine::new(competition, test_field(), [home, away]).unwrap();
+        let mut engine =
+            Engine::new(competition, test_field(), [home, away], Default::default()).unwrap();
         check(&engine, home, away, Half::First);
         playing(&mut engine, &fixture().1);
         engine.call(Call::FinishHalf).unwrap();

@@ -59,7 +59,7 @@ async fn failed_startup_preserves_a_previous_attempt_that_finishes_later() -> Re
     use crate::{
         RobotId,
         network::Ports,
-        robotics::{RobotSettings, Robotics},
+        robotics::{HulkDriver, ObservationWorkers, RobotSettings},
     };
 
     let session = tempfile::tempdir()?;
@@ -95,6 +95,7 @@ async fn failed_startup_preserves_a_previous_attempt_that_finishes_later() -> Re
     // Trigger validation after the recorder is running, before loading any models.
     configuration.field.goal_height += 1.0;
     let settings = RobotSettings {
+        workers: Arc::new(ObservationWorkers::new(1)?),
         recording_directory: retry.clone(),
         player: hsl_network_messages::PlayerNumber::One,
         id: RobotId::FIRST,
@@ -105,10 +106,15 @@ async fn failed_startup_preserves_a_previous_attempt_that_finishes_later() -> Re
             team: 0,
         },
     };
-    let error = Robotics::new_robot(configuration, settings)
-        .await
-        .err()
-        .unwrap();
+    let error = HulkDriver::start(
+        configuration,
+        settings,
+        Default::default(),
+        &Default::default(),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(
         error.to_string().contains("Goal height is shared"),
         "{error:#}"
@@ -144,7 +150,7 @@ fn retry_failed_player_addition_with_recording_enabled() -> Result<()> {
     configuration.mcap_enabled = Some(true);
     let pose = crate::team::spawn_pose(&configuration.field.dimensions, 1);
     let runtime = tokio::runtime::Runtime::new()?;
-    let team = runtime.block_on(Team::new(runtime.handle().clone(), configuration))?;
+    let team = Team::new(&runtime, configuration, Default::default())?;
     let walk = models.path().join("K1_walk.onnx");
     let hidden = models.path().join("hidden");
     std::fs::rename(&walk, &hidden)?;

@@ -15,6 +15,7 @@ use tokio::runtime::Handle;
 
 mod controller;
 mod demand;
+mod driver;
 mod field;
 mod headless;
 mod hud;
@@ -22,7 +23,7 @@ pub use headless::run_headless;
 mod network;
 mod team;
 pub use field::{BallSize, FieldConfiguration};
-pub use team::{RobotId, TeamId, robot_id, robot_namespace};
+pub use team::{RobotId, Roster, TeamId, TeamNames, robot_id, robot_namespace};
 mod autoref;
 mod behavior_inputs;
 mod bevy_mujoco;
@@ -63,7 +64,8 @@ impl PreparedSimulator {
     async fn new(
         runtime: Handle,
         configuration: Configuration,
-        cancelled: std::sync::Arc<AtomicBool>,
+        cancelled: Arc<AtomicBool>,
+        roster: Roster,
     ) -> Result<Self> {
         {
             use mujoco_rs::prelude::MjSpec;
@@ -71,7 +73,7 @@ impl PreparedSimulator {
             spec.compile()?;
         }
         let assets = scene::visual::PreparedAssets::load(&configuration.paths)?;
-        let team = team::Team::new_cancellable(runtime, configuration, cancelled).await?;
+        let team = Team::new_cancellable(runtime, configuration, cancelled, roster).await?;
         team.enable_controller().await?;
         Ok(Self { team, assets })
     }
@@ -91,7 +93,7 @@ struct Application {
     error: Option<String>,
 }
 impl Application {
-    fn start(&mut self) -> Result<()> {
+    fn start(&mut self, roster: Option<Roster>) -> Result<()> {
         let config = self
             .setup
             .settings
@@ -100,7 +102,14 @@ impl Application {
         self.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = self.cancelled.clone();
         self.starting = Some(self.runtime.spawn_blocking(move || {
-            runtime.block_on(PreparedSimulator::new(runtime.clone(), config, cancelled))
+            let roster = roster.unwrap_or_default();
+            roster.print_twix(&config)?;
+            runtime.block_on(PreparedSimulator::new(
+                runtime.clone(),
+                config,
+                cancelled,
+                roster,
+            ))
         }));
         self.error = None;
         Ok(())
@@ -136,21 +145,21 @@ fn prepare(world: &mut World) {
         return;
     }
     let task = app.starting.take().unwrap();
-    let prepared = match app
+    let result = app
         .runtime
         .block_on(task)
         .map_err(color_eyre::Report::from)
-        .and_then(|v| v)
-    {
+        .and_then(|v| v);
+    let prepared = match result {
         Ok(value) => value,
         Err(error) => {
+            eprintln!("Could not start match: {error:#}");
             app.error = Some(format!("{error:#}"));
             return;
         }
     };
     let graphics = app.setup.settings.graphics;
     let team = prepared.team;
-    world.insert_resource(team.members()[0].io.clone());
     world.insert_resource(team.clone());
     world.insert_resource(graphics);
     prepared.assets.install(world);
@@ -163,7 +172,6 @@ fn prepare(world: &mut World) {
 fn end_match(world: &mut World) {
     world.remove_resource::<Match>();
     world.remove_resource::<Team>();
-    world.remove_resource::<robotics::Robotics>();
     scene::visual::clear(world);
     // All top-level 3D objects belong to this match. The window and UI camera survive.
     let roots = world
@@ -226,7 +234,7 @@ fn interface(world: &mut World) -> bevy::prelude::Result {
             None
         };
         if app.setup.ui(&mut ui, busy, &mut app.error) {
-            match app.start() {
+            match app.start(None) {
                 Ok(()) => app.setup.settings.save(),
                 Err(error) => app.error = Some(format!("{error:#}")),
             }
@@ -240,7 +248,7 @@ pub fn run(
     endpoint: String,
     settings: setup::Settings,
     paths: Paths,
-    start: bool,
+    start: Option<Roster>,
 ) -> Result<()> {
     let mut state = Application {
         runtime,
@@ -251,8 +259,8 @@ pub fn run(
         cancelled: default(),
         error: None,
     };
-    if start {
-        state.start()?;
+    if let Some(roster) = start {
+        state.start(Some(roster))?;
     }
     let exit = App::new()
         .insert_resource(state)

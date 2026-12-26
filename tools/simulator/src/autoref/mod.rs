@@ -8,7 +8,7 @@ mod tests;
 pub(crate) mod transport;
 
 use crate::TeamId;
-pub(crate) use calls::{name, short};
+pub(crate) use calls::short;
 pub(crate) use engine::{Ball, Engine, Robot, Snapshot};
 use game_controller_core::types::Side;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ pub enum RefereeMode {
 #[serde(rename_all = "snake_case")]
 pub enum Division {
     Small,
+    #[value(alias = "medium")]
     Middle,
     Large,
 }
@@ -114,11 +115,15 @@ pub(crate) struct AutoRef {
     observer: Mutex<physics::Observer>,
 }
 impl AutoRef {
-    pub async fn new(configuration: &crate::Configuration) -> color_eyre::Result<Self> {
+    pub async fn new(
+        configuration: &crate::Configuration,
+        names: crate::TeamNames,
+    ) -> color_eyre::Result<Self> {
         let engine = Arc::new(Mutex::new(Engine::new(
             configuration.competition,
             configuration.field.clone(),
             [configuration.robot_count, configuration.opponent_count],
+            names,
         )?));
         let transport = transport::Transport::new(engine.clone()).await?;
         Ok(Self {
@@ -159,6 +164,7 @@ impl AutoRef {
     }
     /// Score and clock for the LED scoreboard in the scene.
     pub fn scoreboard(&self) -> [String; 2] {
-        desk::scoreboard(self.engine.lock().unwrap().core.get_game(false))
+        let engine = self.engine.lock().unwrap();
+        desk::scoreboard(engine.core.get_game(false), engine.names)
     }
 }

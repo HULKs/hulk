@@ -4,8 +4,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bevy::prelude::Resource;
+mod cycle;
+mod startup;
+
+use bevy::prelude::Transform;
 use color_eyre::{Result, eyre::Context as _};
+pub(crate) use cycle::{HulkCycle, ObservationWorkers};
 use ros_z::{
     parameter::NodeParameters,
     prelude::*,
@@ -41,26 +45,28 @@ pub struct Configuration {
     pub mcap_enabled: Option<bool>,
 }
 
-#[derive(Resource, Clone)]
-pub struct Robotics(Arc<RobotStack>);
-impl std::ops::Deref for Robotics {
-    type Target = RobotStack;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
 pub(crate) struct RobotSettings {
+    pub workers: Arc<ObservationWorkers>,
     pub recording_directory: PathBuf,
     pub player: hsl_network_messages::PlayerNumber,
     pub id: crate::RobotId,
     pub clock: Clock,
     pub ports: crate::network::Ports,
 }
-impl Robotics {
-    pub(crate) async fn new_robot(
+impl HulkDriver {
+    pub(crate) fn needs_detections(&self) -> bool {
+        self.profile.filtering() || self.profile.localization() || self.detection_demand.active()
+    }
+
+    pub(crate) async fn start(
         configuration: Configuration,
-        settings: RobotSettings,
-    ) -> Result<Self> {
+        mut settings: RobotSettings,
+        pose: Transform,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Arc<Self>> {
+        let paths = configuration.paths.clone();
+        let match_clock = settings.clock;
+        settings.clock = Clock::logical(match_clock.now() - startup::STARTUP_TIMEOUT);
         std::fs::write(
             settings.recording_directory.join("robot.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
@@ -70,17 +76,20 @@ impl Robotics {
             }))?,
         )?;
         let runtime = Arc::new(RobotRuntime::new()?);
-        let task = tokio_util::task::AbortOnDropHandle::new(
-            runtime
-                .handle()
-                .spawn(RobotStack::new(runtime.clone(), configuration, settings)),
-        );
+        let task = tokio_util::task::AbortOnDropHandle::new(runtime.handle().spawn(Self::new(
+            runtime.clone(),
+            configuration,
+            settings,
+        )));
         let stack = task.await??;
-        Ok(Self(Arc::new(stack)))
+        startup::bootstrap(&stack, &paths, pose, &match_clock, cancelled)
+            .inspect_err(|error| stack.report_startup_error(error))?;
+        Ok(Arc::new(stack))
     }
 }
 
-pub struct RobotStack {
+pub(crate) struct HulkDriver {
+    workers: Arc<ObservationWorkers>,
     runtime: Arc<RobotRuntime>,
     telemetry: Option<Telemetry>,
     context: Arc<Context>,
@@ -90,6 +99,7 @@ pub struct RobotStack {
     tasks: Mutex<JoinSet<(&'static str, Result<()>)>>,
     _overrides: Option<tempfile::TempDir>,
     pub parameters: NodeParameters<SimulatorParameters>,
+    #[cfg(test)]
     pub field_dimensions: types::field_dimensions::FieldDimensions,
     pub profile: Profile,
     whistle: watch::Sender<Option<Time>>,
@@ -104,14 +114,13 @@ pub struct RobotStack {
     pub(crate) posture: ros_z::cache::Cache<types::fall_detection::FallDetection>,
     default_away: bool,
     game: Arc<ros_z::cache::Cache<FilteredGameControllerState>>,
-    game_state: ros_z::cache::Cache<Option<types::game_controller_state::GameControllerState>>,
     motion: ros_z::cache::Cache<MotionCommand>,
     emergency: ros_z::cache::Cache<()>,
     commands: watch::Receiver<crate::simulated_sdk::Control>,
     failure: Mutex<Option<String>>,
 }
 
-impl RobotStack {
+impl HulkDriver {
     async fn new(
         runtime: Arc<RobotRuntime>,
         configuration: Configuration,
@@ -262,11 +271,6 @@ impl RobotStack {
                 .build()
                 .await?,
         );
-        let game_state = node
-            .subscriber("game_controller_state")
-            .cache(1)
-            .build()
-            .await?;
         let motion = node
             .subscriber("behavior/motion_command")
             .cache(1)
@@ -371,6 +375,7 @@ impl RobotStack {
             });
         }
         Ok(Self {
+            workers: settings.workers,
             telemetry: None,
             runtime,
             context,
@@ -379,6 +384,7 @@ impl RobotStack {
             tasks: Mutex::new(tasks),
             _overrides: Some(overrides),
             parameters,
+            #[cfg(test)]
             field_dimensions,
             profile: configuration.profile,
             default_away,
@@ -393,7 +399,6 @@ impl RobotStack {
             safe_pose,
             posture,
             game,
-            game_state,
             motion,
             emergency,
             commands,
@@ -401,37 +406,8 @@ impl RobotStack {
         })
     }
 
-    pub fn recording_status(&self) -> Option<(&std::path::Path, Option<String>)> {
-        self.telemetry
-            .as_ref()
-            .map(|telemetry| (telemetry.directory.as_path(), telemetry.status()))
-    }
-
-    pub fn mcap_enabled(&self) -> bool {
-        self.telemetry
-            .as_ref()
-            .is_some_and(|telemetry| telemetry.mcap_enabled())
-    }
-
     pub(crate) fn report_startup_error(&self, error: &color_eyre::Report) {
         *self.failure.lock().unwrap() = Some(format!("Robot startup failed: {error:#}"));
-    }
-
-    pub fn poll(&self) -> Option<String> {
-        let mut tasks = self.tasks.lock().unwrap();
-        let mut failure = self.failure.lock().unwrap();
-        if failure.is_some() {
-            return failure.clone();
-        }
-        if let Some(result) = tasks.try_join_next() {
-            *failure = Some(match result {
-                Ok((name, Ok(()))) => format!("Simulator node {name} exited"),
-                Ok((name, Err(error))) => format!("Simulator node {name} failed: {error:#}"),
-                Err(error) => format!("Simulator task failed: {error}"),
-            });
-            tasks.abort_all();
-        }
-        failure.clone()
     }
 
     pub fn status(&self) -> String {
@@ -467,8 +443,8 @@ impl RobotStack {
         self.actuator_control_ref().clone()
     }
 
-    // Keep this guard within synchronous control application; never across an await.
-    pub(crate) fn actuator_control_ref(&self) -> watch::Ref<'_, crate::simulated_sdk::Control> {
+    // Drop this guard immediately after applying the control.
+    fn actuator_control_ref(&self) -> watch::Ref<'_, crate::simulated_sdk::Control> {
         self.commands.borrow()
     }
 
@@ -502,56 +478,13 @@ impl RobotStack {
         )?)
     }
 
-    pub fn jersey_color(&self, player: u8) -> Option<hsl_network_messages::TeamColor> {
-        let state = self.game_state.get_latest()?;
-        let team = &state.as_ref().as_ref()?.hulks_team;
-        Some(
-            if team
-                .goal_keeper_player_number
-                .is_some_and(|number| number as u8 + 1 == player)
-            {
-                team.goal_keeper_color.clone()
-            } else {
-                team.field_player_color.clone()
-            },
-        )
-    }
-
-    pub fn led_color(&self) -> Option<booster::LedColor> {
-        self.commands.borrow().led
-    }
-
-    pub(crate) fn received_second_half_initial(&self) -> bool {
-        use types::primary_state::PrimaryState;
-        self.game.get_latest().is_some_and(|game| {
-            game.half == hsl_network_messages::Half::Second
-                && game.game_state == types::filtered_game_state::FilteredGameState::Initial
-        }) && self.primary.get_latest().is_some_and(|primary| {
-            matches!(*primary, PrimaryState::Initial | PrimaryState::Penalized)
-        })
-    }
-
-    pub fn away(&self) -> bool {
-        self.game.get_latest().map_or(self.default_away, |game| {
-            game.global_field_side == types::field_dimensions::GlobalFieldSide::Away
-        })
-    }
-
     pub(crate) fn last_motion_command_time(&self) -> Option<Time> {
         self.motion.latest_stamp()
     }
 
+    #[cfg(test)]
     pub fn active_motion(&self) -> MotionCommand {
-        self.motion
-            .get_latest()
-            .map(|value| value.as_ref().clone())
-            .unwrap_or(MotionCommand::Damping)
-    }
-
-    pub fn button_event(&self, button: i32, event: booster::ButtonEventType) -> Result<()> {
-        self.runtime
-            .handle()
-            .block_on(crate::buttons::publish(&self.sdk, button, event))
+        self.motion_for_display().unwrap_or(MotionCommand::Damping)
     }
 
     #[cfg(test)]
@@ -568,16 +501,6 @@ impl RobotStack {
         Ok(())
     }
 
-    pub(crate) fn synchronize_time(&self, time: Time) -> Result<()> {
-        self.context.clock().set_time(time)?;
-        Ok(())
-    }
-
-    pub fn whistle(&self) {
-        self.whistle
-            .send_replace(Some(self.now() + crate::whistle::PULSE_DURATION));
-    }
-
     pub fn ready(&self) -> bool {
         self.readiness.ready(self.now())
     }
@@ -592,17 +515,84 @@ impl RobotStack {
                 .await
         })
     }
+}
 
-    pub fn needs_detections(&self) -> bool {
-        self.profile.filtering() || self.profile.localization() || self.detection_demand.active()
+impl HulkDriver {
+    pub(crate) fn state_label(&self) -> Option<String> {
+        self.primary.get_latest().map(|state| format!("{state:?}"))
     }
 
-    pub fn publish_frame(&self, frame: Frame) {
-        self.frames.send_replace(Some(frame));
+    pub(crate) fn penalized(&self) -> bool {
+        self.primary
+            .get_latest()
+            .is_some_and(|state| *state == types::primary_state::PrimaryState::Penalized)
+    }
+
+    pub(crate) fn motion_for_display(&self) -> Option<MotionCommand> {
+        self.motion.get_latest().map(|value| value.as_ref().clone())
+    }
+
+    pub(crate) fn recording_status(&self) -> Option<(&std::path::Path, Option<String>)> {
+        self.telemetry
+            .as_ref()
+            .map(|telemetry| (telemetry.directory.as_path(), telemetry.status()))
+    }
+
+    pub(crate) fn mcap_enabled(&self) -> bool {
+        self.telemetry
+            .as_ref()
+            .is_some_and(|telemetry| telemetry.mcap_enabled())
+    }
+
+    pub(crate) fn poll(&self) -> Option<String> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let mut failure = self.failure.lock().unwrap();
+        if failure.is_some() {
+            return failure.clone();
+        }
+        if let Some(result) = tasks.try_join_next() {
+            *failure = Some(match result {
+                Ok((name, Ok(()))) => format!("Simulator node {name} exited"),
+                Ok((name, Err(error))) => format!("Simulator node {name} failed: {error:#}"),
+                Err(error) => format!("Simulator task failed: {error}"),
+            });
+            tasks.abort_all();
+        }
+        failure.clone()
+    }
+
+    pub(crate) fn led_color(&self) -> Option<booster::LedColor> {
+        self.commands.borrow().led
+    }
+
+    pub(crate) fn received_second_half_initial(&self) -> bool {
+        use types::primary_state::PrimaryState;
+        self.game.get_latest().is_some_and(|game| {
+            game.half == hsl_network_messages::Half::Second
+                && game.game_state == types::filtered_game_state::FilteredGameState::Initial
+        }) && self.primary.get_latest().is_some_and(|primary| {
+            matches!(*primary, PrimaryState::Initial | PrimaryState::Penalized)
+        })
+    }
+
+    pub(crate) fn away(&self) -> bool {
+        self.game.get_latest().map_or(self.default_away, |game| {
+            game.global_field_side == types::field_dimensions::GlobalFieldSide::Away
+        })
+    }
+
+    pub(crate) fn synchronize_time(&self, time: Time) -> Result<()> {
+        self.context.clock().set_time(time)?;
+        Ok(())
+    }
+
+    pub(crate) fn whistle(&self) {
+        self.whistle
+            .send_replace(Some(self.now() + crate::whistle::PULSE_DURATION));
     }
 }
 
-impl Drop for RobotStack {
+impl Drop for HulkDriver {
     fn drop(&mut self) {
         let mut tasks = std::mem::take(self.tasks.get_mut().unwrap());
         let telemetry = self
@@ -675,4 +665,12 @@ pub(crate) fn transport(router: Option<&str>) -> Result<ContextBuilder> {
 #[cfg(test)]
 pub(crate) fn test_router() -> ContextBuilder {
     ContextBuilder::default().with_zenoh_config(crate::transport::loopback_router_config())
+}
+
+impl crate::buttons::ButtonInput for HulkDriver {
+    fn button_event(&self, button: i32, event: booster::ButtonEventType) -> Result<()> {
+        self.runtime
+            .handle()
+            .block_on(crate::buttons::publish(&self.sdk, button, event))
+    }
 }

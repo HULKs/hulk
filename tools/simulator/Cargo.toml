@@ -99,3 +99,6 @@ zenoh = { workspace = true }
 [dev-dependencies]
 field_mark_association = { workspace = true }
 bincode = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time", "param"] }

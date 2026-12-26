@@ -149,7 +149,7 @@ impl Default for MujocoWorld {
             robots: Vec::new(),
             balls: Vec::new(),
             spec: SyncCell::new(SceneSpec(spec)),
-            data: MjData::new(Box::new(model)),
+            data: MjData::new(Arc::new(model)),
             objects: HashMap::new(),
             shared_meshes: HashMap::new(),
             generation: 0,
@@ -438,7 +438,7 @@ impl MujocoWorld {
             *self = Self::default();
             format!("MuJoCo model compilation failed: {error}. Restart the simulator.")
         })?;
-        let mut data = MjData::new(Box::new(model));
+        let mut data = MjData::new(Arc::new(model));
         restore_state(&self.data, &mut data);
         data.forward();
         self.data = data;
@@ -839,10 +839,10 @@ mod tests {
         ] {
             let mut reference = before.data().clone();
             let mut candidate = after.data().clone();
-            // These models are exclusively owned. The integrator changes no array sizes.
-            unsafe {
-                reference.model_mut().opt_mut().integrator = integrator as i32;
-                candidate.model_mut().opt_mut().integrator = integrator as i32;
+            for data in [&mut reference, &mut candidate] {
+                let mut model = data.model().clone();
+                model.opt_mut().integrator = integrator as i32;
+                data.swap_model(Arc::new(model));
             }
             for tick in 0..100 {
                 for (i, value) in reference.ctrl_mut().iter_mut().enumerate() {
@@ -926,10 +926,9 @@ mod tests {
             ));
             app.update();
             let mut world = app.world().resource::<SharedPhysics>().lock();
-            // The model is exclusively owned; changing integrators does not resize data.
-            unsafe {
-                world.data_mut().model_mut().opt_mut().integrator = integrator as i32;
-            }
+            let mut model = world.data().model().clone();
+            model.opt_mut().integrator = integrator as i32;
+            world.data_mut().swap_model(Arc::new(model));
             let mut reference = world.data().clone();
             for tick in 0..100 {
                 let control = (tick as f64 * 0.05).sin() * 0.1;

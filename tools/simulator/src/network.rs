@@ -30,7 +30,45 @@ impl Drop for Connection {
         drain(&self.runtime, std::iter::once(&mut self.task));
     }
 }
+/// One assignment for the match, read before the HULK namespace translation.
+#[derive(Clone, Default)]
+pub(crate) struct Jerseys(Arc<Mutex<Option<hsl_network_messages::GameControllerStateMessage>>>);
+
+impl Jerseys {
+    fn update(&self, packet: &[u8]) {
+        if home_team(packet).is_some()
+            && let Ok(state) = hsl_network_messages::GameControllerStateMessage::try_from(packet)
+        {
+            *self.0.lock().unwrap() = Some(state);
+        }
+    }
+
+    pub fn color(&self, id: crate::RobotId) -> hsl_network_messages::TeamColor {
+        use hsl_network_messages::TeamColor;
+        let state = self.0.lock().unwrap();
+        let Some(state) = state.as_ref() else {
+            return match id.team {
+                TeamId::Hulks => TeamColor::Blue,
+                TeamId::Opponents => TeamColor::Red,
+            };
+        };
+        let team = match id.team {
+            TeamId::Hulks => &state.hulks_team,
+            TeamId::Opponents => &state.opponent_team,
+        };
+        if team
+            .goal_keeper_player_number
+            .is_some_and(|p| p as u8 + 1 == id.number)
+        {
+            team.goal_keeper_color.clone()
+        } else {
+            team.field_player_color.clone()
+        }
+    }
+}
+
 pub(crate) struct Network {
+    pub jerseys: Jerseys,
     clients: Arc<Mutex<Vec<(u16, TeamId)>>>,
     source: Arc<Mutex<Option<SocketAddr>>>,
     socket: Arc<UdpSocket>,
@@ -78,7 +116,9 @@ impl Network {
             team_sockets.push((team, team_socket));
         }
         let allowed = automatic.as_ref().map(|config| config.source);
+        let jerseys = Jerseys::default();
         let task = {
+            let jerseys = jerseys.clone();
             let socket = socket.clone();
             let clients = clients.clone();
             let source = source.clone();
@@ -88,6 +128,7 @@ impl Network {
                     if allowed.is_some_and(|source| source != from) {
                         continue;
                     }
+                    jerseys.update(&buffer[..size]);
                     *source.lock().unwrap() = Some(from);
                     let ports = clients.lock().unwrap().clone();
                     for (port, team) in ports {
@@ -112,7 +153,7 @@ impl Network {
                 });
             tasks.push(tokio::spawn(async move {
                 let mut buffer = [0; 65536];
-                while let Ok((size, _)) = team_socket.recv_from(&mut buffer).await {
+                while let Ok((size, _from)) = team_socket.recv_from(&mut buffer).await {
                     let destination = *team_source.lock().unwrap();
                     if let Some(destination) = destination
                         && let Err(error) = team_socket
@@ -125,6 +166,7 @@ impl Network {
             }));
         }
         Ok(Self {
+            jerseys,
             clients,
             source,
             socket,
@@ -203,12 +245,21 @@ pub(crate) fn drain<'a>(
 }
 
 // Wire offsets from RoboCupGameControlData.hpp, version 20 (158 bytes).
-// Swap identifiers, never team records: their order defines the physical side.
-fn translate_state(packet: &mut [u8]) -> bool {
+// The order of the team records defines the physical field side.
+pub(crate) fn home_team(packet: &[u8]) -> Option<TeamId> {
     if packet.len() != 158 || &packet[..4] != b"RGme" || packet[4] != 20 {
-        return false;
+        return None;
     }
-    if ![packet[18], packet[88]].contains(&24) || ![packet[18], packet[88]].contains(&5) {
+    match (packet[18], packet[88]) {
+        (24, 5) => Some(TeamId::Hulks),
+        (5, 24) => Some(TeamId::Opponents),
+        _ => None,
+    }
+}
+
+// Swap identifiers, never team records.
+fn translate_state(packet: &mut [u8]) -> bool {
+    if home_team(packet).is_none() {
         return false;
     }
     for offset in [13, 18, 88] {
@@ -230,9 +281,9 @@ fn translate_return(packet: &mut [u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn state_packet() -> Vec<u8> {
+    pub(crate) fn state_packet() -> Vec<u8> {
         let mut packet = vec![0; 158];
         packet[..4].copy_from_slice(b"RGme");
         packet[4] = 20;
@@ -248,6 +299,28 @@ mod tests {
         packet[104] = 6; // Away player 3, pick up.
         packet
     }
+    #[test]
+    fn jerseys_follow_team_numbers_and_keeper_changes() {
+        use hsl_network_messages::TeamColor::*;
+        let jerseys = Jerseys::default();
+        let mut packet = state_packet();
+        packet[19..22].copy_from_slice(&[2, 5, 1]);
+        packet[89..92].copy_from_slice(&[3, 4, 2]);
+        for _ in 0..2 {
+            jerseys.update(&packet);
+            let color = |team, number| jerseys.color(crate::RobotId { team, number });
+            assert!(matches!(color(TeamId::Hulks, 1), Green));
+            assert!(matches!(color(TeamId::Hulks, 2), Yellow));
+            assert!(matches!(color(TeamId::Opponents, 1), Black));
+            assert!(matches!(color(TeamId::Opponents, 2), White));
+            let (first, second) = packet[18..].split_at_mut(70);
+            first.swap_with_slice(second);
+        }
+        packet[21] = 2;
+        jerseys.update(&packet);
+        assert!(matches!(jerseys.color(crate::RobotId::FIRST), Yellow));
+    }
+
     #[test]
     fn adapter_preserves_side_penalties_scores_and_kickoff_with_production_parser() {
         use hsl_network_messages::{GameControllerStateMessage, GamePhase, Team};

@@ -12,12 +12,12 @@ use types::field_dimensions::FieldDimensions;
 
 use crate::{
     BallSize, Competition, Configuration, Division, FieldConfiguration, Graphics, Paths, Profile,
-    RefereeMode, TeamId, autoref, profiles,
+    RefereeMode, TeamId, profiles,
     scene::{Quality, turf::stripe_edges},
     team, theme,
 };
 
-const MAX_PLAYERS: u8 = 5;
+pub(crate) const MAX_PLAYERS: u8 = 5;
 
 #[derive(clap::Args, Serialize, Deserialize)]
 #[serde(default)]
@@ -346,7 +346,12 @@ impl Setup {
         ui.horizontal(|ui| {
             stepper(ui, TeamId::Hulks, &mut self.settings.robot_count);
             let [home, away] = [self.settings.robot_count, self.settings.opponent_count];
-            theme::fixture(ui, &format!("{home} v {away}"), None, compact);
+            theme::fixture(
+                ui,
+                &format!("{home} v {away}"),
+                None,
+                crate::TeamNames::default().labels(compact),
+            );
             stepper(ui, TeamId::Opponents, &mut self.settings.opponent_count);
         });
     }
@@ -475,7 +480,10 @@ fn admitted(settings: &Settings) -> u8 {
 }
 
 fn stepper(ui: &mut Ui, team: TeamId, count: &mut u8) {
-    let name = autoref::name(team);
+    let name = match team {
+        TeamId::Hulks => "home players",
+        TeamId::Opponents => "away players",
+    };
     let current = *count;
     for (icon, verb, enabled, next) in [
         (
@@ -827,7 +835,13 @@ fn slot(
         let focus = Stroke::new(2.0, theme::AMBER);
         painter.rect_stroke(rect, 6.0, focus, StrokeKind::Outside);
     }
-    let label = format!("{} {number}", autoref::name(team));
+    let label = format!(
+        "{} player {number}",
+        match team {
+            TeamId::Hulks => "Home",
+            TeamId::Opponents => "Away",
+        }
+    );
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::Checkbox, enabled, color.is_some(), &label)
     });

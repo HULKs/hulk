@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use bevy_egui::egui;
 use booster::{ButtonEventMsg, ButtonEventType};
 use color_eyre::{Result, eyre::eyre};
-use ros_z::time::Time;
-use types::primary_state::PrimaryState;
 
-use crate::robotics::Robotics;
+pub(crate) trait ButtonInput {
+    fn button_event(&self, button: i32, event: ButtonEventType) -> Result<()>;
+}
 
 pub async fn publish(session: &zenoh::Session, button: i32, event: ButtonEventType) -> Result<()> {
     let bytes =
@@ -20,14 +20,13 @@ pub async fn publish(session: &zenoh::Session, button: i32, event: ButtonEventTy
 
 // One second is the simulator's hold threshold, not a firmware timing guarantee.
 const HOLD: Duration = Duration::from_secs(1);
-pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct BodyButtons {
     held: Option<(i32, Instant, bool)>,
 }
 impl BodyButtons {
-    pub fn cancel(&mut self, io: &Robotics) -> Result<()> {
+    pub fn cancel(&mut self, io: &impl ButtonInput) -> Result<()> {
         if let Some((button, _, long)) = self.held.take() {
             if long {
                 io.button_event(button, ButtonEventType::LongPressEnd)?;
@@ -37,7 +36,7 @@ impl BodyButtons {
         Ok(())
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, io: &Robotics) -> Result<()> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, io: &impl ButtonInput) -> Result<()> {
         let mut rects = [egui::Rect::NOTHING; 3];
         for (button, label, help) in [
             (0, "F1", "Tap to enter Damping"),
@@ -93,7 +92,7 @@ impl BodyButtons {
         Ok(())
     }
 }
-fn release(io: &Robotics, button: i32, long: bool) -> Result<()> {
+fn release(io: &impl ButtonInput, button: i32, long: bool) -> Result<()> {
     if long {
         io.button_event(button, ButtonEventType::LongPressEnd)?;
     }
@@ -103,7 +102,7 @@ fn release(io: &Robotics, button: i32, long: bool) -> Result<()> {
     }
     Ok(())
 }
-fn press(io: &Robotics, button: i32, long: bool) -> Result<()> {
+pub(crate) fn press(io: &impl ButtonInput, button: i32, long: bool) -> Result<()> {
     io.button_event(button, ButtonEventType::PressDown)?;
     if long {
         io.button_event(button, ButtonEventType::LongPressStart)?;
@@ -112,81 +111,14 @@ fn press(io: &Robotics, button: i32, long: bool) -> Result<()> {
     release(io, button, long)
 }
 
-/// Boot through the real button handler and safe-pose check. No primary-state override
-/// survives startup, so subsequent buttons and Game Controller packets own the state.
-#[derive(Default)]
-pub struct Startup {
-    started: Option<Time>,
-    last_press: Option<Time>,
-    waiting_for_damping: bool,
-}
-impl Startup {
-    pub fn reset(io: &Robotics) -> Result<Self, String> {
-        press(io, 0, false).map_err(|error| format!("Reset button: {error:#}"))?;
-        Ok(Self {
-            waiting_for_damping: true,
-            ..Self::default()
-        })
-    }
-
-    pub fn advance(&mut self, io: &Robotics) -> Result<bool, String> {
-        let now = io.now();
-        let started = *self.started.get_or_insert(now);
-        let primary = io.primary.get_latest().map(|state| *state);
-        let active = primary
-            .is_some_and(|state| !matches!(state, PrimaryState::Damping | PrimaryState::Prepare));
-        // Team bootstrap polls again while catching up to the match clock.
-        // Once the legs are under control, only the overall bootstrap deadline applies.
-        if !self.waiting_for_damping && active && io.actuator_control().supports_standing() {
-            return Ok(true);
-        }
-        if now.duration_since(started) >= STARTUP_TIMEOUT {
-            return Err(format!(
-                "Startup could not acquire joint control: primary={primary:?}, sdk_mode={:?}, safe_pose={:?}",
-                io.actuator_control().mode,
-                io.safe_pose.get_latest()
-            ));
-        }
-        let Some(safe) = io.safe_pose.get_latest() else {
-            return Ok(false);
-        };
-        if self
-            .last_press
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
-        {
-            return Ok(false);
-        }
-        let long = match primary {
-            Some(PrimaryState::Damping)
-                if io.actuator_control().mode == booster::RobotMode::Damping =>
-            {
-                self.waiting_for_damping = false;
-                false
-            }
-            Some(PrimaryState::Prepare)
-                if !self.waiting_for_damping
-                    && *safe
-                    && io.actuator_control().mode == booster::RobotMode::Prepare
-                    && io.posture.get_latest().is_some_and(|posture| {
-                        posture.is_valid(now)
-                            && posture.posture == types::fall_detection::Posture::Upright
-                    }) =>
-            {
-                true
-            }
-            _ => return Ok(false),
-        };
-        press(io, 1, long).map_err(|error| format!("Startup button: {error:#}"))?;
-        self.last_press = Some(now);
-        Ok(false)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{path::PathBuf, sync::Arc};
-    use types::buttons::{ButtonPressType, Buttons};
+    use types::{
+        buttons::{ButtonPressType, Buttons},
+        primary_state::PrimaryState,
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn raw_body_events_reach_the_real_handler_and_primary_state_filter() {

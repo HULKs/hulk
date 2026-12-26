@@ -1,5 +1,5 @@
 use super::*;
-use crate::robotics::Configuration;
+use crate::robotics::{Configuration, HulkDriver};
 use ros_z::prelude::*;
 use types::primary_state::PrimaryState;
 
@@ -97,25 +97,25 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
         .unwrap()
         .to_string();
     let paths = crate::Paths::test();
-    let team = runtime
-        .block_on(crate::team::Team::new(
-            runtime.handle().clone(),
-            Configuration {
-                referee: crate::RefereeMode::External,
-                competition: crate::Competition::default(),
-                router: Some(endpoint),
-                location: "incheon_small".into(),
-                robot_count: 1,
-                opponent_count: 0,
-                field: crate::FieldConfiguration::load(&paths, "incheon_small").unwrap(),
-                paths,
-                profile,
-                mcap_enabled: Some(false),
-            },
-        ))
-        .unwrap();
+    let team = crate::team::Team::new(
+        &runtime,
+        Configuration {
+            referee: crate::RefereeMode::External,
+            competition: crate::Competition::default(),
+            router: Some(endpoint),
+            location: "incheon_small".into(),
+            robot_count: 1,
+            opponent_count: 0,
+            field: crate::FieldConfiguration::load(&paths, "incheon_small").unwrap(),
+            paths,
+            profile,
+            mcap_enabled: Some(false),
+        },
+        Default::default(),
+    )
+    .unwrap();
     let member = team.selected().unwrap();
-    let io = member.io;
+    let io = member.hulk();
     let (whistle, reference_camera, camera, reference_pose, pose, detected, ball_output) = runtime.block_on(async {
         let node = io.node();
         (
@@ -154,10 +154,10 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
         .expect("Initial LED command must reach the simulator");
     });
     assert_eq!(physics.lock().mode, SimulationMode::Paused);
-    validate_pause(&runtime, &io, &physics);
+    validate_pause(&runtime, io, &physics);
     // A caller polling at 10 ms cannot stop a 2 ms worker at exactly three ticks.
     let before = io.now();
-    crate::headless::run_for(&physics, Duration::from_millis(5)).unwrap();
+    crate::headless::schedule_steps(&physics, Duration::from_millis(5)).unwrap();
     let started = Instant::now();
     while physics.lock().mode == SimulationMode::Running {
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -265,9 +265,9 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
     );
     physics.lock().mode = SimulationMode::Running;
     if profile.localization() {
-        validate_localization(&runtime, &io, &physics, require_acquisition);
+        validate_localization(&runtime, io, &physics, require_acquisition);
         drop(worker);
-        drop(io);
+        drop(member);
         assert!(crate::finish_recordings().is_empty());
         router.shutdown().unwrap();
         return;
@@ -342,7 +342,7 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
     }
     eprintln!("{profile:?}: ball acquired after {:?}", started.elapsed());
     if profile.filtering() {
-        validate_filtering(&runtime, &io, &physics, &mut app, scene_pose, &ball_output);
+        validate_filtering(&runtime, io, &physics, &mut app, scene_pose, &ball_output);
     }
     use types::{
         controller_input::{Axis, Button, ControllerAxis, ControllerButton, ControllerInput},
@@ -480,15 +480,15 @@ fn validate_profile(profile: crate::Profile, require_acquisition: bool) {
     );
     assert!(worker.poll().is_none());
     if profile.body_state() {
-        validate_body_state(&runtime, &io, &physics);
+        validate_body_state(&runtime, io, &physics);
     }
     drop(worker);
-    drop(io);
+    drop(member);
     assert!(crate::finish_recordings().is_empty());
     router.shutdown().unwrap();
 }
 
-fn validate_pause(runtime: &tokio::runtime::Runtime, io: &Robotics, physics: &SharedPhysics) {
+fn validate_pause(runtime: &tokio::runtime::Runtime, io: &HulkDriver, physics: &SharedPhysics) {
     let (low, motion, frames, whistle) = runtime.block_on(async {
         let node = io.node();
         (
@@ -598,7 +598,7 @@ fn validate_pause(runtime: &tokio::runtime::Runtime, io: &Robotics, physics: &Sh
 
 fn validate_filtering(
     runtime: &tokio::runtime::Runtime,
-    io: &Robotics,
+    io: &HulkDriver,
     physics: &SharedPhysics,
     app: &mut App,
     robot_pose: Transform,
@@ -846,7 +846,11 @@ fn validate_filtering(
     );
 }
 
-fn validate_body_state(runtime: &tokio::runtime::Runtime, io: &Robotics, physics: &SharedPhysics) {
+fn validate_body_state(
+    runtime: &tokio::runtime::Runtime,
+    io: &HulkDriver,
+    physics: &SharedPhysics,
+) {
     use coordinate_systems::{Ground, Odometry, Robot};
     use linear_algebra::{Isometry3, Pose2};
     use types::{
@@ -1057,7 +1061,7 @@ fn validate_body_state(runtime: &tokio::runtime::Runtime, io: &Robotics, physics
 
 fn validate_localization(
     runtime: &tokio::runtime::Runtime,
-    io: &Robotics,
+    io: &HulkDriver,
     physics: &SharedPhysics,
     require_acquisition: bool,
 ) {

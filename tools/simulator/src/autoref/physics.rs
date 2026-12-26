@@ -100,9 +100,7 @@ impl Observer {
                     id: member.id,
                     position,
                     yaw: body.xmat[3].atan2(body.xmat[0]),
-                    penalized: member.io.primary.get_latest().is_some_and(|state| {
-                        *state == types::primary_state::PrimaryState::Penalized
-                    }),
+                    penalized: member.io.penalized(),
                 })
             })
             .collect();
@@ -144,10 +142,15 @@ impl Observer {
                     for member in members {
                         if let Some(state) = states.get_mut(&member.id) {
                             let slot = crate::team::spawn_pose(
-                                &member.io.field_dimensions,
+                                &engine.field.dimensions,
                                 member.id.number - 1,
                             );
-                            state.reset_at(world, member, engine.starting_pose(member.id, slot))?;
+                            state.reset_at(
+                                world,
+                                member,
+                                engine.starting_pose(member.id, slot),
+                                engine.away(member.id.team),
+                            )?;
                         }
                     }
                 }
@@ -185,7 +188,8 @@ fn substitute_leaves_the_original_touchline_slot_clear_for_a_kick_in() {
         ..Default::default()
     };
     for team in TeamId::ALL {
-        let mut engine = Engine::new(competition, field.clone(), [4, 4]).unwrap();
+        let mut engine =
+            Engine::new(competition, field.clone(), [4, 4], Default::default()).unwrap();
         let id = RobotId { team, number: 4 };
         let slot = team::on_field_side(team::spawn_pose(&field.dimensions, 3), team.default_away());
         let pose = engine.starting_pose(id, slot).translation;

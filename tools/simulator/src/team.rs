@@ -1,6 +1,8 @@
+pub(crate) use crate::driver::Driver;
 use crate::{
     network::Network,
-    robotics::{Configuration, RobotSettings, Robotics},
+    parameters::{BallParameters, SimulatorParameters},
+    robotics::{Configuration, HulkDriver, ObservationWorkers, RobotSettings},
 };
 use bevy::prelude::*;
 use color_eyre::{
@@ -17,39 +19,156 @@ use tokio::runtime::Handle;
 #[derive(Clone)]
 pub(crate) struct Member {
     pub id: RobotId,
-    pub io: Robotics,
+    pub io: Driver,
+    pub jerseys: crate::network::Jerseys,
     pub entity: Option<Entity>,
     pub pose: Transform,
-    _network: Arc<crate::network::Connection>,
 }
+
+#[cfg(test)]
+impl Member {
+    pub(crate) fn hulk(&self) -> &HulkDriver {
+        self.io.hulk().expect("HULK test player")
+    }
+}
+
+enum PlayerConnection {
+    Hulk(Arc<crate::network::Connection>),
+}
+
 #[derive(Resource, Clone)]
 pub(crate) struct Team(Arc<Inner>);
+enum BallSource {
+    Live(ros_z::parameter::NodeParameters<SimulatorParameters>),
+}
+
+/// A launch-time roster. Names are for the display only, never for transport or routing.
+#[derive(Default)]
+pub struct Roster {
+    pub names: TeamNames,
+}
+
+impl Configuration {
+    fn player_ids(&self) -> impl Iterator<Item = RobotId> {
+        TeamId::ALL
+            .into_iter()
+            .zip([self.robot_count, self.opponent_count])
+            .flat_map(|(team, count)| (1..=count).map(move |number| RobotId { team, number }))
+    }
+}
+
+impl Roster {
+    pub fn print_twix(&self, configuration: &Configuration) -> Result<()> {
+        let Some(endpoint) = &configuration.router else {
+            return Ok(());
+        };
+        let first = Some(RobotId::FIRST);
+        if let Some(first) = first {
+            let prefix = if std::env::current_dir()? == configuration.paths.root {
+                String::new()
+            } else {
+                let root = configuration
+                    .paths
+                    .root
+                    .display()
+                    .to_string()
+                    .replace('\'', "'\\''");
+                format!("cd '{root}' && ")
+            };
+            println!("Twix: {prefix}./twix /{first} --connect {endpoint}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TeamNames(pub [&'static str; 2]);
+
+impl Default for TeamNames {
+    fn default() -> Self {
+        Self(["HULKs", "Opponents"])
+    }
+}
+
+impl TeamNames {
+    pub fn get(self, team: TeamId) -> String {
+        self.label(team, false)
+    }
+
+    fn label(self, team: TeamId, compact: bool) -> String {
+        let (name, side) = match team {
+            TeamId::Hulks => (self.0[0], "Home"),
+            TeamId::Opponents => (self.0[1], "Away"),
+        };
+        let name = match (compact, name) {
+            (true, "Opponents") => "OPP",
+            (true, "B-Human") => "B-H",
+            (true, "NUbots") => "NUB",
+            (true, "Custom") => "EXT",
+            _ => name,
+        };
+        if self.0[0] == self.0[1] {
+            if compact {
+                format!("{name} {}", team.wire_number())
+            } else {
+                format!("{name} {side}")
+            }
+        } else {
+            name.to_owned()
+        }
+    }
+
+    pub fn labels(self, compact: bool) -> [String; 2] {
+        TeamId::ALL.map(|side| self.label(side, compact).to_uppercase())
+    }
+}
+
 struct Inner {
+    fixed_roster: bool,
+    names: TeamNames,
+    workers: Option<Arc<ObservationWorkers>>,
+    parameters: std::sync::OnceLock<BallSource>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     runtime: Handle,
     configuration: Configuration,
     clock: Clock,
     recording_directory: std::path::PathBuf,
     referee: Option<crate::autoref::AutoRef>,
-    network: tokio::sync::Mutex<Network>,
+    network: Option<tokio::sync::Mutex<Network>>,
+    jerseys: crate::network::Jerseys,
     members: Mutex<BTreeMap<RobotId, Member>>,
     selected: Mutex<RobotId>,
     controller: Mutex<Option<crate::controller::Controller>>,
 }
 impl Team {
-    pub async fn new(runtime: Handle, configuration: Configuration) -> Result<Self> {
-        Self::new_cancellable(
-            runtime,
+    pub fn new(
+        runtime: &tokio::runtime::Runtime,
+        configuration: Configuration,
+        roster: Roster,
+    ) -> Result<Self> {
+        runtime.block_on(Self::new_cancellable(
+            runtime.handle().clone(),
             configuration,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
+            Default::default(),
+            roster,
+        ))
     }
+
+    pub fn names(&self) -> TeamNames {
+        self.0.names
+    }
+
     pub async fn new_cancellable(
         runtime: Handle,
         configuration: Configuration,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
+        roster: Roster,
     ) -> Result<Self> {
+        // Startup joins threads that need a running I/O and timer driver.
+        ensure!(
+            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread,
+            "The simulator requires a multithreaded Tokio runtime"
+        );
         ensure!(
             (1..=5).contains(&configuration.robot_count),
             "Choose one to five robots"
@@ -63,7 +182,7 @@ impl Team {
         let clock = Clock::logical(Clock::wallclock().now());
         let recording_directory = crate::telemetry::session(&configuration, &clock)?;
         let mut referee = if configuration.referee == crate::RefereeMode::Automatic {
-            Some(crate::autoref::AutoRef::new(&configuration).await?)
+            Some(crate::autoref::AutoRef::new(&configuration, roster.names).await?)
         } else {
             None
         };
@@ -74,12 +193,18 @@ impl Team {
         } else {
             Network::new(3838, 3939).await?
         };
+        let parameters = std::sync::OnceLock::new();
         let team = Self(Arc::new(Inner {
+            fixed_roster: false,
+            names: roster.names,
+            workers: Some(Arc::new(ObservationWorkers::new(4)?)),
+            parameters,
             cancelled,
             runtime,
             clock,
             recording_directory,
-            network: tokio::sync::Mutex::new(network),
+            jerseys: network.jerseys.clone(),
+            network: Some(tokio::sync::Mutex::new(network)),
             referee,
             members: Mutex::new(BTreeMap::new()),
             selected: Mutex::new(RobotId::FIRST),
@@ -90,46 +215,51 @@ impl Team {
         // Allocate network endpoints serially, then warm their independent stacks
         // concurrently. Dynamic additions still serialize allocation and startup.
         let mut initial = Vec::new();
-        for (side, count) in [
-            (TeamId::Hulks, configuration.robot_count),
-            (TeamId::Opponents, configuration.opponent_count),
-        ] {
-            for index in 0..count {
-                let connection = Arc::new(team.0.network.lock().await.add_robot(side).await?);
-                initial.push((
-                    RobotId {
-                        team: side,
-                        number: index + 1,
-                    },
-                    on_field_side(spawn_pose(&field.dimensions, index), side.default_away()),
-                    connection,
-                ));
+        {
+            let mut network = team.0.network.as_ref().unwrap().lock().await;
+            for id in configuration.player_ids() {
+                let pose = on_field_side(
+                    spawn_pose(&field.dimensions, id.number - 1),
+                    id.team.default_away(),
+                );
+                let connection =
+                    PlayerConnection::Hulk(Arc::new(network.add_robot(id.team).await?));
+                initial.push((id, pose, connection));
             }
         }
-        std::thread::scope(|scope| -> Result<()> {
-            let workers: Vec<_> = initial
-                .into_iter()
-                .map(|(id, pose, connection)| {
-                    let team = &team;
-                    scope.spawn(move || {
-                        let result = team
-                            .runtime()
-                            .block_on(team.add_connected(id, pose, connection));
-                        if result.is_err() {
-                            team.cancel();
-                        }
-                        result
-                    })
-                })
-                .collect();
-            // Join every initializer before releasing the team or its recorder owners.
-            let results: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
-            for result in results {
-                result.map_err(|_| eyre!("Robot initialization panicked"))??;
+        let failure = std::sync::OnceLock::new();
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(initial.len());
+            for (id, pose, connection) in initial {
+                let (team, failure) = (&team, &failure);
+                workers.push(scope.spawn(move || {
+                    let result = team
+                        .runtime()
+                        .block_on(team.add_connected(id, pose, connection));
+                    if let Err(error) = result {
+                        // Remember the cause before siblings can report cancellation.
+                        let _ = failure.set(error);
+                        team.cancel();
+                    }
+                }));
             }
-            Ok(())
-        })?;
+            for worker in workers {
+                if worker.join().is_err() {
+                    let _ = failure.set(eyre!("Robot initialization panicked"));
+                    team.cancel();
+                }
+            }
+        });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
         for member in team.0.members.lock().unwrap().values_mut() {
+            // Members are ordered by team and player, independent of startup order.
+            if let Some(hulk) = member.io.hulk() {
+                team.0
+                    .parameters
+                    .get_or_init(|| BallSource::Live(hulk.parameters.clone()));
+            }
             if member.io.away() != member.id.team.default_away() {
                 member.pose = on_field_side(member.pose, true);
             }
@@ -148,6 +278,7 @@ impl Team {
         *self.0.controller.lock().unwrap() = Some(controller);
         Ok(())
     }
+
     pub fn referee(&self) -> Option<&crate::autoref::AutoRef> {
         self.0.referee.as_ref()
     }
@@ -184,6 +315,11 @@ impl Team {
     pub fn configuration(&self) -> &Configuration {
         &self.0.configuration
     }
+    pub fn ball_parameters(&self) -> BallParameters {
+        match self.0.parameters.get().expect("match initialized") {
+            BallSource::Live(parameters) => parameters.snapshot().typed().ball.clone(),
+        }
+    }
     pub fn members(&self) -> Vec<Member> {
         self.0.members.lock().unwrap().values().cloned().collect()
     }
@@ -218,13 +354,24 @@ impl Team {
     pub fn bind(&self, id: RobotId, entity: Entity) {
         self.0.members.lock().unwrap().get_mut(&id).unwrap().entity = Some(entity);
     }
+    pub fn can_add(&self) -> bool {
+        !self.0.fixed_roster
+    }
+
     pub async fn add(&self, side: TeamId, pose: Transform) -> Result<RobotId> {
         ensure!(
             !self.0.cancelled.load(std::sync::atomic::Ordering::Acquire),
             "Simulator stopped"
         );
+        ensure!(self.can_add(), "This match has a fixed roster");
         // Serializes allocation and startup, including dynamic additions.
-        let mut network = self.0.network.lock().await;
+        let mut network = self
+            .0
+            .network
+            .as_ref()
+            .ok_or_else(|| eyre!("Cannot add players to a motion test"))?
+            .lock()
+            .await;
         let number = (1..=5)
             .find(|number| {
                 !self.0.members.lock().unwrap().contains_key(&RobotId {
@@ -235,7 +382,8 @@ impl Team {
             .ok_or_else(|| eyre!("All five player numbers are in use"))?;
         let id = RobotId { team: side, number };
         let connection = Arc::new(network.add_robot(side).await?);
-        self.add_connected(id, pose, connection).await?;
+        self.add_connected(id, pose, PlayerConnection::Hulk(connection))
+            .await?;
         if let Some(referee) = self.referee() {
             referee.engine.lock().unwrap().add_player(id);
         }
@@ -245,44 +393,51 @@ impl Team {
         &self,
         id: RobotId,
         pose: Transform,
-        connection: Arc<crate::network::Connection>,
+        connection: PlayerConnection,
     ) -> Result<RobotId> {
-        let player = [
-            hsl_network_messages::PlayerNumber::One,
-            hsl_network_messages::PlayerNumber::Two,
-            hsl_network_messages::PlayerNumber::Three,
-            hsl_network_messages::PlayerNumber::Four,
-            hsl_network_messages::PlayerNumber::Five,
-        ][usize::from(id.number - 1)];
-        let io = Robotics::new_robot(
-            self.0.configuration.clone(),
-            RobotSettings {
-                recording_directory: crate::telemetry::robot_directory(
-                    &self.0.recording_directory,
-                    &robot_namespace(id),
-                )?,
-                player,
-                id,
-                clock: Clock::logical(self.now() - crate::simulation::STARTUP_WARMUP),
-                ports: connection.ports,
-            },
-        )
-        .await?;
         let pose = self.starting_pose(id, pose);
-        crate::simulation::bootstrap(
-            &io,
-            &self.configuration().paths,
-            pose,
-            &self.0.clock,
-            &self.0.cancelled,
-        )
-        .inspect_err(|error| io.report_startup_error(error))?;
+        let io = match connection {
+            PlayerConnection::Hulk(connection) => {
+                let player = [
+                    hsl_network_messages::PlayerNumber::One,
+                    hsl_network_messages::PlayerNumber::Two,
+                    hsl_network_messages::PlayerNumber::Three,
+                    hsl_network_messages::PlayerNumber::Four,
+                    hsl_network_messages::PlayerNumber::Five,
+                ][usize::from(id.number - 1)];
+                let io = HulkDriver::start(
+                    self.0.configuration.clone(),
+                    RobotSettings {
+                        workers: self
+                            .0
+                            .workers
+                            .clone()
+                            .ok_or_else(|| eyre!("No HULK workers in a motion test"))?,
+                        recording_directory: crate::telemetry::robot_directory(
+                            &self.0.recording_directory,
+                            &robot_namespace(id),
+                        )?,
+                        player,
+                        id,
+                        clock: self.0.clock.clone(),
+                        ports: connection.ports,
+                    },
+                    pose,
+                    &self.0.cancelled,
+                )
+                .await?;
+                Driver::Hulk {
+                    driver: io,
+                    _network: connection,
+                }
+            }
+        };
         let member = Member {
             id,
             io,
+            jerseys: self.0.jerseys.clone(),
             entity: None,
             pose,
-            _network: connection,
         };
         if let Some(controller) = self.0.controller.lock().unwrap().as_ref() {
             controller.add(id);
@@ -291,12 +446,17 @@ impl Team {
         member
             .io
             .synchronize_time(self.now())
-            .inspect_err(|error| member.io.report_startup_error(error))?;
+            .inspect_err(|error| {
+                if let Some(io) = member.io.hulk() {
+                    io.report_startup_error(error);
+                }
+            })?;
         members.insert(id, member);
         Ok(id)
     }
 }
-/// A team keeps its wire identity separate from its readable transport namespace.
+/// Stable match side and ROS-Z namespace, independent of the selected software
+/// and of which goal this side defends after halftime.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TeamId {
     #[default]
@@ -412,6 +572,7 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+    use crate::buttons::ButtonInput;
     use crate::{
         bevy_mujoco::{SharedPhysics, SimulationMode},
         simulation::PhysicsWorker,
@@ -441,7 +602,7 @@ mod runtime_tests {
             let mut readers = tokio::task::JoinSet::new();
             let mut publishers = Vec::new();
             for member in members {
-                let node = member.io.node();
+                let node = member.hulk().node();
                 let subscriber = node
                     .subscriber::<IncomingMessage>("filtered_message")
                     .build()
@@ -524,7 +685,7 @@ mod runtime_tests {
         let observations = runtime.block_on(async {
             let mut observations = Vec::new();
             for member in &members {
-                let node = member.io.node();
+                let node = member.hulk().node();
                 let filtered = node
                     .subscriber::<FilteredGameControllerState>("filtered_game_controller_state")
                     .cache(1)
@@ -573,7 +734,7 @@ mod runtime_tests {
             if let Some(side) = penalized {
                 wait(worker, || {
                     members.iter().all(|member| {
-                        member.io.primary.get_latest().is_some_and(|state| {
+                        member.hulk().primary.get_latest().is_some_and(|state| {
                             (*state == types::primary_state::PrimaryState::Penalized)
                                 == (member.id.team == side && member.id.number == 3)
                         })
@@ -635,7 +796,7 @@ mod runtime_tests {
                         .filter(|member| member.id.team == side)
                         .any(|member| {
                             matches!(
-                                member.io.active_motion(),
+                                member.hulk().active_motion(),
                                 types::motion_command::MotionCommand::Walk { .. }
                                     | types::motion_command::MotionCommand::WalkWithVelocity { .. }
                             )
@@ -684,9 +845,7 @@ mod runtime_tests {
         configuration.robot_count = 4;
         let dimensions = configuration.field.dimensions;
         let edge = dimensions.width / 2.0 + dimensions.border_strip_width;
-        let team = runtime
-            .block_on(Team::new(runtime.handle().clone(), configuration))
-            .unwrap();
+        let team = Team::new(&runtime, configuration, Default::default()).unwrap();
         let (mut app, physics) = crate::headless::scene(&team, true);
         physics.lock().mode = SimulationMode::Paused;
         let mut worker = PhysicsWorker::start_team(physics.clone(), team.clone());
@@ -708,6 +867,9 @@ mod runtime_tests {
         runtime
             .block_on(team.add(TeamId::Hulks, spawn_pose(&dimensions, 4)))
             .unwrap();
+        let packet = engine.lock().unwrap().control_packet(0);
+        assert_eq!(packet[6], 3);
+        assert_eq!(packet[18 + 10 + 3 * 4], 13); // Still on the bench.
         crate::headless::bind_scene(&mut app, &team);
         wait(&mut worker, || physics.lock().object_epoch(entity(5)) > 0);
         assert!(position(5).z < -edge);
@@ -788,11 +950,9 @@ mod runtime_tests {
                 .map(|enabled| enabled.parse::<bool>().unwrap()),
         };
         let mcap_enabled = configuration.mcap_enabled;
-        let team = runtime
-            .block_on(Team::new(runtime.handle().clone(), configuration))
-            .unwrap();
+        let team = Team::new(&runtime, configuration, Default::default()).unwrap();
         for member in team.members() {
-            let control = member.io.actuator_control();
+            let control = member.hulk().actuator_control();
             assert_eq!(
                 control.mode,
                 booster::RobotMode::Custom,
@@ -845,7 +1005,7 @@ mod runtime_tests {
                         .collect::<Vec<_>>()
                 };
                 let pose = vacant_spawn(
-                    &team.members()[0].io.field_dimensions,
+                    &team.members()[0].hulk().field_dimensions,
                     &occupied,
                     team.away(side),
                 )
@@ -887,15 +1047,15 @@ mod runtime_tests {
             .iter()
             .map(|member| {
                 if let Some(enabled) = mcap_enabled {
-                    assert_eq!(member.io.mcap_enabled(), enabled, "{}", member.id);
+                    assert_eq!(member.hulk().mcap_enabled(), enabled, "{}", member.id);
                 }
-                member.io.recording_status().unwrap().0.to_owned()
+                member.hulk().recording_status().unwrap().0.to_owned()
             })
             .collect();
         let ids = runtime.block_on(async {
             let mut ids = Vec::new();
             for member in &members {
-                let node = member.io.node();
+                let node = member.hulk().node();
                 let player = node
                     .subscriber::<hsl_network_messages::PlayerNumber>("player_number")
                     .qos(QosProfile {
@@ -932,15 +1092,15 @@ mod runtime_tests {
             );
         } else {
             for member in &members {
-                assert_eq!(member.io.now(), team.now());
+                assert_eq!(member.hulk().now(), team.now());
                 assert_eq!(
-                    *member.io.primary.get_latest().unwrap(),
+                    *member.hulk().primary.get_latest().unwrap(),
                     types::primary_state::PrimaryState::Initial,
                     "player {}: {}",
                     member.id,
-                    member.io.status()
+                    member.hulk().status()
                 );
-                assert_eq!(member.io.field_dimensions.length, 8.95);
+                assert_eq!(member.hulk().field_dimensions.length, 8.95);
             }
             // Observe the same pair of topics as the Twix map before the clock stops.
             let estimates = runtime.block_on(async {
@@ -949,7 +1109,7 @@ mod runtime_tests {
                 use types::localization::LocalizationEstimate;
                 let mut caches = Vec::new();
                 for member in &members {
-                    let node = member.io.node();
+                    let node = member.hulk().node();
                     caches.push((
                         node.subscriber::<LocalizationEstimate>("localization/estimate")
                             .cache(1)
@@ -1057,23 +1217,23 @@ mod runtime_tests {
             physics.lock().mode = SimulationMode::Running;
             wait(&mut worker, || {
                 members[0]
-                    .io
+                    .hulk()
                     .primary
                     .get_latest()
                     .is_some_and(|state| *state == types::primary_state::PrimaryState::Damping)
                     && team.now().duration_since(time) >= Duration::from_secs(1)
             });
             assert_eq!(
-                *members[0].io.primary.get_latest().unwrap(),
+                *members[0].hulk().primary.get_latest().unwrap(),
                 types::primary_state::PrimaryState::Damping
             );
             for member in &members[1..] {
                 assert_eq!(
-                    *member.io.primary.get_latest().unwrap(),
+                    *member.hulk().primary.get_latest().unwrap(),
                     types::primary_state::PrimaryState::Initial,
                     "player {}: {}",
                     member.id,
-                    member.io.status()
+                    member.hulk().status()
                 );
             }
             // Let the unpowered player fall before resetting it during live simulation.
@@ -1083,11 +1243,11 @@ mod runtime_tests {
             worker.reset_robot(members[0].id);
             wait(&mut worker, || {
                 members[0]
-                    .io
+                    .hulk()
                     .primary
                     .get_latest()
                     .is_some_and(|p| *p == types::primary_state::PrimaryState::Initial)
-                    && members[0].io.actuator_control().supports_standing()
+                    && members[0].hulk().actuator_control().supports_standing()
             });
             let restarted = team.now();
             wait(&mut worker, || {
@@ -1105,7 +1265,7 @@ mod runtime_tests {
         thread::sleep(Duration::from_millis(150));
         assert_eq!(team.now(), paused);
         for member in &members {
-            assert_eq!(member.io.now(), paused);
+            assert_eq!(member.hulk().now(), paused);
         }
         drop(worker);
         drop(members);

@@ -9862,6 +9862,7 @@ dependencies = [
  "ros-z-streams",
  "ros2",
  "rule_obstacle_composer",
+ "rustix 1.1.6",
  "safe_pose_checker",
  "search_suggestor",
  "serde",
