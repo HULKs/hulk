@@ -46,12 +46,23 @@ inline void configureField(const std::filesystem::path &dir) {
   localisation["starting_side"] = "CUSTOM";
   localisation["initial_state"] =
       std::vector<float>{-p.x(), -p.y(), std::atan2(-std::sin(p.yaw()), -std::cos(p.yaw()))};
+  // Reset at the walk-in pose before the first turn changes the odometry.
+  localisation["start_time_delay"] = 0;
   // Match greedily on each NLopt evaluation so a reset fits the reply deadline.
   localisation["use_hungarian"] = false;
   localisation["step_size"] = 0.8;
   localisation["num_angles"] = 4;
   localisation["uncertainty_opt"]["maxeval"] = 40;
   write("FieldLocalisationNLopt.yaml", localisation);
+
+  // Keep players 4 and 5 on their walk-in sides when defending a kickoff.
+  const auto slots = YAML::LoadFile("config/Formation.yaml")["modes"]["kickoff_them"]["robots"];
+  YAML::Node formation;
+  auto defenders = formation["modes"]["kickoff_them"]["robots"];
+  defenders["4"]["offset"] = slots["5"]["offset"];
+  defenders["5"]["offset"] = slots["4"]["offset"];
+  write("Formation.yaml", formation);
+
   std::filesystem::copy_file("config/bin/nusim/behaviour/PlanWalkPath.yaml",
                              dir / "PlanWalkPath.yaml");
 }

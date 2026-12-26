@@ -52,6 +52,12 @@ Referee events use the selected team names, B-Human and NUbots.
   NUbots defends positive X, so the adapter rotates the slot by half a turn.
   The selected radius also sets the ball centre height for camera projection.
   See [Play on any field](../README.md#play-on-any-field) for a 5v5 example.
+* For defensive kickoffs, the overlay swaps the field-relative targets of
+  players 4 and 5 so they walk in from their own sidelines without crossing.
+  All other formations keep the team's original targets.
+* The simulator starts localization immediately (`start_time_delay: 0`).
+  The default one-second delay resets odometry after the players have
+  already started turning toward their kickoff positions.
 * The overlay selects NUbots' greedy landmark matching (`use_hungarian: false`).
   NLopt repeats the assignment for every candidate pose, so a full recovery
   search with Hungarian matching can exceed the 15-second reply deadline.
@@ -88,11 +94,9 @@ The native get-up planner and policy retain all motion decisions. Logs identify
 each player and milliseconds since its process started, including get-up
 transitions and field localization warnings.
 
-The forward and side cases can both fail. In a local run the get-up policy
-started in all three cases. The goalkeeper recovered after the backward push.
-After the forward push and the recorded side fall its trunk was still below
-19 cm at the 17-second check. Both failures also occurred before the driver
-cleanup. The tests keep the same upright threshold in all three cases.
+The forward and side cases can both fail. If the referee moves a player
+upright, the subsequent `get-up completed` message does not establish an
+unaided recovery.
 
 In the side case the policy continues to send joint targets.
 Several targets exceed the joint ranges. Clipping them or changing the
