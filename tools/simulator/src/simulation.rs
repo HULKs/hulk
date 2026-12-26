@@ -341,11 +341,15 @@ impl Sensors {
         let camera_due = states
             .values()
             .any(|state| state.cycle.camera_due(frame_due, running));
-        if !camera_due {
+        #[cfg(all(unix, feature = "external"))]
+        let world_due = running && states.values().any(|s| s.cycle.world_due());
+        #[cfg(not(all(unix, feature = "external")))]
+        let world_due = false;
+        if !camera_due && !world_due {
             return;
         }
         let balls = crate::observations::balls(world);
-        {
+        if camera_due {
             self.robot_positions.clear();
             self.robot_positions
                 .extend(self.observations.iter().map(|(index, observation)| {
@@ -358,6 +362,27 @@ impl Sensors {
                         ),
                     )
                 }));
+        }
+        #[cfg(all(unix, feature = "external"))]
+        if world_due {
+            let frame = Arc::new(crate::observations::WorldSnapshot {
+                ball: balls.first().cloned(),
+                players: self
+                    .observations
+                    .iter()
+                    .map(|(i, o)| crate::observations::WorldPlayer {
+                        id: members[*i].id,
+                        ground_position: o.ground_to_world.translation.vector.xy(),
+                        trunk_rotation: o.robot_to_world.rotation,
+                    })
+                    .collect(),
+            });
+            for state in states.values_mut() {
+                state.cycle.set_world(&frame);
+            }
+        }
+        if !camera_due {
+            return;
         }
         self.pending_frames |= frame_due;
         // Both sequences are in slot order, excluding members without a binding.
@@ -375,9 +400,13 @@ impl Sensors {
             })
             .collect();
         let data = world.data();
+        #[cfg(all(unix, feature = "external"))]
+        let observations = team.simulator_parameters().observations;
         let capture =
             |(member, cycle, sample): (&Member, &mut RobotCycle, &crate::robot_io::Observation)| {
                 let scene = crate::observations::CameraScene {
+                    #[cfg(all(unix, feature = "external"))]
+                    observations: &observations,
                     viewer: member.id,
                     data,
                     sample,
@@ -413,10 +442,18 @@ impl Sensors {
     }
 }
 
+// All players reply concurrently. Allow the slowest deadline in addition to
+// the simulator's normal budget for startup, resets and native robot work.
+fn headless_stall_timeout(deadlines: impl Iterator<Item = Duration>) -> Duration {
+    Duration::from_secs(30).saturating_add(deadlines.max().unwrap_or_default())
+}
+
 pub struct PhysicsWorker {
     playback: Arc<Playback>,
     reset: crossbeam_channel::Sender<crate::RobotId>,
     stop: Arc<AtomicBool>,
+    #[cfg(all(unix, feature = "external"))]
+    cancel_steps: tokio_util::sync::CancellationToken,
     failure: Option<String>,
     ready: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
@@ -441,6 +478,11 @@ impl PhysicsWorker {
             return Ok(());
         }
         crate::headless::schedule_steps(&physics, duration)?;
+        let stall_timeout = headless_stall_timeout(
+            team.members()
+                .iter()
+                .map(|member| member.io.reply_timeout()),
+        );
         let mut worker = Self::start(
             physics,
             team.clone(),
@@ -458,7 +500,7 @@ impl PhysicsWorker {
                 last_tick = Instant::now();
             }
             color_eyre::eyre::ensure!(
-                last_tick.elapsed() < Duration::from_secs(30),
+                last_tick.elapsed() < stall_timeout,
                 "Simulation clock stalled"
             );
         }
@@ -479,6 +521,10 @@ impl PhysicsWorker {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        #[cfg(all(unix, feature = "external"))]
+        let cancel_steps = tokio_util::sync::CancellationToken::new();
+        #[cfg(all(unix, feature = "external"))]
+        let cancelled = cancel_steps.clone();
         let ready = Arc::new(AtomicBool::new(false));
         let initialized = ready.clone();
         let playback = Arc::new(Playback::default());
@@ -495,6 +541,8 @@ impl PhysicsWorker {
             let mut sensors = Sensors::default();
             let mut generation = None;
             let mut match_started = false;
+            #[cfg(all(unix, feature = "external"))]
+            let mut steps = crate::driver::StepBatch::default();
             while !stopped.load(Ordering::Acquire) {
                 let mut started = Instant::now();
                 if let Some(error) = team.poll_controller() {
@@ -619,6 +667,17 @@ impl PhysicsWorker {
                     // than spending an entire physics tick idle after it releases it.
                     period = Duration::from_micros(100);
                 }
+                // No driver may wait on an external process while holding the world lock.
+                #[cfg(all(unix, feature = "external"))]
+                {
+                    #[cfg(test)]
+                    let wait = benchmark.as_ref().map(|_| Instant::now());
+                    steps.finish(states.values_mut().map(|s| &mut s.cycle), &cancelled)?;
+                    #[cfg(test)]
+                    if let (Some(stats), Some(wait)) = (&mut benchmark, wait) {
+                        stats.wait(wait.elapsed());
+                    }
+                }
                 if finished {
                     break;
                 }
@@ -641,6 +700,8 @@ impl PhysicsWorker {
             playback,
             reset,
             stop,
+            #[cfg(all(unix, feature = "external"))]
+            cancel_steps,
             ready,
             failure: None,
             thread: Some(thread),
@@ -684,6 +745,8 @@ impl PhysicsWorker {
 
     pub(crate) fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(all(unix, feature = "external"))]
+        self.cancel_steps.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

@@ -44,7 +44,7 @@ impl ObservationParameters {
         Ok(())
     }
 }
-struct ObservationNoise {
+pub(crate) struct ObservationNoise {
     seed: u64,
     rng: StdRng,
 }
@@ -79,32 +79,39 @@ fn select_landmarks(objects: &mut Vec<Object<Label>>) {
 }
 
 impl ObservationNoise {
-    fn apply(
+    /// Sample only the measurement. Truth, robot attributes and the underlying
+    /// scene stay intact, even when the object drops out of this camera frame.
+    pub(crate) fn measure(
         &mut self,
-        objects: &[Object<Label>],
+        mut object: Object<Label>,
         parameters: &ObservationParameters,
-    ) -> Vec<Object<Label>> {
+    ) -> Option<Object<Label>> {
         if self.seed != parameters.seed {
             self.seed = parameters.seed;
             self.rng = StdRng::seed_from_u64(self.seed);
         }
+        if parameters.detection_dropout_probability == 0. && parameters.pixel_noise_std_dev == 0. {
+            return Some(object);
+        }
+        if self.rng.random::<f32>() < parameters.detection_dropout_probability {
+            return None;
+        }
+        let x: f32 = StandardNormal.sample(&mut self.rng);
+        let y: f32 = StandardNormal.sample(&mut self.rng);
+        let offset = linear_algebra::vector![x, y] * parameters.pixel_noise_std_dev;
+        object.bounding_box.area.min += offset;
+        object.bounding_box.area.max += offset;
+        Some(object)
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        objects: &[Object<Label>],
+        parameters: &ObservationParameters,
+    ) -> Vec<Object<Label>> {
         objects
             .iter()
-            .copied()
-            .filter_map(|mut object| {
-                if self.rng.random::<f32>() < parameters.detection_dropout_probability {
-                    return None;
-                }
-                let x: f32 = StandardNormal.sample(&mut self.rng);
-                let y: f32 = StandardNormal.sample(&mut self.rng);
-                let offset = linear_algebra::vector![
-                    x * parameters.pixel_noise_std_dev,
-                    y * parameters.pixel_noise_std_dev
-                ];
-                object.bounding_box.area.min += offset;
-                object.bounding_box.area.max += offset;
-                Some(object)
-            })
+            .filter_map(|&object| self.measure(object, parameters))
             .collect()
     }
 }
@@ -147,7 +154,22 @@ pub(crate) struct Frame {
     pub field: FieldDimensions,
 }
 
+#[cfg(all(unix, feature = "external"))]
+pub(crate) struct WorldSnapshot {
+    pub ball: Option<Ball>,
+    pub players: Vec<WorldPlayer>,
+}
+
+#[cfg(all(unix, feature = "external"))]
+pub(crate) struct WorldPlayer {
+    pub id: crate::RobotId,
+    pub ground_position: nalgebra::Vector2<f32>,
+    pub trunk_rotation: nalgebra::UnitQuaternion<f32>,
+}
+
 pub(crate) struct CameraScene<'a> {
+    #[cfg(all(unix, feature = "external"))]
+    pub observations: &'a ObservationParameters,
     pub viewer: crate::RobotId,
     pub data: &'a Data,
     pub sample: &'a Observation,
@@ -181,7 +203,7 @@ impl CameraScene<'_> {
 pub(crate) struct RobotTarget {
     pub ground: Point3<f32>,
     pub fallen: bool,
-    #[allow(dead_code)]
+    #[cfg_attr(not(all(unix, feature = "external")), allow(dead_code))]
     pub jersey: hsl_network_messages::TeamColor,
 }
 

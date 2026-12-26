@@ -158,8 +158,8 @@ a specific lifetime.
 
 * Send one optional GameController v4 return per step. The host checks its
   team and player against the assigned slot. Each team packet is one opaque
-  UDP datagram. The [network](../src/network/external.rs) broadcasts once
-  on the team's private port, excludes the external sender and forwards
+  UDP datagram. The [team relay](../src/network.rs) delivers it to native
+  and external teammates, excludes the external sender and forwards
   one copy to the referee for accounting. Oversize HSL messages still reach
   the referee for the illegal-communication rule. Only HULK playing as
   team 5 gets the [team 24 translation](../src/network.rs).

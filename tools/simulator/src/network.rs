@@ -1,4 +1,6 @@
 //! Local UDP delivery for the production message nodes.
+#[cfg(all(unix, feature = "external"))]
+pub(crate) mod external;
 use crate::TeamId;
 use color_eyre::Result;
 use std::collections::BTreeMap;
@@ -72,6 +74,8 @@ impl Jerseys {
 
 pub(crate) struct Network {
     pub jerseys: Jerseys,
+    #[cfg(all(unix, feature = "external"))]
+    external: external::Subscribers,
     clients: Clients,
     source: Arc<Mutex<Option<SocketAddr>>>,
     socket: Arc<UdpSocket>,
@@ -108,9 +112,13 @@ impl Network {
             team_sockets.push((team, relay));
         }
         let allowed = automatic.as_ref().map(|config| config.source);
+        #[cfg(all(unix, feature = "external"))]
+        let external = external::Subscribers::default();
         let jerseys = Jerseys::default();
         let task = {
             let jerseys = jerseys.clone();
+            #[cfg(all(unix, feature = "external"))]
+            let external = external.clone();
             let socket = socket.clone();
             let clients = clients.clone();
             let source = source.clone();
@@ -122,6 +130,8 @@ impl Network {
                     }
                     jerseys.update(&buffer[..size]);
                     *source.lock().unwrap() = Some(from);
+                    #[cfg(all(unix, feature = "external"))]
+                    external.deliver(None, &buffer[..size]);
                     let recipients = clients.lock().unwrap().clone();
                     for (team, ports) in recipients {
                         let mut packet = buffer[..size].to_vec();
@@ -139,6 +149,8 @@ impl Network {
         };
         let mut tasks = vec![task];
         for (team, relay) in team_sockets {
+            #[cfg(all(unix, feature = "external"))]
+            let external = external.clone();
             let clients = clients.clone();
             let socket = socket.clone();
             let team_source = source.clone();
@@ -149,7 +161,9 @@ impl Network {
                 });
             tasks.push(tokio::spawn(async move {
                 let mut buffer = [0; 65536];
-                while let Ok(size) = relay.recv(&mut buffer).await {
+                while let Ok((size, _from)) = relay.recv_from(&mut buffer).await {
+                    #[cfg(all(unix, feature = "external"))]
+                    external.deliver(Some((team, _from)), &buffer[..size]);
                     let recipients = clients.lock().unwrap().clone();
                     for (side, ports) in recipients {
                         if side == team
@@ -173,6 +187,8 @@ impl Network {
             }));
         }
         Ok(Self {
+            #[cfg(all(unix, feature = "external"))]
+            external,
             jerseys,
             clients,
             source,
@@ -507,6 +523,75 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
+
+    #[cfg(all(unix, feature = "external"))]
+    #[tokio::test]
+    async fn native_and_external_teammates_share_the_relay() -> Result<()> {
+        let mut network = Network::new(0, 0).await?;
+        let native = network.add_robot(TeamId::Hulks).await?;
+        let external = network
+            .add_external(crate::RobotId {
+                team: TeamId::Hulks,
+                number: 2,
+            })
+            .await?;
+        let socket = UdpSocket::bind(("127.0.0.1", native.ports.team)).await?;
+        let mut buffer = [0; 8];
+        let wait = std::time::Duration::from_secs(2);
+        external.send(&[], &[vec![2]]).await?;
+        let size = tokio::time::timeout(wait, socket.recv(&mut buffer)).await??;
+        assert_eq!(&buffer[..size], &[2]);
+
+        socket
+            .send_to(&[1], ("127.0.0.1", native.ports.team_relay))
+            .await?;
+        let size = tokio::time::timeout(wait, socket.recv(&mut buffer)).await??;
+        assert_eq!(&buffer[..size], &[1]);
+        assert_eq!(external.inbox.lock().unwrap().team.take(), [vec![1]]);
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "external"))]
+    #[tokio::test]
+    async fn external_player_exchanges_native_packets_with_external_controller() {
+        let controller = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let network = Network::new(0, controller.local_addr().unwrap().port())
+            .await
+            .unwrap();
+        let player = network
+            .add_external(crate::RobotId {
+                team: TeamId::Opponents,
+                number: 5,
+            })
+            .await
+            .unwrap();
+        let port = network.address().unwrap().port();
+        let state = state_packet();
+        controller
+            .send_to(&state, ("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let packets = player.inbox.lock().unwrap().state.take();
+                if !packets.is_empty() {
+                    assert_eq!(packets, [state]);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let mut reply = [0; 32];
+            reply[..7].copy_from_slice(b"RGrt\x04\x05\x05");
+            player.send(&reply, &[]).await.unwrap();
+            let mut buffer = [0; 64];
+            let (n, from) = controller.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(from.port(), port);
+            assert_eq!(buffer[..n], reply);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn fans_out_raw_packets_and_preserves_every_robot_return() {
         let returns = UdpSocket::bind("127.0.0.1:0").await.unwrap();

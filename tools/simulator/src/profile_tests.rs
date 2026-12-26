@@ -4,6 +4,16 @@ use ros_z::prelude::*;
 use types::primary_state::PrimaryState;
 
 #[test]
+fn headless_watchdog_allows_one_concurrent_reply_window() {
+    let timeout = |deadlines: &[u64]| {
+        headless_stall_timeout(deadlines.iter().copied().map(Duration::from_secs))
+    };
+    assert_eq!(timeout(&[0, 0]), Duration::from_secs(30));
+    assert_eq!(timeout(&[0, 15, 60, 60]), Duration::from_secs(90));
+    assert_eq!(timeout(&[15, 15]), Duration::from_secs(45));
+}
+
+#[test]
 fn playback_recovers_late_wakeups_and_periodic_camera_work() {
     let mut pacing = Pacing::new();
     let step = Duration::from_millis(2);

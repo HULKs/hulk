@@ -30,7 +30,7 @@ const ROOMY: f32 = 1060.0;
 pub(crate) struct Match {
     // Stop and join physics before the team drops its node resources.
     worker: simulation::PhysicsWorker,
-    _selection: tokio_util::task::AbortOnDropHandle<()>,
+    _selection: Option<tokio_util::task::AbortOnDropHandle<()>>,
     physics: SharedPhysics,
     team: Team,
     buttons: BodyButtons,
@@ -50,6 +50,10 @@ impl Drop for Match {
     fn drop(&mut self) {
         self.team.cancel();
         self.worker.stop();
+        #[cfg(all(unix, feature = "external"))]
+        if let Err(error) = self.team.stop_external(self.error.is_some()) {
+            tracing::error!("Failed to stop external players: {error:#}");
+        }
         if let Some(task) = self.pending_robot.take() {
             let _ = self.team.runtime().block_on(task);
         }
