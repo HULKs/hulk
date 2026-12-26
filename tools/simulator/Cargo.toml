@@ -1,0 +1,113 @@
+[package]
+name = "simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+default-run = "simulator"
+
+[features]
+mcp = ["dep:rmcp", "dep:ros-z-debug", "dep:schemars", "tokio/process", "tokio/io-std"]
+
+[[bin]]
+name = "simulator-mcp"
+path = "src/bin/simulator_mcp.rs"
+required-features = ["mcp"]
+
+[dependencies]
+ball_filter = { workspace = true }
+ball_state_composer = { workspace = true }
+behavior_node = { workspace = true }
+bevy = { workspace = true, features = [
+  "3d_bevy_render",
+  "bevy_log",
+  "bevy_sprite_render",
+  "bevy_winit",
+  "x11",
+  "wayland",
+  "multi_threaded",
+  "png",
+  "mesh_picking",
+] }
+bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts", "manage_clipboard"] }
+booster = { workspace = true }
+button_event_bridge = { workspace = true }
+button_event_handler = { workspace = true }
+bytes = "1"
+camera_matrix_calculator = { workspace = true }
+cdr = { workspace = true }
+clap = { workspace = true }
+color-eyre = { workspace = true }
+crossbeam-channel = "0.5"
+controller_handler = { workspace = true }
+coordinate_systems = { workspace = true }
+egui_material_icons = { version = "0.8", default-features = false, features = ["outline"] }
+enum-map = "2.7"
+fall_detection = { workspace = true }
+game_controller_autoreferee = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }
+game_controller_core = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }
+game_controller_filter = { workspace = true }
+game_controller_msgs = { git = "https://github.com/RoboCup-HumanoidSoccerLeague/GameController", rev = "b2955dd83dda9bb610b4ef9f9eb6228e11e1f95d" }
+game_controller_state_filter = { workspace = true }
+geometry = { workspace = true }
+global_parameter_provider = { workspace = true }
+ground_provider = { workspace = true }
+hardware_interface = { workspace = true }
+hsl_network_messages = { workspace = true }
+json5 = { workspace = true }
+kinematics = { workspace = true }
+kinematics_provider = { workspace = true }
+led_handler = { workspace = true }
+linear_algebra = { workspace = true }
+localization-3d = { workspace = true }
+log = { workspace = true }
+low_state_bridge = { workspace = true }
+mcap = { workspace = true }
+message_filter = { workspace = true }
+message_handler = { workspace = true }
+motion = { workspace = true }
+motion_inference = { workspace = true }
+mujoco-rs = { git = "https://github.com/davidhozic/mujoco-rs", rev = "86999bc87ed58e97df6a71f930d60b2cd4fdf1d4", features = [
+  "download-dynamic-mujoco",
+] }
+nalgebra = { workspace = true }
+obstacle_filter = { workspace = true }
+odometry = { workspace = true }
+# Supply motion_inference's runtime on hosts without ORT_LIB_PATH.
+ort = { workspace = true, features = ["download-binaries", "tls-rustls"] }
+player_states_receiver = { workspace = true }
+primary_state_filter = { workspace = true }
+projection = { workspace = true }
+rand = { workspace = true }
+rand_distr = { workspace = true }
+rayon = "1.11"
+repository = { workspace = true }
+rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io"], optional = true }
+ros-z = { workspace = true }
+ros-z-debug = { workspace = true, optional = true }
+ros-z-protocol = { workspace = true }
+ros-z-streams = { workspace = true }
+ros2 = { workspace = true }
+rule_obstacle_composer = { workspace = true }
+safe_pose_checker = { workspace = true }
+schemars = { version = "1", optional = true }
+search_suggestor = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml = "0.9"
+socket2 = { workspace = true }
+support_foot_estimator = { workspace = true }
+team_ball_filter = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+types = { workspace = true }
+visual_kick_ball_selector = { workspace = true }
+whistle_filter = { workspace = true }
+world_to_field_provider = { workspace = true }
+zenoh = { workspace = true }
+
+[dev-dependencies]
+field_mark_association = { workspace = true }
+bincode = { workspace = true }

@@ -1,0 +1,6 @@
+{
+  // Capture ROS-Z topics in this robot's namespace.
+  mcap_enabled: false,
+  topics: ["**"],
+  queue_capacity: 8192,
+}
