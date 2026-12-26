@@ -15,6 +15,8 @@ pub struct ExternalPlayer {
 }
 
 pub(super) struct Match {
+    #[cfg(test)]
+    pub reports: Mutex<Vec<tests::Report>>,
     pub endpoint: Arc<Endpoint>,
     pub away: AtomicBool,
     team: crate::TeamId,
@@ -34,6 +36,8 @@ impl Match {
         clock: ros_z::time::Clock,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            reports: Default::default(),
             endpoint,
             team,
             clock,

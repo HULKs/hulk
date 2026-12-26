@@ -175,6 +175,18 @@ impl Engine {
         game_controller_msgs::ControlMessage::new(&game, &params, sequence, false).into()
     }
 
+    // A shortened integration match still starts with a fresh controller,
+    // including the initial primary timer and the normal side change.
+    #[cfg(all(test, unix, feature = "external"))]
+    pub(crate) fn set_test_timing(&mut self, half: Duration) {
+        assert_eq!(self.core.get_time(), Duration::ZERO);
+        let mut params = self.core.params.clone();
+        params.competition.half_duration = half;
+        params.competition.half_time_break_duration = Duration::from_secs(4);
+        params.competition.set_plays[SetPlay::KickOff].ready_duration = Duration::from_secs(15);
+        self.core = GameController::new(params, Box::new(self.journal.clone()));
+    }
+
     fn config(field: &FieldConfiguration) -> Config {
         let f = field.dimensions;
         // Hulk measures between line centers, upstream measures outer line edges.

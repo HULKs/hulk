@@ -1,8 +1,87 @@
 mod lifecycle;
+mod motion;
+mod soccer;
 
 use super::*;
 use crate::{bevy_mujoco::SimulationMode, simulation::PhysicsWorker};
 use std::{fs, thread, time::Instant};
+
+// Host-only measurements. Associate each return with the body sample that
+// prompted it, before asynchronous UDP delivery can change the ordering.
+pub(super) struct Report {
+    sample: Sample,
+    status: game_controller_msgs::StatusMessage,
+}
+
+pub(super) struct Sample {
+    trunk: [f32; 2],
+    ground: [f32; 2],
+    previous_ball: Option<nalgebra::Vector2<f32>>,
+}
+
+#[derive(Default)]
+pub(super) struct FrameHistory {
+    pub(super) camera_ball: Option<[f64; 3]>,
+    previous_ball: Option<nalgebra::Vector2<f32>>,
+}
+
+impl FrameHistory {
+    pub(super) fn capture(
+        &mut self,
+        body: &Observation,
+        camera: bool,
+        world: Option<&crate::observations::WorldSnapshot>,
+    ) -> Sample {
+        let ground = body.ground_to_world;
+        let previous_ball = self.previous_ball;
+        if camera || world.is_some() {
+            let ball = self
+                .camera_ball
+                .take()
+                .or_else(|| world?.ball.as_ref().map(|b| b.position));
+            self.previous_ball = ball.map(|p| {
+                let point = nalgebra::Point3::from(p.map(|v| v as f32));
+                ground.inverse_transform_point(&point).coords.xy()
+            });
+        }
+        Sample {
+            trunk: body.robot_to_world.translation.vector.xy().into(),
+            ground: ground.translation.vector.xy().into(),
+            previous_ball,
+        }
+    }
+}
+
+impl Sample {
+    pub(super) fn record(
+        self,
+        driver: &ExternalDriver,
+        packets: Option<&wire::MatchOutput>,
+    ) -> Result<()> {
+        if let (Some(game), Some(packets)) = (&driver.game, packets)
+            && !packets.game_controller_return.is_empty()
+        {
+            let status = game_controller_msgs::StatusMessage::try_from(
+                bytes::Bytes::copy_from_slice(&packets.game_controller_return),
+            )
+            .map_err(|e| color_eyre::eyre::eyre!("invalid status: {e}"))?;
+            game.reports.lock().unwrap().push(Report {
+                sample: self,
+                status,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl ExternalDriver {
+    fn observe(
+        &self,
+        observer: impl Fn(Time, &Observation, &Control) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        assert!(self.observer.set(Box::new(observer)).is_ok());
+    }
+}
 
 fn configuration() -> Configuration {
     let paths = crate::Paths::test();
@@ -287,6 +366,69 @@ fn pause_preserves_time_and_reset_replaces_session() {
         "{text}"
     );
     assert_eq!(text.matches("stop").count(), 2);
+}
+
+/// Check every observation from t=3 to t=63, inclusive. No observations are
+/// sent back to the client other than its ordinary body sensors.
+#[test]
+#[ignore = "set K1_STAND_CLIENT and K1_STAND_CWD to an external stand fixture"]
+fn unaided_stand() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let config = configuration();
+    let driver = runtime.block_on(ExternalDriver::start(
+        &config,
+        Path::new(&std::env::var("K1_STAND_CLIENT")?),
+        Path::new(&std::env::var("K1_STAND_CWD")?),
+        None,
+    ))?;
+    #[derive(Debug, Default)]
+    struct Standing {
+        samples: usize,
+        origin: Option<nalgebra::Vector2<f32>>,
+        min_height: f32,
+        max_tilt_deg: f32,
+        max_drift: f32,
+    }
+    let metrics = Arc::new(Mutex::new(Standing {
+        min_height: f32::INFINITY,
+        ..Default::default()
+    }));
+    let observed = metrics.clone();
+    driver.observe(move |time, body, control| {
+        if time < Time::from_nanos(3_000_000_000) {
+            return Ok(());
+        }
+        let mut stats = observed.lock().unwrap();
+        let pose = &body.robot_to_world;
+        let height = pose.translation.z;
+        let xy = pose.translation.vector.xy();
+        let drift = (xy - *stats.origin.get_or_insert(xy)).norm();
+        let tilt = (pose.rotation * nalgebra::Vector3::z())
+            .angle(&nalgebra::Vector3::z())
+            .to_degrees();
+        if !(height >= 0.45
+            && tilt <= 20.0
+            && drift <= 0.20
+            && body.support.is_some()
+            && control.supports_standing())
+        {
+            return Err(format!(
+                "stand failed at {time:?}: height={height}, tilt={tilt}, drift={drift}, support={:?}, active legs={}",
+                body.support,
+                control.supports_standing()
+            ));
+        }
+        stats.samples += 1;
+        stats.min_height = stats.min_height.min(height);
+        stats.max_tilt_deg = stats.max_tilt_deg.max(tilt);
+        stats.max_drift = stats.max_drift.max(drift);
+        Ok(())
+    });
+    run_motion(&runtime, config, driver, Duration::from_millis(63_002))?;
+    let stats = metrics.lock().unwrap();
+    println!("{stats:?}");
+    assert_eq!(stats.samples, 30001);
+    Ok(())
 }
 
 #[test]
