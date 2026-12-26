@@ -1,18 +1,11 @@
 //! Use the same robot bindings, physics worker and clock as the interactive scene.
-use std::{
-    path::PathBuf,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, time::Duration};
 
 use bevy::prelude::*;
-use color_eyre::{
-    Result,
-    eyre::{ensure, eyre},
-};
+use color_eyre::eyre::{Result, ensure};
 
 use crate::{
-    Configuration,
+    Configuration, Roster,
     bevy_mujoco::{MujocoWorldPlugin, SharedPhysics, SimulationMode},
     scene::{ball, field, goal, robot, stadium},
     simulation::PhysicsWorker,
@@ -43,9 +36,8 @@ pub(crate) fn scene(team: &Team, with_ball: bool) -> (App, SharedPhysics) {
     }
     app.world_mut().spawn(stadium::barrier(&field.dimensions));
     if with_ball {
-        let member = team.selected().expect("a new team has a starting player");
-        let parameters = member.io.parameters.snapshot().typed().ball.clone();
-        let radius = member.io.field_dimensions.ball_radius.into();
+        let parameters = team.ball_parameters();
+        let radius = field.dimensions.ball_radius.into();
         app.world_mut().spawn((
             ball::mjcf_object(radius, parameters),
             Transform::default(),
@@ -58,7 +50,7 @@ pub(crate) fn scene(team: &Team, with_ball: bool) -> (App, SharedPhysics) {
 }
 
 /// Stop on the first physics tick at or beyond the requested duration.
-pub(crate) fn run_for(physics: &SharedPhysics, duration: Duration) -> Result<()> {
+pub(crate) fn schedule_steps(physics: &SharedPhysics, duration: Duration) -> Result<()> {
     let mut world = physics.lock();
     let step = Duration::from_secs_f64(world.data().model_opt().timestep);
     let steps = duration.as_nanos().div_ceil(step.as_nanos());
@@ -69,38 +61,22 @@ pub(crate) fn run_for(physics: &SharedPhysics, duration: Duration) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn run_for(physics: SharedPhysics, team: &Team, duration: Duration) -> Result<()> {
+    PhysicsWorker::run_for(physics, team.clone(), duration)
+}
+
 /// Run for a fixed amount of simulation time and return the session directory.
 pub fn run_headless(
     runtime: &tokio::runtime::Runtime,
     configuration: Configuration,
     duration: Duration,
+    roster: Roster,
 ) -> Result<PathBuf> {
     let result = (|| {
-        let team = runtime.block_on(Team::new(runtime.handle().clone(), configuration))?;
+        let team = Team::new(runtime, configuration, roster)?;
         let (_app, physics) = scene(&team, true);
-        let end = team.now() + duration;
-        run_for(&physics, duration)?;
-        let mut worker = PhysicsWorker::start_team(physics, team.clone());
-        let mut previous = team.now();
-        let mut last_tick = Instant::now();
-        while previous < end {
-            if let Some(error) = worker.poll() {
-                return Err(eyre!(error));
-            }
-            let now = team.now();
-            if now > previous {
-                previous = now;
-                last_tick = Instant::now();
-            }
-            ensure!(
-                last_tick.elapsed() < Duration::from_secs(30),
-                "Simulation clock stalled"
-            );
-            if now < end {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-        Ok(team.recording_directory().to_owned())
+        run_for(physics, &team, duration)?;
+        Ok::<_, color_eyre::Report>(team.recording_directory().to_owned())
     })();
     let errors = crate::finish_recordings();
     let directory = result?;

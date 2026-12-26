@@ -91,10 +91,11 @@ struct Handler {
 pub(crate) struct Engine {
     pub core: GameController,
     lineup: enum_map::EnumMap<Side, u8>,
+    pub(super) names: crate::TeamNames,
     pub enabled: bool,
     pub events: VecDeque<Event>,
     pub returns: BTreeMap<(u8, u8), Duration>,
-    field: FieldConfiguration,
+    pub(super) field: FieldConfiguration,
     referee: Autoreferee,
     was_enabled: bool,
     journal: Journal,
@@ -113,6 +114,7 @@ impl Engine {
         competition: Competition,
         field: FieldConfiguration,
         [home, away]: [u8; 2],
+        names: crate::TeamNames,
     ) -> color_eyre::Result<Self> {
         let params = Params {
             competition: competition.params()?,
@@ -128,6 +130,7 @@ impl Engine {
         };
         let journal = Journal::default();
         Ok(Self {
+            names,
             lineup: enum_map! { Side::Home => home, Side::Away => away },
             core: GameController::new(params, Box::new(journal.clone())),
             referee: Autoreferee::new(Self::config(&field)),
@@ -256,7 +259,7 @@ impl Engine {
                 time,
                 origin,
                 true,
-                calls::describe(&action, self.core.get_game(false)),
+                calls::describe(&action, self.core.get_game(false), self.names),
             );
         }
     }
@@ -294,7 +297,7 @@ impl Engine {
     pub fn call(&mut self, call: Call) -> Result<(), String> {
         self.collect_events(Origin::Automatic);
         if !self.allowed(call) {
-            let reason = call.refusal(self.core.get_game(false));
+            let reason = call.refusal(self.core.get_game(false), self.names);
             self.log(
                 self.core.get_time(),
                 Origin::Operator,

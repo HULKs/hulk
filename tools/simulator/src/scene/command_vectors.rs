@@ -180,7 +180,7 @@ fn update(
                 .first()
                 .and_then(|entity| world.object_pose(*entity))
                 .map(|pose| pose.translation.y);
-            let motion = io.active_motion();
+            let motion = io.hulk()?.motion_for_display()?;
             if matches!(motion, MotionCommand::Kick { .. }) && height.is_none() {
                 return None;
             }

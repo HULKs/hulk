@@ -38,18 +38,17 @@ pub fn team_color(team: TeamId) -> Color32 {
 /// Use the received jersey assignment for both teams, including the designated goalkeeper.
 pub(crate) fn jersey_color(member: &crate::team::Member) -> Color32 {
     use hsl_network_messages::TeamColor;
-    match member.io.jersey_color(member.id.number) {
-        Some(TeamColor::Blue) => Color32::from_rgb(30, 98, 210),
-        Some(TeamColor::Red) => Color32::from_rgb(202, 48, 44),
-        Some(TeamColor::Yellow) => Color32::from_rgb(245, 210, 35),
-        Some(TeamColor::Black) => Color32::from_rgb(25, 25, 25),
-        Some(TeamColor::White) => Color32::from_rgb(240, 240, 240),
-        Some(TeamColor::Green) => Color32::from_rgb(35, 170, 75),
-        Some(TeamColor::Orange) => Color32::from_rgb(240, 135, 35),
-        Some(TeamColor::Purple) => Color32::from_rgb(145, 70, 190),
-        Some(TeamColor::Brown) => Color32::from_rgb(130, 85, 50),
-        Some(TeamColor::Gray) => Color32::from_gray(145),
-        None => team_color(member.id.team),
+    match member.jerseys.color(member.id) {
+        TeamColor::Blue => Color32::from_rgb(30, 98, 210),
+        TeamColor::Red => Color32::from_rgb(202, 48, 44),
+        TeamColor::Yellow => Color32::from_rgb(245, 210, 35),
+        TeamColor::Black => Color32::from_rgb(25, 25, 25),
+        TeamColor::White => Color32::from_rgb(240, 240, 240),
+        TeamColor::Green => Color32::from_rgb(35, 170, 75),
+        TeamColor::Orange => Color32::from_rgb(240, 135, 35),
+        TeamColor::Purple => Color32::from_rgb(145, 70, 190),
+        TeamColor::Brown => Color32::from_rgb(130, 85, 50),
+        TeamColor::Gray => Color32::from_gray(145),
     }
 }
 
@@ -425,11 +424,10 @@ pub fn led(painter: &egui::Painter, center: egui::Pos2, radius: f32, member: &cr
 
 /// The fixture as a TV graphic: team names in their colors around a bright center block.
 /// The ball marks the side that kicks off or takes the restart.
-pub fn fixture(ui: &mut Ui, center: &str, kicking: Option<TeamId>, compact: bool) -> Response {
+pub fn fixture(ui: &mut Ui, center: &str, kicking: Option<TeamId>, names: [String; 2]) -> Response {
     const HEIGHT: f32 = 44.0;
-    let names = ["HULKS", if compact { "OPP" } else { "OPPONENTS" }];
     let (score, space) = layout(ui, center, &display(32.0), INK);
-    let names = names.map(|name| layout(ui, name, &display(23.0), CHALK).0);
+    let names = names.map(|name| layout(ui, &name, &display(23.0), CHALK).0);
     let side = names.iter().map(|name| name.size().x).fold(0.0, f32::max) + 52.0;
     let middle = space.x + 36.0;
     let (rect, response) =

@@ -101,3 +101,6 @@ mujoco-rs = { workspace = true, features = ["download-dynamic-mujoco"] }
 [dev-dependencies]
 field_mark_association = { workspace = true }
 bincode = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["time", "param"] }

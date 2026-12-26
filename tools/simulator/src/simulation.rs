@@ -1,8 +1,8 @@
 //! Physics and sensor publication run independently of the window and render loop.
 use crate::{
     bevy_mujoco::{MujocoWorld, SharedPhysics, SimulationMode},
+    driver::RobotCycle,
     robot_io::{GroundContacts, RobotBinding},
-    robotics::Robotics,
     scene::{robot, visual::ObjectVisualAssets},
     team::{Member, Team},
 };
@@ -85,120 +85,6 @@ fn dress_robots(
             material.base_color = color;
         }
     }
-}
-
-// Reserve control time before the shared timeline so a new robot can initialize
-// without advancing an existing match or rewinding its own timers at handover.
-// Before joint control is acquired, each logical step is followed by at least
-// the same wall delay. This reserve covers the whole acquisition deadline.
-const STARTUP_STEP: Duration = Duration::from_millis(2);
-const BEHAVIOR_PERIOD: Duration = Duration::from_millis(20);
-pub(crate) const STARTUP_WARMUP: Duration = crate::buttons::STARTUP_TIMEOUT;
-
-/// Run the real Damping -> Prepare -> Initial control path against a held pose,
-/// then catch up to the shared clock before adding this robot to the scene.
-pub(crate) fn bootstrap(
-    io: &Robotics,
-    paths: &crate::Paths,
-    pose: Transform,
-    clock: &ros_z::time::Clock,
-    cancelled: &AtomicBool,
-) -> color_eyre::Result<()> {
-    thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let mut app = App::new();
-                app.add_plugins((MinimalPlugins, crate::bevy_mujoco::MujocoWorldPlugin));
-                let entity = app
-                    .world_mut()
-                    .spawn((robot::mjcf_object(paths), Transform::default()))
-                    .id();
-                app.update();
-                let physics = app.world().resource::<SharedPhysics>().clone();
-                if let Some(error) = physics.take_edit_error() {
-                    return Err(color_eyre::eyre::eyre!(error));
-                }
-                let observation = {
-                    let mut world = physics.lock();
-                    let binding =
-                        RobotBinding::new(world.data(), &format!("object_{}_", entity.to_bits()))?;
-                    binding.reset_joints(world.data_mut());
-                    // Match the exact initial orientation to avoid an IMU jump at handover.
-                    world
-                        .ground_object(entity, pose)
-                        .map_err(|error| color_eyre::eyre::eyre!(error))?;
-                    let mut observation = binding.observe(world.data());
-                    observation.stationary();
-                    observation
-                };
-                let mut startup = crate::buttons::Startup::default();
-                // This observer is only needed during warm-up. A completed
-                // command cycle acknowledges each clock step before catch-up.
-                let commands = io.startup_commands()?;
-                let mut last_sample = None;
-                let deadline = Instant::now() + Duration::from_secs(20);
-                loop {
-                    color_eyre::eyre::ensure!(
-                        !cancelled.load(Ordering::Acquire),
-                        "Robot startup cancelled"
-                    );
-                    color_eyre::eyre::ensure!(
-                        Instant::now() < deadline,
-                        "Robot startup timed out: {}",
-                        io.status()
-                    );
-                    if let Some(error) = io.poll() {
-                        return Err(color_eyre::eyre::eyre!(error));
-                    }
-                    let current = io.now();
-                    // Do not flood the node queues with identical samples while
-                    // waiting for an actuator command at a frozen timestamp.
-                    if last_sample != Some(current) {
-                        io.publish_observation(&observation, current)?;
-                        last_sample = Some(current);
-                    }
-                    let initialized = io.inference.get_latest().is_some_and(|status| {
-                        matches!(status.state, motion_inference::node::State::Initialized)
-                    });
-                    let complete = initialized
-                        && startup
-                            .advance(io)
-                            .map_err(|error| color_eyre::eyre::eyre!(error))?;
-                    // Motion can keep emitting fresh actuator packets from an old
-                    // behavior command. Give both loops time to catch up before
-                    // advancing the private clock by another policy cycle.
-                    let behavior_current = io
-                        .last_motion_command_time()
-                        .is_some_and(|stamp| current.duration_since(stamp) <= BEHAVIOR_PERIOD);
-                    let command_current = behavior_current
-                        && commands
-                            .latest_stamp()
-                            .is_some_and(|stamp| stamp >= current);
-                    let target = clock.now();
-                    if complete && command_current && current == target {
-                        break;
-                    }
-                    if initialized && current < target && (!complete || command_current) {
-                        // After handover, catch up in policy-sized steps, keeping
-                        // sensor and command ages below their production limits.
-                        let period = if complete {
-                            BEHAVIOR_PERIOD
-                        } else {
-                            STARTUP_STEP
-                        };
-                        io.advance_time(period.min(target.duration_since(current)))?;
-                    }
-                    thread::sleep(if complete {
-                        Duration::from_millis(1)
-                    } else {
-                        STARTUP_STEP
-                    });
-                }
-                Ok(())
-            })
-            .join()
-            .map_err(|_| color_eyre::eyre::eyre!("Robot initialization panicked"))?
-    })
 }
 
 /// Playback changes wall pacing, never the physics timestep or robotics time per step.
@@ -326,119 +212,10 @@ impl Pacing {
     }
 }
 
-// At most one sample per robot may be in flight. Publication overlaps the next
-// physics tick, with a barrier before camera frames and before the next sample.
-// Custom controls require a fresh actuator packet before each physics tick.
-struct SensorPublication {
-    io: Robotics,
-    observation: crate::robot_io::Observation,
-    time: ros_z::time::Time,
-    completed: std::sync::mpsc::SyncSender<Result<(), String>>,
-}
-
-struct ObservationWorkers {
-    sender: Option<crossbeam_channel::Sender<SensorPublication>>,
-    workers: Vec<thread::JoinHandle<()>>,
-}
-impl ObservationWorkers {
-    fn new(count: usize) -> Result<Self, String> {
-        // Every robot has at most one sample in flight, with at most ten robots.
-        let (sender, receiver) = crossbeam_channel::bounded::<SensorPublication>(10);
-        let mut pool = Self {
-            sender: Some(sender),
-            workers: Vec::new(),
-        };
-        for index in 0..count {
-            let receiver = receiver.clone();
-            let worker = thread::Builder::new()
-                .name(format!("simulator-pub-{index}"))
-                .spawn(move || {
-                    while let Ok(sample) = receiver.recv() {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            sample
-                                .io
-                                .publish_observation(&sample.observation, sample.time)
-                                .map_err(|e| format!("Sensor publication: {e:#}"))
-                        }))
-                        .unwrap_or_else(|_| Err("Sensor worker panicked".into()));
-                        let _ = sample.completed.send(result);
-                    }
-                })
-                .map_err(|e| format!("Sensor worker: {e}"))?;
-            pool.workers.push(worker);
-        }
-        Ok(pool)
-    }
-}
-impl Drop for ObservationWorkers {
-    fn drop(&mut self) {
-        self.sender.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-struct ObservationPublisher {
-    sender: crossbeam_channel::Sender<SensorPublication>,
-    io: Robotics,
-    completed: std::sync::mpsc::SyncSender<Result<(), String>>,
-    completion: std::sync::mpsc::Receiver<Result<(), String>>,
-    pending: bool,
-}
-impl ObservationPublisher {
-    fn new(io: Robotics, pool: &ObservationWorkers) -> Self {
-        let (completed, completion) = std::sync::mpsc::sync_channel(1);
-        Self {
-            sender: pool.sender.as_ref().unwrap().clone(),
-            io,
-            completed,
-            completion,
-            pending: false,
-        }
-    }
-    fn send(
-        &mut self,
-        observation: crate::robot_io::Observation,
-        time: ros_z::time::Time,
-    ) -> Result<(), String> {
-        if self.pending {
-            return Err("Previous sensor publication has not completed".into());
-        }
-        self.sender
-            .send(SensorPublication {
-                io: self.io.clone(),
-                observation,
-                time,
-                completed: self.completed.clone(),
-            })
-            .map_err(|_| "Sensor workers stopped".to_owned())?;
-        self.pending = true;
-        Ok(())
-    }
-    fn finish(&mut self) -> Result<(), String> {
-        if !self.pending {
-            return Ok(());
-        }
-        let result = self
-            .completion
-            .recv()
-            .map_err(|_| "Sensor worker stopped".to_owned())?;
-        self.pending = false;
-        result
-    }
-}
-impl Drop for ObservationPublisher {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
-}
-
 pub(crate) struct RobotState {
     binding: RobotBinding,
     controller: crate::simulated_sdk::Controller,
-    command_sequence: u64,
-    publisher: ObservationPublisher,
-    startup: Option<crate::buttons::Startup>,
+    cycle: RobotCycle,
 }
 
 impl RobotState {
@@ -448,15 +225,14 @@ impl RobotState {
         member: &Member,
         team: &Team,
     ) -> Result<(), String> {
-        let slot = crate::team::on_field_side(
-            member.pose,
-            (member.pose.translation.x > 0.0) != member.io.away(),
-        );
-        self.reset_at(world, member, team.starting_pose(member.id, slot))
+        let away = member.io.away();
+        let slot =
+            crate::team::on_field_side(member.pose, (member.pose.translation.x > 0.0) != away);
+        self.reset_at(world, member, team.starting_pose(member.id, slot), away)
     }
 
     pub(crate) fn starting(&self) -> bool {
-        self.startup.is_some()
+        self.cycle.starting()
     }
 
     pub(crate) fn place(
@@ -474,11 +250,11 @@ impl RobotState {
         world: &mut MujocoWorld,
         member: &Member,
         pose: Transform,
+        away: bool,
     ) -> Result<(), String> {
         self.place(world, member.entity.unwrap(), pose)?;
         self.controller = Default::default();
-        self.startup = Some(crate::buttons::Startup::reset(&member.io)?);
-        Ok(())
+        self.cycle.reset(away)
     }
 }
 
@@ -491,7 +267,6 @@ fn rebind(
     team: &Team,
     members: &[Member],
     states: &mut RobotStates,
-    pool: &ObservationWorkers,
 ) -> Result<(), String> {
     let mut previous = std::mem::take(states);
     for member in members {
@@ -512,9 +287,7 @@ fn rebind(
                 RobotState {
                     binding,
                     controller: Default::default(),
-                    command_sequence: 0,
-                    startup: None,
-                    publisher: ObservationPublisher::new(member.io.clone(), pool),
+                    cycle: member.io.bind(),
                 }
             }
         };
@@ -523,30 +296,22 @@ fn rebind(
     Ok(())
 }
 
-type Sample = (
-    crate::RobotId,
-    Robotics,
-    crate::robot_io::Observation,
-    ros_z::time::Time,
-    Option<crate::observations::Frame>,
-);
-
 #[derive(Default)]
 struct Sensors {
     contacts: GroundContacts,
     last_frame: Option<ros_z::time::Time>,
     sequence: u64,
     observations: Vec<(usize, crate::robot_io::Observation)>,
-    robot_targets: Vec<(crate::RobotId, crate::observations::RobotTarget)>,
-    samples: Vec<Sample>,
+    robot_positions: Vec<(crate::RobotId, crate::observations::RobotTarget)>,
+    pending_frames: bool,
 }
 
 impl Sensors {
     fn capture(
         &mut self,
-        world: &MujocoWorld,
+        world: &mut MujocoWorld,
         members: &[Member],
-        states: &RobotStates,
+        states: &mut RobotStates,
         team: &Team,
         cameras: &rayon::ThreadPool,
         force_frame: bool,
@@ -572,81 +337,80 @@ impl Sensors {
         if frame_due {
             self.sequence += 1;
             self.last_frame = Some(time);
-            self.robot_targets.clear();
-            self.robot_targets
+        }
+        let camera_due = states
+            .values()
+            .any(|state| state.cycle.camera_due(frame_due, running));
+        if !camera_due {
+            return;
+        }
+        let balls = crate::observations::balls(world);
+        {
+            self.robot_positions.clear();
+            self.robot_positions
                 .extend(self.observations.iter().map(|(index, observation)| {
+                    let member = &members[*index];
                     (
-                        members[*index].id,
-                        crate::observations::RobotTarget::new(observation),
+                        member.id,
+                        crate::observations::RobotTarget::new(
+                            observation,
+                            member.jerseys.color(member.id),
+                        ),
                     )
                 }));
         }
-        let balls = if frame_due {
-            crate::observations::balls(world)
-        } else {
-            Vec::new()
-        };
-        let make_sample = |(index, observation): (usize, crate::robot_io::Observation)| {
-            let member = &members[index];
-            let frame = if frame_due {
-                let others = self
-                    .robot_targets
-                    .iter()
-                    .filter(|(id, _)| *id != member.id)
-                    .map(|(_, target)| *target)
-                    .collect::<Vec<_>>();
-                let field = member.io.field_dimensions;
-                let detections = member.io.needs_detections().then(|| {
-                    crate::observations::detect_scene(
-                        world.data(),
-                        &observation,
-                        &balls,
-                        &field,
-                        &others,
-                        team.configuration().field.goal_height,
-                    )
-                });
-                Some(crate::observations::Frame {
+        self.pending_frames |= frame_due;
+        // Both sequences are in slot order, excluding members without a binding.
+        let due: Vec<_> = states
+            .iter_mut()
+            .zip(&self.observations)
+            .filter_map(|((id, state), (index, sample))| {
+                let member = &members[*index];
+                debug_assert_eq!(*id, member.id);
+                state.cycle.camera_due(frame_due, running).then_some((
+                    member,
+                    &mut state.cycle,
+                    sample,
+                ))
+            })
+            .collect();
+        let data = world.data();
+        let capture =
+            |(member, cycle, sample): (&Member, &mut RobotCycle, &crate::robot_io::Observation)| {
+                let scene = crate::observations::CameraScene {
+                    viewer: member.id,
+                    data,
+                    sample,
+                    field: &team.configuration().field,
+                    balls: &balls,
+                    players: &self.robot_positions,
+                };
+                cycle.capture(
+                    scene,
                     time,
-                    sequence: self.sequence,
-                    epoch: world.object_epoch(member.entity.unwrap()),
-                    sample: observation.clone(),
-                    balls: balls.clone(),
-                    robots: others,
-                    detections,
-                    field,
-                })
-            } else {
-                None
+                    self.sequence,
+                    world.object_epoch(member.entity.unwrap()),
+                );
             };
-            (member.id, member.io.clone(), observation, time, frame)
-        };
-        if frame_due && self.observations.len() >= 4 {
-            cameras.install(|| {
-                self.observations
-                    .par_drain(..)
-                    .map(make_sample)
-                    .collect_into_vec(&mut self.samples)
-            });
+        if due.len() > 1 {
+            cameras.install(|| due.into_par_iter().for_each(capture));
         } else {
-            self.samples
-                .extend(self.observations.drain(..).map(make_sample));
+            due.into_iter().for_each(capture);
         }
     }
-}
 
-// Camera inputs must follow their corresponding body inputs.
-fn finish_publications(
-    states: &mut RobotStates,
-    frames: &mut Vec<(Robotics, crate::observations::Frame)>,
-) -> Result<(), String> {
-    for state in states.values_mut() {
-        state.publisher.finish()?;
+    // Camera inputs must follow their corresponding body inputs.
+    fn finish_publications(&mut self, states: &mut RobotStates) -> Result<(), String> {
+        for state in states.values_mut() {
+            state.cycle.finish_publication()?;
+        }
+        if std::mem::take(&mut self.pending_frames) {
+            for state in states.values_mut() {
+                state.cycle.publish_frame();
+            }
+        }
+        Ok(())
     }
-    for (io, frame) in frames.drain(..) {
-        io.publish_frame(frame);
-    }
-    Ok(())
 }
 
 pub struct PhysicsWorker {
@@ -659,6 +423,60 @@ pub struct PhysicsWorker {
 }
 impl PhysicsWorker {
     pub(crate) fn start_team(physics: SharedPhysics, team: crate::team::Team) -> Self {
+        Self::start(
+            physics,
+            team,
+            false,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(crate) fn run_for(
+        physics: SharedPhysics,
+        team: Team,
+        duration: Duration,
+    ) -> color_eyre::Result<()> {
+        if duration.is_zero() {
+            return Ok(());
+        }
+        crate::headless::schedule_steps(&physics, duration)?;
+        let mut worker = Self::start(
+            physics,
+            team.clone(),
+            true,
+            #[cfg(test)]
+            None,
+        );
+        let mut previous = team.now();
+        let mut last_tick = Instant::now();
+        while !worker.thread.as_ref().unwrap().is_finished() {
+            thread::sleep(Duration::from_millis(10));
+            let now = team.now();
+            if now != previous {
+                previous = now;
+                last_tick = Instant::now();
+            }
+            color_eyre::eyre::ensure!(
+                last_tick.elapsed() < Duration::from_secs(30),
+                "Simulation clock stalled"
+            );
+        }
+        worker
+            .thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("Physics worker panicked"))?
+            .map_err(|e| color_eyre::eyre::eyre!(e))
+    }
+
+    fn start(
+        physics: SharedPhysics,
+        team: Team,
+        stop_at_limit: bool,
+        #[cfg(test)] mut benchmark: Option<benchmark::Measurements>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let ready = Arc::new(AtomicBool::new(false));
@@ -672,13 +490,11 @@ impl PhysicsWorker {
                 .thread_name(|i| format!("simulator-cam-{i}"))
                 .build()
                 .map_err(|e| format!("Camera workers: {e}"))?;
-            let publications = ObservationWorkers::new(4)?;
             let mut pacing = Pacing::new();
             let mut states = RobotStates::new();
             let mut sensors = Sensors::default();
             let mut generation = None;
             let mut match_started = false;
-            let mut pending_frames = Vec::new();
             while !stopped.load(Ordering::Acquire) {
                 let mut started = Instant::now();
                 if let Some(error) = team.poll_controller() {
@@ -686,6 +502,7 @@ impl PhysicsWorker {
                 }
                 let period;
                 let mut advanced = false;
+                let mut finished = false;
                 if let Some(mut world) = physics.try_lock() {
                     physics.apply_edits(&mut world);
                     if let Some(error) = physics.take_edit_error() {
@@ -701,7 +518,7 @@ impl PhysicsWorker {
                     }
                     let rebuilt = generation != Some(world.generation);
                     if rebuilt {
-                        rebind(&mut world, &team, &members, &mut states, &publications)?;
+                        rebind(&mut world, &team, &members, &mut states)?;
                         generation = Some(world.generation);
                         // Scene compilation and robot startup are outside playback time.
                         pacing.deadline = None;
@@ -717,33 +534,29 @@ impl PhysicsWorker {
                     period = Duration::from_secs_f64(world.data().model_opt().timestep);
                     let running = world.mode == SimulationMode::Running;
                     if !running {
-                        finish_publications(&mut states, &mut pending_frames)?;
+                        sensors.finish_publications(&mut states)?;
                     }
                     let ready = states.len() == members.len();
                     initialized.store(ready, Ordering::Release);
                     if running || !ready || rebuilt {
                         if running {
                             world.prepare_step(|data| {
-                                if !pending_frames.is_empty() {
-                                    finish_publications(&mut states, &mut pending_frames)?;
+                                if sensors.pending_frames {
+                                    sensors.finish_publications(&mut states)?;
                                 }
                                 for member in &members {
                                     if let Some(state) = states.get_mut(&member.id) {
                                         // Every active-motion tick consumes a new motor packet.
                                         // This backpressure keeps policy/servo delay bounded as
                                         // physics throughput increases.
-                                        member.io.finish_actuator_cycle(
-                                            state.command_sequence,
-                                            &stopped,
-                                        )?;
-                                        if let Some(startup) = &mut state.startup
-                                            && startup.advance(&member.io)?
-                                        {
-                                            state.startup = None;
+                                        #[cfg(test)]
+                                        let wait = benchmark.as_ref().map(|_| Instant::now());
+                                        let control = state.cycle.finish_step(&stopped)?;
+                                        #[cfg(test)]
+                                        if let (Some(stats), Some(wait)) = (&mut benchmark, wait) {
+                                            stats.wait(wait.elapsed());
                                         }
-                                        let control = member.io.actuator_control_ref();
                                         state.controller.apply(&state.binding, data, &control);
-                                        state.command_sequence = control.command_sequence();
                                     }
                                 }
                                 Ok(())
@@ -766,23 +579,25 @@ impl PhysicsWorker {
                             )?;
                         }
                         sensors.capture(
-                            &world,
+                            &mut world,
                             &members,
-                            &states,
+                            &mut states,
                             &team,
                             &cameras,
                             rebuilt || !ready,
                         );
                     }
                     for state in states.values_mut() {
-                        state.publisher.finish()?;
+                        state.cycle.finish_publication()?;
                     }
-                    for (id, io, observation, time, frame) in sensors.samples.drain(..) {
+                    let time = team.now();
+                    for (index, observation) in sensors.observations.drain(..) {
+                        let id = members[index].id;
                         let state = states.get_mut(&id).unwrap();
-                        state.publisher.send(observation, time)?;
-                        if let Some(frame) = frame {
-                            pending_frames.push((io, frame));
-                        }
+                        state
+                            .cycle
+                            .begin_step(observation, time, advanced)
+                            .map_err(|error| format!("Player {id}: {error}"))?;
                     }
                     if advanced {
                         world.integrate();
@@ -794,6 +609,7 @@ impl PhysicsWorker {
                             if *steps == 0 {
                                 world.mode = SimulationMode::Paused;
                                 world.remaining_steps = None;
+                                finished = stop_at_limit;
                             }
                         }
                     }
@@ -803,9 +619,19 @@ impl PhysicsWorker {
                     // than spending an entire physics tick idle after it releases it.
                     period = Duration::from_micros(100);
                 }
+                if finished {
+                    break;
+                }
+                #[cfg(test)]
+                if advanced && let Some(stats) = &mut benchmark {
+                    if stats.tick(started, period) {
+                        break;
+                    }
+                    continue;
+                }
                 pacing.finish(started, period, advanced, &pacing_settings);
             }
-            finish_publications(&mut states, &mut pending_frames)
+            sensors.finish_publications(&mut states)
         };
         let thread = thread::Builder::new()
             .name("simulator-physics".into())
@@ -855,16 +681,24 @@ impl PhysicsWorker {
         }
         self.failure.clone()
     }
-}
-impl Drop for PhysicsWorker {
-    fn drop(&mut self) {
+
+    pub(crate) fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
+impl Drop for PhysicsWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 #[cfg(test)]
 #[path = "profile_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "benchmark.rs"]
+mod benchmark;

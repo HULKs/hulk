@@ -6,6 +6,7 @@ use linear_algebra::{Isometry3, Vector2, vector};
 use mujoco_rs::prelude::{MjData, MjModel, MjtObjBase};
 use nalgebra::{Matrix3, Quaternion, Rotation3, Translation3, UnitQuaternion};
 use projection::{CameraMatrix, Pinhole};
+use std::sync::Arc;
 
 pub(crate) type HeadCamera = CameraMatrix<Head, LeftCameraPixel>;
 
@@ -36,7 +37,7 @@ pub(crate) const JOINTS: [&str; 22] = [
     "Right_Ankle_Roll",
 ];
 
-pub(crate) type Data = MjData<Box<MjModel>>;
+pub(crate) type Data = MjData<Arc<MjModel>>;
 
 /// Ground contact forces are shared by every robot's support-foot measurement.
 #[derive(Default)]
@@ -422,7 +423,7 @@ pub(crate) mod tests {
         let mut spec =
             MjSpec::from_xml(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/k1_robot.xml")).unwrap();
         let model = spec.compile().unwrap();
-        let mut data = MjData::new(Box::new(model));
+        let mut data = MjData::new(Arc::new(model));
         data.forward();
         data
     }
@@ -471,12 +472,14 @@ pub(crate) mod tests {
         }
 
         // Camera optics can change with a new model. Rebinding must refresh the cache.
-        // These fields do not change the model/data allocation or indexing.
-        unsafe {
-            let model = data.model_mut();
-            model.cam_resolution_mut()[binding.camera] = [800, 600];
-            model.cam_fovy_mut()[binding.camera] = 73.0;
-        }
+        let mut updated = data.model().clone();
+        // The cloned model has no bound data or render buffers.
+        unsafe { updated.cam_resolution_mut()[binding.camera] = [800, 600] };
+        updated.cam_fovy_mut()[binding.camera] = 73.0;
+        let mut rebuilt = Data::new(Arc::new(updated));
+        rebuilt.qpos_mut().copy_from_slice(data.qpos());
+        rebuilt.forward();
+        let data = rebuilt;
         let rebound = RobotBinding::new(&data, "").unwrap();
         compare_camera(&rebound, &data);
         assert_ne!(rebound.intrinsic, binding.intrinsic);
@@ -491,7 +494,7 @@ pub(crate) mod tests {
               <body name="second" pos=".3 0 1"><freejoint/><geom type="box" size=".05 .05 .05" mass="1"/></body>
             </worldbody></mujoco>"#,
         ).unwrap();
-        let mut data = MjData::new(Box::new(spec.compile().unwrap()));
+        let mut data = MjData::new(Arc::new(spec.compile().unwrap()));
         data.forward();
         let first = data
             .model()

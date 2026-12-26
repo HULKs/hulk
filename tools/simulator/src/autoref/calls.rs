@@ -1,6 +1,6 @@
 //! Referee interventions offered to the operator. The upstream core decides their legality.
 use super::{side, team};
-use crate::{RobotId, TeamId};
+use crate::{RobotId, TeamId, TeamNames};
 use game_controller_core::{
     action::VAction,
     actions::*,
@@ -112,7 +112,7 @@ impl Call {
     }
 
     /// Why the core refuses this call in the current state, phrased for the operator.
-    pub fn refusal(self, game: &Game) -> String {
+    pub fn refusal(self, game: &Game, names: TeamNames) -> String {
         let playing = "Only while the ball is in play";
         match self {
             Self::StopPlay => "Play is already stopped".into(),
@@ -133,12 +133,12 @@ impl Call {
                 if game.state != State::Playing {
                     playing.into()
                 } else {
-                    format!("{} already has this restart", name(team))
+                    format!("{} already has this restart", names.get(team))
                 }
             }
             Self::Timeout(team) => {
                 if game.teams[side(team)].timeout_budget == 0 {
-                    format!("{} has no timeout left", name(team))
+                    format!("{} has no timeout left", names.get(team))
                 } else {
                     "Only while the ball is out of play".into()
                 }
@@ -187,14 +187,14 @@ impl Call {
     }
 
     /// What the call does, for tooltips.
-    pub fn hint(self, game: &Game) -> String {
+    pub fn hint(self, game: &Game, names: TeamNames) -> String {
         match self {
             Self::StopPlay => "Halt the match; robots must stand still".into(),
             Self::ResumePlay => "Let the stopped match continue".into(),
             Self::Kickoff => format!(
                 "Robots walk to their kickoff positions; {} kicks off",
                 game.kicking_side
-                    .map_or("nobody".into(), |side| name(team(side)).to_owned())
+                    .map_or("nobody".into(), |side| names.get(team(side)).to_owned())
             ),
             Self::Set => "End Ready early; the ball is placed for the restart".into(),
             Self::Whistle => "Start play with a whistle every robot hears".into(),
@@ -204,17 +204,17 @@ impl Call {
             Self::SecondHalf => "Skip the rest of halftime; teams change ends".into(),
             Self::RefereeTimeout => "Interrupt the match; the clock stops".into(),
             Self::AddMinute => "Add a minute to the match clock".into(),
-            Self::Goal(team) => format!("Award a goal to {}", name(team)),
+            Self::Goal(team) => format!("Award a goal to {}", names.get(team)),
             Self::Restart(team, set_play) => {
                 format!(
                     "Award a {} to {}",
                     set_play_label(set_play).to_lowercase(),
-                    name(team)
+                    names.get(team)
                 )
             }
             Self::Timeout(team) => format!(
                 "{} takes a timeout; {} left",
-                name(team),
+                names.get(team),
                 game.teams[side(team)].timeout_budget
             ),
             Self::Penalize(id, call) => format!(
@@ -228,7 +228,7 @@ impl Call {
 }
 
 /// Describes an applied or refused core action in the referee log.
-pub(crate) fn describe(action: &VAction, game: &Game) -> String {
+pub(crate) fn describe(action: &VAction, game: &Game, names: TeamNames) -> String {
     let robot = |side: Side, player: PlayerNumber| {
         short(RobotId {
             team: team(side),
@@ -236,12 +236,12 @@ pub(crate) fn describe(action: &VAction, game: &Game) -> String {
         })
     };
     match action {
-        VAction::Goal(goal) => format!("Goal for {}", name(team(goal.side))),
+        VAction::Goal(goal) => format!("Goal for {}", names.get(team(goal.side))),
         VAction::StartSetPlay(start) => match start.side {
             Some(side) => format!(
                 "{} for {}",
                 set_play_label(start.set_play),
-                name(team(side))
+                names.get(team(side))
             ),
             None => format!("Neutral {}", set_play_label(start.set_play).to_lowercase()),
         },
@@ -258,7 +258,7 @@ pub(crate) fn describe(action: &VAction, game: &Game) -> String {
         VAction::FinishHalf(_) => "Half finished".into(),
         VAction::SwitchHalf(_) => "Second half".into(),
         VAction::Timeout(timeout) => match timeout.side {
-            Some(side) => format!("Timeout for {}", name(team(side))),
+            Some(side) => format!("Timeout for {}", names.get(team(side))),
             None => "Referee timeout".into(),
         },
         VAction::AddAdditionalTime(_) => "A minute added".into(),
@@ -293,13 +293,6 @@ pub(crate) fn short(id: RobotId) -> String {
         },
         id.number
     )
-}
-
-pub(crate) fn name(team: TeamId) -> &'static str {
-    match team {
-        TeamId::Hulks => "HULKs",
-        TeamId::Opponents => "Opponents",
-    }
 }
 
 pub(crate) fn set_play_label(set_play: SetPlay) -> &'static str {

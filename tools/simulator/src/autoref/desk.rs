@@ -5,7 +5,7 @@ use super::{
     engine::{Engine, Event, Origin},
     side,
 };
-use crate::{RobotId, TeamId, theme};
+use crate::{RobotId, TeamId, TeamNames, theme};
 use bevy_egui::egui::{self, Color32, Response, RichText, Sense, Ui, WidgetInfo, WidgetType};
 use egui_material_icons::icons;
 use game_controller_core::{
@@ -73,36 +73,42 @@ fn seconds(timer: &Timer) -> i64 {
 }
 
 /// Score line and period with the match clock, in the LED scoreboard's capitals.
-pub fn scoreboard(game: &Game) -> [String; 2] {
+pub fn scoreboard(game: &Game, names: TeamNames) -> [String; 2] {
     let [home, away] = [Side::Home, Side::Away].map(|side| game.teams[side].score);
+    let [left, right] = names.labels(true);
     [
-        format!("HULKS {home}:{away} OPP"),
+        format!("{left} {home}:{away} {right}"),
         format!("{} {}", period(game), match_clock(game)).replace('−', "-"),
     ]
 }
 
 /// Fixture and score.
-pub fn score(ui: &mut Ui, game: &Game, compact: bool) {
+pub fn score(ui: &mut Ui, game: &Game, compact: bool, names: TeamNames) {
     let [home, away] = [Side::Home, Side::Away].map(|side| game.teams[side].score);
     let kicking = game
         .kicking_side
         .filter(|_| game.phase != Phase::PenaltyShootout)
         .map(super::team);
-    let fixture = theme::fixture(ui, &format!("{home} – {away}"), kicking, compact);
+    let fixture = theme::fixture(
+        ui,
+        &format!("{home} – {away}"),
+        kicking,
+        names.labels(compact),
+    );
     fixture.widget_info(|| {
         WidgetInfo::labeled(
             WidgetType::Label,
             true,
-            format!("HULKs {home}, Opponents {away}"),
+            format!("{} {home}, {} {away}", names.0[0], names.0[1]),
         )
     });
     if let Some(team) = kicking {
-        fixture.on_hover_text(format!("{} {}", calls::name(team), kicking_role(game)));
+        fixture.on_hover_text(format!("{} {}", names.get(team), kicking_role(game)));
     }
 }
 
 /// Match clock and state of play.
-pub fn status(ui: &mut Ui, game: &Game, compact: bool) {
+pub fn status(ui: &mut Ui, game: &Game, compact: bool, names: TeamNames) {
     theme::glass()
         .corner_radius(10)
         .inner_margin(egui::Margin::symmetric(12, 4))
@@ -122,7 +128,7 @@ pub fn status(ui: &mut Ui, game: &Game, compact: bool) {
                     let restart = calls::set_play_label(game.set_play);
                     ui.weak(match game.kicking_side {
                         Some(side) if !compact => {
-                            format!("{restart}, {}", calls::name(super::team(side)))
+                            format!("{restart}, {}", names.get(super::team(side)))
                         }
                         _ => restart.to_owned(),
                     });
@@ -225,13 +231,13 @@ fn sized_call(
         egui::Button::new(text)
     };
     let hint = match shortcut {
-        Some(shortcut) => format!("{label}: {} ({shortcut})", call.hint(game)),
-        None => call.hint(game),
+        Some(shortcut) => format!("{label}: {} ({shortcut})", call.hint(game, engine.names)),
+        None => call.hint(game, engine.names),
     };
     let response = ui
         .add_enabled(allowed, button.min_size(size))
         .on_hover_text(hint)
-        .on_disabled_hover_text(call.refusal(game));
+        .on_disabled_hover_text(call.refusal(game, engine.names));
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, allowed, &label));
     if response.clicked() {
         let _ = engine.call(call);
@@ -276,7 +282,7 @@ pub fn sheet(ui: &mut Ui, engine: &mut Engine) {
         ui.horizontal(|ui| {
             let (rail, _) = ui.allocate_exact_size(egui::vec2(4.0, 18.0), Sense::hover());
             ui.painter().rect_filled(rail, 2.0, theme::team_color(team));
-            ui.label(theme::heading(calls::name(team)).color(theme::CHALK));
+            ui.label(theme::heading(&engine.names.get(team)).color(theme::CHALK));
         });
         ui.horizontal_wrapped(|ui| {
             call_button(ui, engine, Call::Goal(team));

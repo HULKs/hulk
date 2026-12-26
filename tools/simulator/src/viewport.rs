@@ -499,7 +499,7 @@ impl Viewport {
                     .iter()
                     .find(|member| member.id.team == defending)
                     .map_or_else(|| theme::team_color(defending), theme::jersey_color);
-                let name = crate::autoref::name(defending).to_uppercase();
+                let name = team.names().get(defending).to_uppercase();
                 let font = theme::display(15.0);
                 let width = painter
                     .layout_no_wrap(name.clone(), font.clone(), Color32::WHITE)

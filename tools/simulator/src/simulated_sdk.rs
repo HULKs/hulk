@@ -1,7 +1,6 @@
 //! Simulator-side replacement for the manufacturer's mode, joint and LED controllers.
 use booster::{LedColor, LowCommand, RobotMode, RpcReqMsg, RpcRespMsg};
 use color_eyre::{Result, eyre::eyre};
-use mujoco_rs::prelude::{MjData, MjModel};
 #[cfg(test)]
 use ros_z::prelude::Context;
 use tokio::sync::watch;
@@ -246,7 +245,7 @@ impl Controller {
     pub fn apply(
         &mut self,
         robot: &RobotBinding,
-        data: &mut MjData<Box<MjModel>>,
+        data: &mut crate::robot_io::Data,
         control: &Control,
     ) {
         match control.mode {
@@ -613,14 +612,14 @@ mod tests {
         context.shutdown().unwrap();
     }
 
-    fn model() -> MjData<Box<mujoco_rs::prelude::MjModel>> {
+    fn model() -> crate::robot_io::Data {
         let mut spec =
             MjSpec::from_xml(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/k1_robot.xml")).unwrap();
         spec.world_body_mut()
             .add_geom()
             .with_type(MjtGeomBase::mjGEOM_PLANE)
             .with_size([0.0, 0.0, 0.01]);
-        let mut data = MjData::new(Box::new(spec.compile().unwrap()));
+        let mut data = MjData::new(std::sync::Arc::new(spec.compile().unwrap()));
         data.forward();
         data
     }

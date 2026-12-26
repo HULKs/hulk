@@ -135,22 +135,6 @@ pub(crate) fn balls(world: &MujocoWorld) -> Vec<Ball> {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct RobotTarget {
-    pub ground: Point3<f32>,
-    fallen: bool,
-}
-
-impl RobotTarget {
-    pub fn new(body: &Observation) -> Self {
-        Self {
-            ground: body.ground_to_world.translation.vector.into(),
-            fallen: (body.robot_to_world.rotation * nalgebra::Vector3::z()).z
-                < std::f32::consts::FRAC_1_SQRT_2,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub time: Time,
@@ -163,6 +147,64 @@ pub(crate) struct Frame {
     pub field: FieldDimensions,
 }
 
+pub(crate) struct CameraScene<'a> {
+    pub viewer: crate::RobotId,
+    pub data: &'a Data,
+    pub sample: &'a Observation,
+    pub field: &'a crate::FieldConfiguration,
+    pub balls: &'a [Ball],
+    pub players: &'a [(crate::RobotId, RobotTarget)],
+}
+
+impl CameraScene<'_> {
+    pub fn others(&self) -> impl Iterator<Item = &RobotTarget> {
+        self.players
+            .iter()
+            .filter(|(id, _)| *id != self.viewer)
+            .map(|(_, target)| target)
+    }
+
+    pub fn detections(&self) -> Vec<Detection> {
+        detect_scene(
+            self.data,
+            self.sample,
+            self.balls,
+            &self.field.dimensions,
+            self.others(),
+            self.field.goal_height,
+        )
+    }
+}
+
+/// All cameras use the same physical anchor and pose, independent of the player stack.
+#[derive(Clone)]
+pub(crate) struct RobotTarget {
+    pub ground: Point3<f32>,
+    pub fallen: bool,
+    #[allow(dead_code)]
+    pub jersey: hsl_network_messages::TeamColor,
+}
+
+impl RobotTarget {
+    pub fn new(body: &Observation, jersey: hsl_network_messages::TeamColor) -> Self {
+        Self {
+            ground: body.ground_to_world.translation.vector.into(),
+            fallen: (body.robot_to_world.rotation * nalgebra::Vector3::z()).z
+                < std::f32::consts::FRAC_1_SQRT_2,
+            jersey,
+        }
+    }
+}
+
+pub(crate) struct Detection {
+    pub object: Object<Label>,
+    pub robot: Option<RobotTarget>,
+}
+
+pub(crate) fn native(detections: Vec<Detection>) -> Vec<Object<Label>> {
+    detections.into_iter().map(|d| d.object).collect()
+}
+
 #[cfg(test)]
 pub(crate) fn detect(
     data: &mut Data,
@@ -170,24 +212,52 @@ pub(crate) fn detect(
     balls: &[Ball],
     field: &FieldDimensions,
 ) -> Vec<Object<Label>> {
-    detect_scene(
+    native(detect_scene(
         data,
         sample,
         balls,
         field,
         &[],
         crate::scene::goal::GOAL_HEIGHT as f32,
-    )
+    ))
 }
 
-pub(crate) fn detect_scene(
+fn visible(data: &Data, sample: &Observation, position: Point3<f32>, tolerance: f32) -> bool {
+    let origin = sample.camera_to_world.translation.vector.cast::<f64>();
+    let offset = position.coords.cast::<f64>() - origin;
+    let distance = offset.norm();
+    if distance < 0.01 {
+        return false;
+    }
+    let direction = offset / distance;
+    // The collision mesh is a solid camera housing with no lens aperture.
+    let mut geom = -1;
+    // mj_ray reads both model and data. Each query owns its output and may
+    // run alongside other queries while physics holds the world unchanged.
+    let hit = unsafe {
+        mujoco_rs::mujoco_c::mj_ray(
+            data.model().ffi(),
+            data.ffi(),
+            origin.as_ref(),
+            direction.as_ref(),
+            std::ptr::null(),
+            true,
+            sample.camera_housing as i32,
+            &mut geom,
+            std::ptr::null_mut(),
+        )
+    };
+    hit < 0.0 || hit + f64::from(tolerance) >= distance
+}
+
+pub(crate) fn detect_scene<'a>(
     data: &Data,
     sample: &Observation,
     balls: &[Ball],
     field: &FieldDimensions,
-    robots: &[RobotTarget],
+    robots: impl IntoIterator<Item = &'a RobotTarget>,
     goal_height: f32,
-) -> Vec<Object<Label>> {
+) -> Vec<Detection> {
     let mut output = Vec::new();
     let world_to_camera = sample.camera_to_world.inverse();
     let project = |position: Point3<f32>| -> Option<(Point2<Pixel>, f32)> {
@@ -206,38 +276,15 @@ pub(crate) fn detect_scene(
             && pixel.y() < sample.image_size.y())
         .then_some((pixel, camera.z))
     };
-    let visible = |position: Point3<f32>, tolerance: f32| {
-        let origin = sample.camera_to_world.translation.vector.cast::<f64>();
-        let offset = position.coords.cast::<f64>() - origin;
-        let distance = offset.norm();
-        if distance < 0.01 {
-            return false;
-        }
-        let direction = offset / distance;
-        // The collision mesh is a solid camera housing with no lens aperture.
-        let mut geom = -1;
-        // mj_ray reads both model and data. Each query owns its output and may
-        // run alongside other queries while physics holds the world unchanged.
-        let hit = unsafe {
-            mujoco_rs::mujoco_c::mj_ray(
-                data.model().ffi(),
-                data.ffi(),
-                origin.as_ref(),
-                direction.as_ref(),
-                std::ptr::null(),
-                true,
-                sample.camera_housing as i32,
-                &mut geom,
-                std::ptr::null_mut(),
-            )
-        };
-        hit < 0.0 || hit + f64::from(tolerance) >= distance
-    };
-    let bbox = |label, min, max| Object {
-        label,
-        bounding_box: BoundingBox {
-            area: Rectangle { min, max },
-            confidence: 1.0,
+    let visible = |p, t| visible(data, sample, p, t);
+    let bbox = |label, min, max| Detection {
+        robot: None,
+        object: Object {
+            label,
+            bounding_box: BoundingBox {
+                area: Rectangle { min, max },
+                confidence: 1.0,
+            },
         },
     };
     for ball in balls {
@@ -281,11 +328,13 @@ pub(crate) fn detect_scene(
             continue;
         };
         let radius = sample.head_to_pixel.intrinsic.focals.x * half_width / depth;
-        output.push(bbox(
+        let mut detection = bbox(
             Label::Robot,
             point![bottom.x() - radius, top.y().min(bottom.y() - 1.)],
             point![bottom.x() + radius, bottom.y()],
-        ));
+        );
+        detection.robot = Some(robot.clone());
+        output.push(detection);
     }
     for (label, point) in landmarks(field) {
         let position = nalgebra::point![point.x(), point.y(), 0.0];
@@ -564,19 +613,20 @@ mod tests {
         let data = model();
         let sample = RobotBinding::new(&data, "").unwrap().observe(&data);
         let robots =
-            [sample.camera_to_world * nalgebra::point![0.0, 0.0, 2.0]].map(|ground| RobotTarget {
-                ground,
+            [sample.camera_to_world * nalgebra::point![0.0, 0.0, 2.0]].map(|p| RobotTarget {
+                ground: p,
                 fallen: false,
+                jersey: hsl_network_messages::TeamColor::Red,
             });
         let query = || {
-            serde_json::to_value(detect_scene(
+            serde_json::to_value(native(detect_scene(
                 &data,
                 &sample,
                 &[],
                 &FieldDimensions::SPL_2025,
                 &robots,
                 crate::scene::goal::GOAL_HEIGHT as f32,
-            ))
+            )))
             .unwrap()
         };
         let expected = query();
@@ -603,18 +653,19 @@ mod tests {
         let visible = sample.camera_to_world * nalgebra::point![0.0, 0.0, 2.0];
         let behind = sample.camera_to_world * nalgebra::point![0.0, 0.0, -2.0];
         let outside = sample.camera_to_world * nalgebra::point![20.0, 0.0, 2.0];
-        let robots = [visible, behind, outside].map(|ground| RobotTarget {
-            ground,
+        let robots = [visible, behind, outside].map(|p| RobotTarget {
+            ground: p,
             fallen: false,
+            jersey: hsl_network_messages::TeamColor::Red,
         });
-        let detections = detect_scene(
+        let detections = native(detect_scene(
             &data,
             &sample,
             &[],
             &FieldDimensions::SPL_2025,
             &robots,
             crate::scene::goal::GOAL_HEIGHT as f32,
-        );
+        ));
         let robots: Vec<_> = detections
             .iter()
             .filter(|o| o.label == Label::Robot)
@@ -637,14 +688,17 @@ mod tests {
             let mut body = target.clone();
             body.robot_to_world.rotation =
                 nalgebra::UnitQuaternion::from_euler_angles(roll, 0., 0.);
-            detect_scene(
+            native(detect_scene(
                 &data,
                 &sample,
                 &[],
                 &FieldDimensions::SPL_2025,
-                &[RobotTarget::new(&body)],
+                &[RobotTarget::new(
+                    &body,
+                    hsl_network_messages::TeamColor::Red,
+                )],
                 crate::scene::goal::GOAL_HEIGHT as f32,
-            )
+            ))
             .into_iter()
             .find(|o| o.label == Label::Robot)
             .unwrap()
@@ -823,7 +877,7 @@ mod tests {
             .with_type(MjtGeomBase::mjGEOM_BOX)
             .with_size([0.1; 3])
             .with_pos(occluder.coords.cast::<f64>().into());
-        let mut data = MjData::new(Box::new(spec.compile().unwrap()));
+        let mut data = MjData::new(std::sync::Arc::new(spec.compile().unwrap()));
         data.forward();
         let sample = RobotBinding::new(&data, "").unwrap().observe(&data);
         let ball = Ball {
