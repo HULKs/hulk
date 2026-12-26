@@ -114,6 +114,7 @@
     {
       packages.${system} = {
         inherit pepsi twix rosz;
+        simulator-bhuman = players.bhuman;
         simulator-nubots = players.nubots;
         zenoh-bridge-dds = pkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       };
