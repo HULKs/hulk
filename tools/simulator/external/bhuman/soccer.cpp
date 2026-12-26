@@ -8,8 +8,6 @@
 #include "Representations/Infrastructure/GameState.h"
 #include "Representations/Infrastructure/GroundTruthWorldState.h"
 #include "Representations/Infrastructure/RobotHealth.h"
-#include "Representations/Modeling/BallModel.h"
-#include "Representations/Modeling/RobotPose.h"
 #include "Representations/Modeling/Whistle.h"
 #include "Representations/MotionControl/HeadMotionRequest.h"
 #include "Representations/Sensing/FallDownState.h"
@@ -22,7 +20,6 @@
 #include <iostream>
 #include <onnxruntime_cxx_api.h>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 
 namespace Main {
@@ -263,20 +260,6 @@ static void play(const Settings &settings, bool world) {
       out.set_penalized(game.isPenalized());
       out.set_second_half_initialized(game.phase == GameState::secondHalf &&
                                       game.isInitial());
-      if (elapsed % 1000 == 0) {
-        auto &pose = cognition.get<RobotPose>("RobotPose");
-        auto &ball = cognition.get<BallModel>("BallModel");
-        std::ostringstream log;
-        log << settings.playerNumber << " " << elapsed << " "
-            << TypeRegistry::getEnumName(game.playerState) << " "
-            << TypeRegistry::getEnumName(game.state) << " "
-            << TypeRegistry::getEnumName(
-                   cognition.get<MotionRequest>("MotionRequest").motion)
-            << " " << pose.translation.transpose() << " " << pose.rotation
-            << " ball " << ball.estimate.position.transpose() << " age "
-            << now - ball.timeWhenLastSeen << "\n";
-        std::cerr << log.str();
-      }
       cognition.transfer(motion, 0, 1);
       if (camera)
         cognition.transfer(*camera, 2, 1);
