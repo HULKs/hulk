@@ -39,8 +39,28 @@ each selected output alive across garbage collection. Changing a field or
 editing Rust code does not rebuild the players. Each player reads its
 package's assets and writes its field configuration to a private directory.
 
-Use `--build-log` to see Nix diagnostics. To prepare packages ahead of time,
-run the following from the HULK root. Use either command independently.
+The window and terminal show preparation progress for each requested team.
+The simulator prepares one package at a time. If Nix has to compile a
+dependency, its name appears under the team. The compilation bar counts
+Ninja steps for the player itself. Downloads, tests and installation have separate status
+messages. A cached package can go straight from checking to ready.
+
+Expand **Build output** for recent diagnostics or press **Cancel** to
+return to setup. Terminal progress uses stderr. Redirecting it produces
+occasional status lines. Add `--build-log` to stream the full build log.
+
+For a slow first launch, check what Nix plans to compile locally. For example,
+the following command lists pending builds and downloads for NUbots.
+
+```sh
+nix build --dry-run --no-link --no-update-lock-file --accept-flake-config .#simulator-nubots
+```
+
+If `onnxruntime` appears among the builds, check whether your Nix daemon
+can use the HULKs cache configured in [flake.nix](../../../flake.nix).
+Compiling ONNX Runtime from source can take much longer than the player build.
+
+To prepare packages ahead of time, run either command from the HULK root.
 
 ```sh
 mkdir -p target/simulator-teams

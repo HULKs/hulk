@@ -78,7 +78,10 @@ simulator --home bhuman --vs nubots --players 3 --field small
 players. Opening setup and changing the lineup do not fetch or build anything.
 B-Human and NUbots require Nix on Linux x86-64 in addition to the simulator
 itself. The first launch may need network access and several minutes to build.
-Later launches reuse the packages. HULKs and custom players can run without Nix.
+The window and terminal show each team's progress. Expand **Build output**
+for recent messages or add `--build-log` for full terminal logs. **Cancel**
+returns to setup. Later launches reuse the packages.
+HULKs and custom players can run without Nix.
 See the [team guide](external/README.md#team-packages) for dependencies,
 custom executables, timeouts and ground truth.
 

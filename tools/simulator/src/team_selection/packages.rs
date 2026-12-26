@@ -1,6 +1,6 @@
 //! Host compatibility, Nix invocation and process lifetime for a selected team.
 use std::{
-    io::{Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -12,18 +12,28 @@ use color_eyre::{
     Result,
     eyre::{Context, ensure, eyre},
 };
+use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process_group};
 
-use super::TeamChoice;
+use super::{
+    TeamChoice,
+    progress::{Build, BuildProgress},
+};
 
-pub fn prepare_team(
+pub(super) fn prepare(
     root: &Path,
     team: TeamChoice,
+    queue: &[TeamChoice],
     build_log: bool,
     cancelled: Option<&AtomicBool>,
+    report: &mut impl FnMut(&BuildProgress),
 ) -> Result<(PathBuf, PathBuf)> {
     check_cpu(team, supports_x86_64_v3())?;
-    build_package(root, team, build_log, cancelled, Path::new("nix"))
+    let mut build = Build::new(team, queue, build_log);
+    report(&build.progress);
+    let result = build_package(root, &mut build, cancelled, Path::new("nix"), report);
+    build.finish(result.is_ok());
+    result
 }
 
 fn check_cpu(team: TeamChoice, supports_v3: bool) -> Result<()> {
@@ -64,11 +74,12 @@ fn supports_x86_64_v3() -> bool {
 
 fn build_package(
     root: &Path,
-    team: TeamChoice,
-    build_log: bool,
+    build: &mut Build,
     cancelled: Option<&AtomicBool>,
     nix: &Path,
+    report: &mut impl FnMut(&BuildProgress),
 ) -> Result<(PathBuf, PathBuf)> {
+    let team = build.progress.team;
     ensure!(
         !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)),
         "Team preparation cancelled"
@@ -79,7 +90,6 @@ fn build_package(
         TeamChoice::Hulks => return Err(eyre!("HULKs runs in process")),
     };
     let name = team.name();
-    eprintln!("Preparing {name}. The first build can take several minutes.");
     // One GC root per worktree and team. Nix shares the actual builds across worktrees.
     let links = Path::new("target/simulator-teams");
     std::fs::create_dir_all(root.join(links))?;
@@ -92,19 +102,19 @@ fn build_package(
             "--extra-experimental-features",
             "nix-command flakes",
             "build",
+            "--log-format",
+            "internal-json",
+            "--print-build-logs",
             "--no-update-lock-file",
             "--accept-flake-config",
             "--out-link",
         ])
         .arg(&link)
         .arg(format!(".#{package}"));
-    // Avoid filling a pipe while the GUI polls for cancellation.
-    let mut log = tempfile::tempfile()?;
-    if build_log {
-        command.arg("--print-build-logs");
-    } else {
-        command.stderr(log.try_clone()?);
-    }
+    // Poll diagnostics alongside cancellation, including when a builder goes quiet.
+    let (reader, writer) = io::pipe()?;
+    fcntl_setfl(&reader, OFlags::NONBLOCK)?;
+    command.stderr(writer);
     if cancelled.is_some() {
         command.process_group(0);
     }
@@ -119,39 +129,61 @@ fn build_package(
                 eyre!("Could not start Nix for {name}: {error}")
             }
         })?;
-    if let Some(cancelled) = cancelled {
-        while child.try_wait()?.is_none() {
-            if cancelled.load(Ordering::Acquire) {
-                // Let Nix cancel its build request before forcing the client to exit.
-                let group = Pid::from_child(&child);
-                let _ = kill_process_group(group, Signal::INT);
-                std::thread::sleep(Duration::from_secs(1));
-                let _ = kill_process_group(group, Signal::KILL);
-                child.wait()?;
-                return Err(eyre!("Team preparation cancelled"));
+    drop(command);
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let status = loop {
+        // Drain once after exit, even for an instant cache hit or an early error.
+        let status = child.try_wait()?;
+        // Bound each pass so even a continuous writer cannot starve cancellation.
+        let mut batch = reader.by_ref().take(256 * 1024);
+        let mut changed = false;
+        while batch.limit() > 0 {
+            match batch.read_until(b'\n', &mut line) {
+                Ok(0) if line.is_empty() => break,
+                // read_until also stops at the byte limit, potentially inside JSON.
+                Ok(_) if batch.limit() == 0 && !line.ends_with(b"\n") => break,
+                Ok(_) => {
+                    build.line(&String::from_utf8_lossy(&line), package);
+                    changed = true;
+                    line.clear();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.into());
+                }
             }
+        }
+        if changed {
+            report(&build.progress);
+        }
+        build.terminal();
+        if let Some(status) = status {
+            if batch.limit() == 0 {
+                continue;
+            }
+            break status;
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            // Let Nix cancel its build request before forcing the client to exit.
+            let group = Pid::from_child(&child);
+            let _ = kill_process_group(group, Signal::INT);
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = kill_process_group(group, Signal::KILL);
+            child.wait()?;
+            return Err(eyre!("Team preparation cancelled"));
+        }
+        // Drain bursts promptly without spinning during long compiler invocations.
+        if !changed && batch.limit() > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
-    }
-    let status = child.wait()?;
+    };
     if !status.success() {
-        // Keep a failed build's diagnostics short enough to display in setup.
-        let skip = if cancelled.is_some() {
-            log.metadata()?.len().saturating_sub(4096)
-        } else {
-            0
-        };
-        log.seek(SeekFrom::Start(skip))?;
-        let mut errors = Vec::new();
-        log.read_to_end(&mut errors)?;
-        let hint = if skip > 0 {
-            "Run with --build-log for the complete output.\n… "
-        } else {
-            ""
-        };
         return Err(eyre!(
-            "Failed to prepare {name} ({status})\n{hint}{}",
-            String::from_utf8_lossy(&errors)
+            "Failed to prepare {name} ({status})\n{}",
+            build.diagnostics()
         ));
     }
     // Resolve the link once so all slots and restarts use the same immutable output.
@@ -197,7 +229,13 @@ mod tests {
         team: TeamChoice,
         cancelled: Option<&AtomicBool>,
     ) -> Result<(PathBuf, PathBuf)> {
-        build_package(root, team, false, cancelled, &root.join("nix"))
+        build_package(
+            root,
+            &mut Build::new(team, &[team], false),
+            cancelled,
+            &root.join("nix"),
+            &mut |_| {},
+        )
     }
 
     #[test]
@@ -215,6 +253,48 @@ mod tests {
         let (binary, assets) = prepare(root.path(), TeamChoice::Nubots, None).unwrap();
         assert_eq!(binary, root.path().join("store/bin/k1-nubots"));
         assert_eq!(assets, root.path().join("store/share/simulator"));
+    }
+
+    #[test]
+    fn reports_progress_before_exit_and_reassembles_partial_lines() {
+        let root = helper(
+            r#"
+            while [ "$1" != --out-link ]; do shift; done
+            echo '@nix {"action":"start","type":105,"id":5,"fields":["/nix/store/hash-simulator-bhuman-abc.drv"]}' >&2
+            echo '@nix {"action":"result","type":104,"id":5,"fields":["buildPhase"]}' >&2
+            printf '%s' '@nix {"action":"result","type":101,"id":5,"fields":["[7/42] ' >&2
+            wait_for() {
+                for n in $(seq 1 200); do
+                    if test -f "$1"; then return; fi
+                    sleep 0.01
+                done
+                exit 1
+            }
+            wait_for phase
+            echo 'Building file.cpp"]}' >&2
+            wait_for step
+            mkdir -p store/bin store/share/simulator
+            touch store/bin/k1-soccer
+            ln -s "$PWD/store" "$2"
+        "#,
+        );
+        let mut build = Build::new(TeamChoice::Bhuman, &[TeamChoice::Bhuman], false);
+        build_package(
+            root.path(),
+            &mut build,
+            None,
+            &root.path().join("nix"),
+            &mut |p| {
+                if p.phase == "Compiling" {
+                    fs::write(root.path().join("phase"), "").unwrap();
+                }
+                if p.steps == Some((7, 42)) {
+                    fs::write(root.path().join("step"), "").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(!build.progress.output.contains("@nix"));
     }
 
     #[cfg(target_os = "linux")]

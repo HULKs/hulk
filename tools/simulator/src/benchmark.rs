@@ -144,7 +144,7 @@ fn five_vs_five() {
 
 #[cfg(all(target_os = "linux", feature = "external"))]
 fn mixed(count: u8) {
-    use crate::team_selection::{TeamChoice, TeamSelection, prepare_team};
+    use crate::team_selection::{TeamChoice, TeamSelection};
     let away = match std::env::var("K1_MATCH_TEAM").as_deref() {
         Ok("bhuman") => TeamChoice::Bhuman,
         Ok("nubots") => TeamChoice::Nubots,
@@ -155,9 +155,9 @@ fn mixed(count: u8) {
         home: TeamChoice::Hulks,
         away,
     }
-    .roster([count; 2], Default::default(), |team| {
-        prepare_team(&root, team, false, None)
-    })
+    .plan([count; 2], Default::default())
+    .unwrap()
+    .prepare(&root, false, None, |_| {})
     .unwrap();
     measure(count, count, roster);
 }
