@@ -45,5 +45,6 @@ let
     '';
   });
 in rec {
+  bhuman = pkgs.callPackage ./bhuman.nix { inherit player; };
   nubots = pkgs.callPackage ./nubots.nix { inherit player nativeOrt; };
 }
