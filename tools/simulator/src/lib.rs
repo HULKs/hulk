@@ -96,6 +96,9 @@ struct Application {
     saving: Option<tokio::task::JoinHandle<Vec<String>>>,
     starting: Option<tokio::task::JoinHandle<Result<PreparedSimulator>>>,
     cancelled: Arc<AtomicBool>,
+    #[cfg(all(unix, feature = "external"))]
+    preparing: tokio::sync::watch::Sender<Option<&'static str>>,
+    cancel_requested: bool,
     error: Option<String>,
 }
 impl Application {
@@ -105,9 +108,29 @@ impl Application {
             .settings
             .configuration(&self.setup.defaults, Some(self.endpoint.clone()))?;
         let runtime = self.runtime.clone();
+        #[cfg(all(unix, feature = "external"))]
+        let (settings, preparing) = (self.setup.settings.clone(), self.preparing.clone());
+        self.cancel_requested = false;
         self.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = self.cancelled.clone();
         self.starting = Some(self.runtime.spawn_blocking(move || {
+            #[cfg(all(unix, feature = "external"))]
+            let roster = if let Some(ready) = roster {
+                ready
+            } else {
+                let result = settings.roster(|team| {
+                    preparing.send_replace(Some(team.name()));
+                    team_selection::prepare_team(
+                        &config.paths.root,
+                        team,
+                        settings.build_log,
+                        Some(&cancelled),
+                    )
+                });
+                preparing.send_replace(None);
+                result?
+            };
+            #[cfg(not(all(unix, feature = "external")))]
             let roster = roster.unwrap_or_default();
             roster.print_twix(&config)?;
             runtime.block_on(PreparedSimulator::new(
@@ -156,6 +179,9 @@ fn prepare(world: &mut World) {
         .block_on(task)
         .map_err(color_eyre::Report::from)
         .and_then(|v| v);
+    if app.cancel_requested {
+        return;
+    }
     let prepared = match result {
         Ok(value) => value,
         Err(error) => {
@@ -245,6 +271,13 @@ fn interface(world: &mut World) -> bevy::prelude::Result {
                 Err(error) => app.error = Some(format!("{error:#}")),
             }
         }
+        #[cfg(all(unix, feature = "external"))]
+        if let Some(team) = *app.preparing.borrow()
+            && setup::preparing_team(&ui, team)
+        {
+            app.cancel_requested = true;
+            app.cancelled.store(true, Ordering::Release);
+        }
     }
     Ok(())
 }
@@ -263,6 +296,9 @@ pub fn run(
         saving: None,
         starting: None,
         cancelled: default(),
+        #[cfg(all(unix, feature = "external"))]
+        preparing: tokio::sync::watch::channel(None).0,
+        cancel_requested: false,
         error: None,
     };
     if let Some(roster) = start {

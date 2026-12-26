@@ -392,7 +392,11 @@ pub fn error(ui: &mut Ui, message: &str) -> bool {
             ui.set_max_width(440.0);
             ui.horizontal_top(|ui| {
                 let dismissed = close(ui, "Dismiss");
-                ui.add(egui::Label::new(message).wrap().selectable(true));
+                egui::ScrollArea::vertical()
+                    .max_height(ui.ctx().content_rect().height() * 0.5)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(message).wrap().selectable(true));
+                    });
                 dismissed
             })
             .inner
