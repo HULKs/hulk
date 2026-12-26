@@ -1,0 +1,238 @@
+// Draft. One private stream per K1 player. See README.md for framing and timing.
+syntax = "proto3";
+
+package simulator.k1.v1;
+
+message Request {
+  uint64 sequence = 1;
+  oneof payload {
+    Setup setup = 2;
+    Sensors sensors = 3;
+    Stop stop = 4;
+  }
+}
+
+message Reply {
+  uint64 sequence = 1; // Echo the request, including setup and stop.
+  oneof payload {
+    Ready ready = 2;
+    Actuators actuators = 3;
+    Stopped stopped = 4;
+    string error = 5;
+  }
+}
+
+message Setup {
+  uint32 version = 1;
+  uint32 team = 2;
+  uint32 player = 3;
+  uint64 step_ns = 4;
+  repeated string joint_names = 5; // Serial order for both directions.
+  Field field = 6;
+  bool world_available = 7; // The match host decides whether to allow truth.
+  bool match_available = 8; // Includes GameController and team datagrams.
+  bool camera_available = 9;
+  // Nominal walk-in slots indexed by player number minus one, in the team's
+  // field frame (m, rad). Static lineup rules only, never measured poses.
+  repeated Pose2 walk_in = 10;
+}
+
+enum CameraFeatures {
+  ALL = 0;
+  OBJECTS_ONLY = 1;
+  MARKINGS_ONLY = 2;
+}
+
+message Ready {
+  uint32 version = 1;
+  uint32 world_every_n_steps = 2; // 0 disables truth. 10 gives 50 Hz at 2 ms.
+  uint32 camera_every_n_steps = 3; // 0 disables synthetic detections.
+  optional CameraFeatures camera_features = 4; // Omit for the lineup default.
+}
+
+message Stop {}
+message Stopped {}
+
+message Sensors {
+  uint64 time_ns = 1; // Capture time on the simulation clock.
+  repeated JointState joints = 2;
+  Imu imu = 3;
+  Mode mode = 4;
+  repeated ButtonEvent buttons = 5;
+  MatchInput match = 6;
+  World world = 7; // Absent between requested frames.
+  CameraFrame camera = 8;
+}
+
+message JointState {
+  float q = 1;       // rad
+  float dq = 2;      // rad/s
+  float ddq = 3;     // rad/s²
+  float tau_est = 4; // N·m
+}
+
+message Vector3 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+}
+
+message Imu {
+  Vector3 rpy = 1;  // Roll, pitch, yaw in rad.
+  Vector3 gyro = 2; // Body frame, rad/s.
+  Vector3 acc = 3;  // Body frame, m/s². Upright at rest reads +9.81 on Z.
+}
+
+message ButtonEvent {
+  enum Button {
+    F1 = 0;
+    STAND = 1;
+    WALK = 2;
+  }
+  Button button = 1;
+  bool pressed = 2;
+}
+
+enum Mode {
+  DAMPING = 0;
+  PREPARE = 1;
+  reserved 2;
+  CUSTOM = 3;
+}
+
+message Actuators {
+  Mode mode = 1;
+  repeated JointCommand joints = 2; // Exactly 22 for CUSTOM, empty otherwise.
+  optional uint32 led_rgb = 3; // 0xRRGGBB, absent releases the override.
+  MatchOutput match = 4;
+}
+
+message JointCommand {
+  float q = 1;
+  float dq = 2;
+  float tau = 3; // Feedforward torque in N·m.
+  float kp = 4;
+  float kd = 5;
+  reserved 6; // Former worker-specific torque limit. The host enforces model limits.
+}
+
+// Datagram boundaries and native team codecs are preserved.
+message MatchInput {
+  repeated bytes game_controller = 1;
+  repeated bytes team_packets = 2;
+  repeated uint64 whistle_times_ns = 3;
+}
+
+message MatchOutput {
+  bytes game_controller_return = 1;
+  repeated bytes team_packets = 2;
+  bool penalized = 3;
+  bool second_half_initialized = 4;
+}
+
+// Optional perfect perception. All poses and ball vectors use the team's field
+// frame. Origin at centre, X toward the opposing goal, Z up. SI throughout.
+// Player XY is midway between the feet. Yaw follows the trunk.
+message World {
+  Pose2 self_pose = 1;
+  Ball ball = 2; // Absent when there is no match ball.
+  repeated Player others = 3;
+}
+
+message Pose2 {
+  float x = 1;
+  float y = 2;
+  float yaw = 3;
+}
+
+message Ball {
+  Vector3 position = 1;
+  Vector3 velocity = 2;
+}
+
+message Player {
+  uint32 team = 1;
+  uint32 player = 2;
+  Pose2 pose = 3;
+  bool upright = 4;
+}
+
+message Field {
+  float length = 1;
+  float width = 2;
+  float line_width = 3;
+  float goal_inner_width = 4;
+  float goal_height = 5;
+  float goal_depth = 6;
+  float goal_post_diameter = 7;
+  float goal_box_area_length = 8;
+  float goal_box_area_width = 9;
+  float penalty_area_length = 10;
+  float penalty_area_width = 11;
+  float penalty_marker_distance = 12;
+  float penalty_marker_size = 13;
+  float center_circle_diameter = 14;
+  float corner_arc_radius = 15;
+  float border_strip_width = 16;
+  float ball_radius = 17;
+}
+
+// No image buffer or field pose. Coordinates are pixels, origin top left,
+// right and down positive. A missing frame is different from an empty frame.
+message CameraFrame {
+  uint64 time_ns = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  float fx = 4;
+  float fy = 5;
+  float cx = 6;
+  float cy = 7;
+  repeated Detection objects = 8;
+  repeated Marking markings = 9;
+}
+
+message Pixel {
+  float x = 1;
+  float y = 2;
+}
+
+message Detection {
+  enum Class {
+    BALL = 0;
+    GOAL_POST = 1;
+    ROBOT = 2;
+    L = 3;
+    T = 4;
+    X = 5;
+    PENALTY_MARK = 6;
+  }
+  Class label = 1;
+  // Unclipped bounds preserve the ball centre and foot of the goal post.
+  Pixel min = 2;
+  Pixel max = 3;
+  enum Jersey {
+    UNKNOWN = 0;
+    BLUE = 1;
+    RED = 2;
+    YELLOW = 3;
+    BLACK = 4;
+    WHITE = 5;
+    GREEN = 6;
+    ORANGE = 7;
+    PURPLE = 8;
+    BROWN = 9;
+    GRAY = 10;
+  }
+  Jersey jersey = 4;
+  bool fallen = 5;
+}
+
+message Marking {
+  enum Kind {
+    LINE = 0;
+    CIRCLE_ARC = 1;
+    TURF_EDGE = 2;
+  }
+  Kind kind = 1;
+  repeated Pixel points = 2; // Contiguous visible samples, no global line ID.
+}
