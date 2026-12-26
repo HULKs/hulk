@@ -131,6 +131,18 @@
       };
 
       devShells.${system} = rec {
+        # Opt-in test shell. The default shell and native simulator need neither team.
+        external = default.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ (with pkgs; [
+            cmake
+            ninja
+            protobuf
+            util-linux
+            (python3.withPackages (ps: [ ps.protobuf ]))
+          ]);
+          buildInputs = old.buildInputs ++ (with pkgs; [ protobuf abseil-cpp ]);
+          env = old.env // players.testEnvironment;
+        });
         default = native-sdk;
         native-sdk = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;

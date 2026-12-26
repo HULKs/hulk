@@ -15,6 +15,7 @@ on:
       - tools/pepsi/src/install-hulks-bundle.sh
       - tools/pepsi/src/gammaray/**
       - tools/twix/presets/**
+      - tools/simulator/external/**
       - nix/**
       - tools/k1-setup/rootfs_overlay/**
 

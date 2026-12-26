@@ -32,6 +32,42 @@ jobs:
       - name: Check
         run: ./pepsi clippy --locked . -- --deny warnings
 
+  external-simulator:
+    name: External simulator and Booster compatibility
+    runs-on: [self-hosted, v3]
+    container:
+      image: ghcr.io/hulks/hulk-ci:1.100
+      options: --user=1000:1000
+      volumes:
+        - hulk-nix:/nix
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Check for simulator changes
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          # A merge group can extend beyond our shallow checkout. Run the
+          # checks whenever we cannot prove the inputs are unchanged.
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet "$BASE" HEAD -- \
+            .github/workflows/pull-request.yml flake.nix flake.lock nix/simulator \
+            Cargo.toml Cargo.lock .cargo simulator tools/simulator \
+            crates/booster crates/hsl_network_messages 'crates/ros-z*' \
+            etc/parameters etc/neural_networks ':(exclude)*.md'; then
+            echo 'unchanged=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Fetch simulator test assets
+        if: steps.changes.outputs.unchanged != 'true'
+        shell: bash
+        run: git lfs pull --include="tools/simulator/assets/**,etc/neural_networks/**"
+      - name: Check external simulator and Booster compatibility
+        if: steps.changes.outputs.unchanged != 'true'
+        shell: nix develop .#external --no-update-lock-file --command bash -eo pipefail "{0}"
+        run: tools/simulator/external/check.sh
+
   check-cargo-lock:
     name: Check Cargo.lock
     strategy:

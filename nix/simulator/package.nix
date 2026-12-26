@@ -47,4 +47,25 @@ let
 in rec {
   bhuman = pkgs.callPackage ./bhuman.nix { inherit player; };
   nubots = pkgs.callPackage ./nubots.nix { inherit player nativeOrt; };
+
+  testEnvironment = {
+    BOOSTER_SDK_SOURCE = pkgs.fetchFromGitHub {
+      owner = "BoosterRobotics";
+      repo = "booster_robotics_sdk";
+      rev = "b002d9ecd261edc9ed6f98e3da4320694b8a474c";
+      hash = "sha256-kQZEHsKRF8k5xLM1RCiRzwcBKIl17sp377WwHrjO3V8=";
+    };
+    K1_STAND_CWD = "${bhuman}/share/simulator";
+    K1_MOTION_CWD = "${bhuman}/share/simulator";
+    K1_SOCCER_CWD = "${bhuman}/share/simulator";
+    K1_WALK_CWD = "${nubots}/share/simulator";
+    K1_NUBOTS_CWD = "${nubots}/share/simulator";
+    K1_STAND_CLIENT = "${bhuman.tests}/bin/k1-stand";
+    K1_MOTION_CLIENT = "${bhuman.tests}/bin/k1-motion";
+    K1_SOCCER_CLIENT = "${bhuman}/bin/k1-soccer";
+    K1_BHUMAN_PROJECTION = "${bhuman.tests}/bin/k1-projection";
+    K1_NUBOTS_PROJECTION = "${nubots.tests}/bin/k1-projection";
+    K1_WALK_CLIENT = "${nubots.tests}/bin/k1-walk";
+    K1_NUBOTS_CLIENT = "${nubots}/bin/k1-nubots";
+  };
 }

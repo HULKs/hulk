@@ -29,6 +29,9 @@ use std::{
 use tokio::{runtime::Handle, sync::watch};
 use transport::Session;
 
+#[cfg(test)]
+type Observer = dyn Fn(Time, &Observation, &Control) -> Result<(), String> + Send + Sync;
+
 impl ExternalPlayer {
     pub fn new(executable: impl Into<PathBuf>, directory: impl Into<PathBuf>) -> Self {
         Self {
@@ -54,6 +57,8 @@ pub(crate) struct ExternalDriver {
     id: RobotId,
     player: ExternalPlayer,
     game: Option<matches::Match>,
+    #[cfg(test)]
+    observer: std::sync::OnceLock<Box<Observer>>,
     runtime: Handle,
     setup: wire::Setup,
     session: tokio::sync::Mutex<Session>,
@@ -105,6 +110,8 @@ impl ExternalDriver {
             id,
             player,
             game,
+            #[cfg(test)]
+            observer: Default::default(),
             runtime: Handle::current(),
             setup,
             session: tokio::sync::Mutex::new(session),
@@ -131,6 +138,8 @@ impl ExternalDriver {
             world: None,
             camera: None,
             camera_scratch: Default::default(),
+            #[cfg(test)]
+            test_frames: Default::default(),
             tick: 0,
         })
     }
@@ -186,6 +195,8 @@ pub(crate) struct ExternalCycle {
     world: Option<Arc<crate::observations::WorldSnapshot>>,
     camera: Option<wire::CameraFrame>,
     camera_scratch: camera::Scratch,
+    #[cfg(test)]
+    test_frames: tests::FrameHistory,
     tick: u64,
 }
 
@@ -197,6 +208,10 @@ impl ExternalCycle {
         })
     }
     pub(crate) fn capture_camera(&mut self, scene: crate::observations::CameraScene<'_>) {
+        #[cfg(test)]
+        {
+            self.test_frames.camera_ball = scene.balls.first().map(|b| b.position);
+        }
         // The replacement client negotiates after this tick's scene is released.
         let Some(game) = &self.driver.game else {
             return;
@@ -236,11 +251,19 @@ impl ExternalCycle {
         {
             return Err("unexpected external clock increment".into());
         }
+        #[cfg(test)]
+        if let Some(observer) = self.driver.observer.get() {
+            observer(time, &observation, &self.driver.control.borrow())?;
+        }
         self.previous = Some(time);
         let driver = self.driver.clone();
         let buttons = std::mem::take(&mut *driver.buttons.lock().unwrap());
         let mode = driver.control.borrow().mode;
         let restart = std::mem::take(&mut self.restart);
+        #[cfg(test)]
+        let sample =
+            self.test_frames
+                .capture(&observation, self.camera.is_some(), self.world.as_deref());
         let low = observation.low_state;
         let world = self.world.take();
         let camera = self.camera.take();
@@ -279,6 +302,8 @@ impl ExternalCycle {
                 .await
                 .step(sensors, driver.reply_timeout)
                 .await?;
+            #[cfg(test)]
+            sample.record(&driver, output.r#match.as_ref())?;
             let packets = output.r#match.take();
             let control = protocol::control(output)?;
             Ok(Some(StepReply { control, packets }))
@@ -305,6 +330,10 @@ impl ExternalCycle {
     pub(crate) fn reset(&mut self, away: bool) -> Result<(), String> {
         if let Some(game) = &self.driver.game {
             game.reset(away);
+        }
+        #[cfg(test)]
+        {
+            self.test_frames = Default::default();
         }
         self.tick = 0;
         self.world = None;
