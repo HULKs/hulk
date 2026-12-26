@@ -19,24 +19,37 @@ use crate::{
 
 pub(crate) const MAX_PLAYERS: u8 = 5;
 
-#[derive(clap::Args, Serialize, Deserialize)]
+#[derive(Clone, clap::Args, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// HULKs players (1 to 5).
+    #[cfg(all(unix, feature = "external"))]
+    #[arg(skip)]
+    pub teams: crate::team_selection::TeamSelection,
+    // Retain CLI options across retries in this window. Never persist executable paths.
+    #[cfg(all(unix, feature = "external"))]
+    #[arg(skip)]
+    #[serde(skip)]
+    pub player_options: crate::team_selection::PlayerOptions,
+    /// Print Nix build logs while preparing the selected teams.
+    #[cfg(all(unix, feature = "external"))]
+    #[arg(long, help_heading = "Match")]
+    #[serde(skip)]
+    pub build_log: bool,
+    /// Home players (1 to 5).
     #[arg(
         long = "robots", value_name = "N", default_value_t = Self::default().robot_count,
         value_parser = clap::value_parser!(u8).range(1..=5)
     )]
-    pub(crate) robot_count: u8,
+    pub robot_count: u8,
     /// Opposing players (0 to 5).
     #[arg(
         long = "opponents", value_name = "N", default_value_t = Self::default().opponent_count,
         value_parser = clap::value_parser!(u8).range(0..=5)
     )]
-    pub(crate) opponent_count: u8,
+    pub opponent_count: u8,
     /// Field location in the parameter tree.
     #[arg(long, default_value_t = Self::default().location)]
-    pub(crate) location: String,
+    pub location: String,
     /// Ball size. Use location for the field default.
     #[arg(long, value_enum, default_value_t)]
     pub(crate) ball: BallSize,
@@ -44,11 +57,11 @@ pub struct Settings {
     #[arg(long, value_enum, default_value_t)]
     pub(crate) referee: RefereeMode,
     #[command(flatten)]
-    pub(crate) competition: Competition,
-    /// Choose which estimators run on the robots.
+    pub competition: Competition,
+    /// Choose which estimators run on HULKs players.
     #[arg(long, value_enum, default_value_t)]
     pub(crate) profile: Profile,
-    /// Record each robot to MCAP.
+    /// Record HULKs players to MCAP. Requires at least one HULKs player.
     #[arg(
         long = "record", value_name = "BOOL", action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", default_value_t = Self::default().mcap_enabled
@@ -74,6 +87,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            #[cfg(all(unix, feature = "external"))]
+            teams: Default::default(),
+            #[cfg(all(unix, feature = "external"))]
+            player_options: Default::default(),
+            #[cfg(all(unix, feature = "external"))]
+            build_log: false,
             parameter_root: None,
             model_directory: None,
             robot_count: 1,
@@ -100,9 +119,34 @@ impl Settings {
         paths
     }
 
+    /// Resolve capabilities from the active slots without provisioning any team.
+    pub fn hulk_players(&self) -> u8 {
+        #[cfg(all(unix, feature = "external"))]
+        {
+            use crate::team_selection::TeamChoice;
+            let mut players = 0;
+            for (team, choice, count) in [
+                (TeamId::Hulks, self.teams.home, self.robot_count),
+                (TeamId::Opponents, self.teams.away, self.opponent_count),
+            ] {
+                if choice == TeamChoice::Hulks {
+                    players += count - self.player_options.custom_count(team, count);
+                }
+            }
+            players
+        }
+        #[cfg(not(all(unix, feature = "external")))]
+        {
+            self.robot_count + self.opponent_count
+        }
+    }
+
     pub fn configuration(&self, defaults: &Paths, router: Option<String>) -> Result<Configuration> {
         let paths = self.paths(defaults);
         let field = FieldConfiguration::load(&paths, &self.location)?.with_ball(self.ball);
+        field
+            .validate()
+            .map_err(|error| color_eyre::eyre::eyre!(error))?;
         Ok(Configuration {
             paths,
             robot_count: self.robot_count,
@@ -113,7 +157,7 @@ impl Settings {
             profile: self.profile,
             referee: self.referee,
             competition: self.competition,
-            mcap_enabled: Some(self.mcap_enabled),
+            mcap_enabled: Some(self.mcap_enabled && self.hulk_players() > 0),
         })
     }
 
@@ -163,6 +207,10 @@ impl Settings {
     fn restore(&mut self, saved: Self, matches: &clap::ArgMatches) {
         let omitted =
             |id| matches.value_source(id) == Some(clap::parser::ValueSource::DefaultValue);
+        #[cfg(all(unix, feature = "external"))]
+        {
+            self.teams = saved.teams;
+        }
         if omitted("robot_count") {
             self.robot_count = saved.robot_count;
         }
@@ -229,7 +277,7 @@ impl Settings {
     }
 }
 
-/// The first HULKs player is selected at match startup.
+/// The first home player is selected at match startup.
 fn minimum(team: TeamId) -> u8 {
     match team {
         TeamId::Hulks => 1,

@@ -141,3 +141,37 @@ fn single_player() {
 fn five_vs_five() {
     measure(5, 5, Default::default());
 }
+
+#[cfg(all(target_os = "linux", feature = "external"))]
+fn mixed(count: u8) {
+    use crate::team_selection::{TeamChoice, TeamSelection, prepare_team};
+    let away = match std::env::var("K1_MATCH_TEAM").as_deref() {
+        Ok("bhuman") => TeamChoice::Bhuman,
+        Ok("nubots") => TeamChoice::Nubots,
+        _ => panic!("set K1_MATCH_TEAM to bhuman or nubots"),
+    };
+    let root = crate::Paths::test().root;
+    let roster = TeamSelection {
+        home: TeamChoice::Hulks,
+        away,
+    }
+    .roster([count; 2], Default::default(), |team| {
+        prepare_team(&root, team, false, None)
+    })
+    .unwrap();
+    measure(count, count, roster);
+}
+
+#[cfg(all(target_os = "linux", feature = "external"))]
+#[test]
+#[ignore = "unpaced benchmark with K1_MATCH_TEAM"]
+fn mixed_1v1() {
+    mixed(1);
+}
+
+#[cfg(all(target_os = "linux", feature = "external"))]
+#[test]
+#[ignore = "unpaced benchmark with K1_MATCH_TEAM"]
+fn mixed_5v5() {
+    mixed(5);
+}

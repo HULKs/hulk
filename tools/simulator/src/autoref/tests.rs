@@ -2072,3 +2072,80 @@ async fn external_datagrams_preserve_identity_boundaries_and_budget_in_five_vs_f
     .unwrap();
     assert!(!engine.lock().unwrap().core.get_game(false).teams[Side::Home].illegal_communication);
 }
+
+#[tokio::test]
+async fn control_packets_follow_each_roster_across_halftime() {
+    use tokio::{net::UdpSocket, time::timeout};
+    for [home, away] in [[2, 3], [3, 2], [4, 0]] {
+        let settings = crate::setup::Settings {
+            robot_count: home,
+            opponent_count: away,
+            competition: Competition {
+                division: crate::Division::Middle,
+                advanced: false,
+            },
+            ..Default::default()
+        };
+        let config = settings.configuration(&crate::Paths::test(), None).unwrap();
+        #[cfg(all(unix, feature = "external"))]
+        let names = {
+            let mut custom = settings.clone();
+            custom.player_options.overrides.insert(
+                crate::RobotId::FIRST,
+                crate::ExternalPlayer::new("/bin/sh", "/"),
+            );
+            custom.roster(|_| unreachable!()).unwrap().names
+        };
+        #[cfg(not(all(unix, feature = "external")))]
+        let names = Default::default();
+        let mut referee = AutoRef::new(&config, names).await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        referee.connect(
+            receiver.local_addr().unwrap(),
+            ros_z::time::Clock::wallclock(),
+        );
+        for first in [true, false] {
+            if !first {
+                let mut e = referee.engine.lock().unwrap();
+                playing(&mut e, &fixture().1);
+                e.call(Call::FinishHalf).unwrap();
+                e.call(Call::SecondHalf).unwrap();
+            }
+            let mut packet = [0; 256];
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let len = receiver.recv(&mut packet).await.unwrap();
+                    assert_eq!(len, 158);
+                    if (packet[12] != 0) == first {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(packet[6], 3);
+            assert_eq!(packet[18], if first { 24 } else { 5 });
+            for row in [18, 88] {
+                let count = match packet[row] {
+                    24 => home,
+                    5 => away,
+                    _ => unreachable!(),
+                }
+                .min(3);
+                if count == 0 {
+                    assert_eq!(packet[row + 3], 0);
+                }
+                for n in 0..5 {
+                    let penalty = packet[row + 10 + 3 * n];
+                    assert_eq!(
+                        penalty == 13,
+                        n >= usize::from(count),
+                        "{home}v{away} first={first} team={} player={}",
+                        packet[row],
+                        n + 1
+                    );
+                }
+            }
+        }
+    }
+}

@@ -26,6 +26,8 @@ mod hud;
 pub use headless::run_headless;
 mod network;
 mod team;
+#[cfg(all(unix, feature = "external"))]
+pub mod team_selection;
 pub use field::{BallSize, FieldConfiguration};
 pub use team::{RobotId, Roster, TeamId, TeamNames, robot_id, robot_namespace};
 mod autoref;
