@@ -1,0 +1,130 @@
+cmake_minimum_required(VERSION 3.24)
+project(k1-nubots LANGUAGES CXX)
+include("${CMAKE_CURRENT_LIST_DIR}/../../patch.cmake")
+set(CMAKE_CXX_STANDARD 20)
+find_package(NUClear CONFIG REQUIRED)
+find_path(NUCLEAR_INCLUDE_DIR nuclear REQUIRED)
+find_package(Protobuf CONFIG REQUIRED)
+find_package(Eigen3 CONFIG REQUIRED)
+find_package(fmt CONFIG REQUIRED)
+find_package(yaml-cpp CONFIG REQUIRED)
+find_package(onnxruntime CONFIG REQUIRED)
+find_package(NLopt CONFIG REQUIRED)
+find_path(EXPRTK_INCLUDE_DIR exprtk.hpp REQUIRED)
+add_subdirectory(../../booster sdk)
+add_library(runtime INTERFACE)
+target_link_libraries(runtime INTERFACE NUClear::nuclear)
+target_include_directories(runtime SYSTEM INTERFACE "${NUCLEAR_INCLUDE_DIR}")
+target_compile_options(runtime INTERFACE $<$<CXX_COMPILER_ID:Clang>:-Wno-missing-template-arg-list-after-template-kw>)
+add_executable(timing timing.cpp)
+target_link_libraries(timing PRIVATE runtime)
+
+set(gen "${CMAKE_BINARY_DIR}/messages")
+file(MAKE_DIRECTORY "${gen}")
+execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/messages.py" "${NUBOTS}"
+  WORKING_DIRECTORY "${gen}" COMMAND_ERROR_IS_FATAL ANY)
+file(GLOB_RECURSE messages "${gen}/*.pb.cc" "${gen}/message/*.cpp")
+list(FILTER messages EXCLUDE REGEX "\\.py\\.cpp$")
+add_library(neutron STATIC ${messages})
+target_include_directories(neutron PUBLIC "${gen}" "${NUBOTS}/nuclear/message/include")
+target_link_libraries(neutron PUBLIC runtime Eigen3::Eigen protobuf::libprotobuf)
+target_precompile_headers(neutron PRIVATE <nuclear> <Eigen/Geometry> <google/protobuf/message.h>)
+
+set(role support/configuration/SoccerConfig localisation/FieldLocalisationNLopt
+    localisation/BallLocalisation localisation/RobotLocalisation extension/Director
+    actuation/Servos skill/SimK1Walk skill/SimK1Kick skill/SimK1GetUp skill/Look
+    planning/PlanWalkPath planning/PlanLook planning/PlanKick planning/GetUpPlanner
+    strategy/FallRecovery strategy/StandStill strategy/WalkToFieldPosition
+    strategy/StrategiseLook strategy/WalkToBall strategy/FindObject
+    purpose/Soccer purpose/FieldPlayer purpose/Goalie purpose/Attack
+    purpose/ReadyAttack purpose/Defend purpose/Support)
+set(shared "${NUBOTS}/shared")
+file(GLOB sources "${shared}/extension/behaviour/*.cpp" "${shared}/utility/input/*.cpp")
+foreach(component IN LISTS role)
+  set(dir "${NUBOTS}/module/${component}")
+  file(GLOB_RECURSE src "${dir}/src/*.cpp")
+  list(APPEND sources ${src})
+  list(APPEND module_dirs "${dir}/src")
+  if(IS_DIRECTORY "${dir}/data")
+    file(COPY "${dir}/data/" DESTINATION "${CMAKE_BINARY_DIR}")
+  endif()
+endforeach()
+# One CPU session per policy. Avoid a full-machine spinning worker pool
+# for each of the nine sessions in a three-player lineup.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shared}/utility/onnx/ONNXRuntime.cpp")
+file(READ "${shared}/utility/onnx/ONNXRuntime.cpp" ort)
+k1_replace(ort "Ort::SessionOptions session_options{};" "Ort::SessionOptions session_options{}; session_options.SetIntraOpNumThreads(1);")
+file(CONFIGURE OUTPUT "ONNXRuntime.cpp" CONTENT "@ort@" @ONLY)
+add_library(soccer STATIC ${sources} "${shared}/utility/file/fileutil.cpp"
+  "${shared}/utility/support/math_string.cpp" "${CMAKE_BINARY_DIR}/ONNXRuntime.cpp")
+target_include_directories(soccer PUBLIC "${shared}" "${NUBOTS}" PRIVATE "${EXPRTK_INCLUDE_DIR}" ${module_dirs})
+target_link_libraries(soccer PUBLIC neutron fmt::fmt yaml-cpp::yaml-cpp NLopt::nlopt onnxruntime::onnxruntime)
+target_precompile_headers(soccer PRIVATE <nuclear> <Eigen/Geometry> <extension/Configuration.hpp> <extension/Behaviour.hpp>)
+
+# Use the team's native receive callbacks and payloads, with an in-process
+# NUClear trigger for each virtual port. Fail closed if the pinned code drifts.
+foreach(name GameController RobotCommunication)
+  if(name STREQUAL GameController)
+    set(path input/GameController)
+    set(type Referee)
+    set(port "receive_port")
+    set(send "emit<Scope::UDP>(packet, game_controller_address, send_port);")
+    set(forward "emit(std::make_unique<ReturnPacket>(ReturnPacket{std::string(reinterpret_cast<const char*>(packet.get()),sizeof(*packet))}));")
+  else()
+    set(path network/RobotCommunication)
+    set(type Teammate)
+    set(port "cfg.receive_port")
+    set(send "emit<Scope::UDP>(msg, cfg.broadcast_ip, cfg.send_port);")
+    set(forward "emit(std::make_unique<TeamPacket>(TeamPacket{std::string(payload.begin(),payload.end())}));")
+  endif()
+  set(dir "${NUBOTS}/module/${path}")
+  file(COPY "${dir}/data/" DESTINATION "${CMAKE_BINARY_DIR}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${dir}/src/${name}.cpp")
+  file(READ "${dir}/src/${name}.cpp" code)
+  k1_replace(code "std::tie(listen_handle, std::ignore, std::ignore)" "listen_handle")
+  k1_replace(code "UDP::Broadcast" "Trigger<${type}>")
+  k1_replace(code "UDP::Packet" "${type}")
+  k1_replace(code "Single>(${port})" "Single>()")
+  k1_replace(code "${send}" "${forward}")
+  if(code MATCHES "Scope::UDP|UDP::Broadcast")
+    message(FATAL_ERROR "unmapped ${name} port")
+  endif()
+  file(CONFIGURE OUTPUT "${name}.cpp" CONTENT "#include \"packets.hpp\"\n@code@" @ONLY)
+  target_sources(soccer PRIVATE "${CMAKE_BINARY_DIR}/${name}.cpp")
+  target_include_directories(soccer PRIVATE "${dir}/src" "${CMAKE_CURRENT_SOURCE_DIR}")
+  list(APPEND role ${path})
+endforeach()
+
+# Keep install order in one place. Director must precede behaviour reactors.
+foreach(path IN LISTS role)
+  get_filename_component(name "${path}" NAME)
+  string(REPLACE "/" "::" type "${path}")
+  string(APPEND includes "#include \"module/${path}/src/${name}.hpp\"\n")
+  string(APPEND installs "  plant.install<module::${type}>();\n")
+endforeach()
+file(CONFIGURE OUTPUT "role.cpp" CONTENT "@includes@\nvoid install_role(NUClear::PowerPlant& plant) {\n@installs@}\n" @ONLY)
+target_sources(soccer PRIVATE "${CMAKE_BINARY_DIR}/role.cpp")
+add_executable(k1-nubots player.cpp)
+target_link_libraries(k1-nubots PRIVATE soccer k1-match-api)
+add_executable(k1-projection projection.cpp)
+target_link_libraries(k1-projection PRIVATE soccer k1-match-api)
+include(../walk.cmake)
+# Upstream links modules as separate shared libraries. Mark header-defined
+# free functions inline in the build tree for this single static executable.
+foreach(header strategy/soccer_strategy math/geometry/intersection)
+  file(READ "${shared}/utility/${header}.hpp" contents)
+  string(REGEX REPLACE "\n    ([A-Za-z][A-Za-z0-9_:<>, ]+\\()" "\n    inline \\1" contents "${contents}")
+  file(CONFIGURE OUTPUT "headers/utility/${header}.hpp" CONTENT "@contents@" @ONLY)
+endforeach()
+set_source_files_properties(
+  "${NUBOTS}/module/purpose/Goalie/src/Goalie.cpp" "${NUBOTS}/module/purpose/FieldPlayer/src/FieldPlayer.cpp"
+  "${NUBOTS}/module/strategy/WalkToBall/src/WalkToBall.cpp" "${NUBOTS}/module/planning/PlanWalkPath/src/PlanWalkPath.cpp"
+  PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_BINARY_DIR}/headers")
+
+set_source_files_properties("${CMAKE_BINARY_DIR}/ONNXRuntime.cpp" PROPERTIES INCLUDE_DIRECTORIES "${shared}/utility/onnx")
+
+enable_testing()
+foreach(rate 1 4)
+  add_test(NAME clock-${rate} COMMAND timing ${rate})
+  set_tests_properties(clock-${rate} PROPERTIES TIMEOUT 5)
+endforeach()

@@ -1,0 +1,16 @@
+#pragma once
+// Only the clock and ONNX logger are needed outside the NUClear scheduler.
+#include <chrono>
+#include <iostream>
+
+namespace NUClear {
+struct clock : std::chrono::steady_clock {
+  inline static time_point time{};
+  static time_point now() { return time; }
+};
+enum class LogLevel { ERROR, WARN, INFO, DEBUG };
+template <LogLevel level> void log(const char *text) {
+  if constexpr (level <= LogLevel::WARN)
+    std::cerr << text << '\n';
+}
+} // namespace NUClear
