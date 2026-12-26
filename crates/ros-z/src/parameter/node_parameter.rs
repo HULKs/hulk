@@ -206,6 +206,19 @@ fn layer_path(path: &std::path::Path) -> LayerPath {
     path.to_string_lossy().into_owned()
 }
 
+/// Read the same layered values as a parameter node without starting ROS-Z.
+/// The caller is responsible for any application-specific validation.
+pub fn load_parameters<T>(parameter_key: &str, layers: &[PathBuf]) -> Result<Arc<T>>
+where
+    T: Serialize + DeserializeOwned + Message + Send + Sync + 'static,
+{
+    validate_parameter_key(parameter_key)?;
+    if layers.is_empty() {
+        return Err(ParameterError::EmptyLayerList);
+    }
+    Ok(load_snapshot::<T>("", parameter_key, layers, &Clock::wallclock(), 0)?.typed)
+}
+
 fn load_snapshot<T>(
     node_fqn: &str,
     parameter_key: &str,
