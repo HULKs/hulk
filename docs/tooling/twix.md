@@ -41,11 +41,12 @@ Use `--repository-root <path>` to point that check at a different checkout.
 
 For a local match, start `./simulator` and run the Twix command it prints.
 For example, with `./simulator --port 7450`, connect using
-`./twix --connect tcp/127.0.0.1:7450`. Twix follows the selected robot when
+`./twix --connect tcp/127.0.0.1:7450`. Twix follows the selected HULK robot when
 exactly one publisher advertises `/simulator/selected_namespace`. With zero or
-multiple publishers, Twix keeps its current namespace.
+multiple publishers, Twix keeps its current namespace. External players have
+no ROS-Z telemetry, so selecting one leaves the namespace unchanged.
 
-Selecting a namespace manually keeps it active until the next robot click in
+Selecting a namespace manually keeps it active until the next HULK robot click in
 the simulator. To keep a window independent of simulator clicks, pass a namespace
 at startup, for example `./twix /hulks/2 --connect tcp/127.0.0.1:7450`.
 Automatic switches leave the saved namespace unchanged.
