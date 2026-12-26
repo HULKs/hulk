@@ -47,6 +47,8 @@
         openvinoSupport = false;
       };
 
+      players = import ./nix/simulator/package.nix { inherit pkgs nativeOrt; };
+
       workspaceFiles = pkgs.lib.fileset.unions [
         (craneLibrary.fileset.commonCargoSources ./.)
         ./crates/hsl_network_messages/headers/RoboCupGameControlData.hpp
@@ -112,6 +114,7 @@
     {
       packages.${system} = {
         inherit pepsi twix rosz;
+        simulator-nubots = players.nubots;
         zenoh-bridge-dds = pkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       };
 
