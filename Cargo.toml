@@ -88,6 +88,7 @@ members = [
   "tools/hydra-bench",
   "tools/mcap-replay",
   "tools/pepsi",
+  "tools/simulator",
   "tools/tensorrt-compile",
   "tools/twix",
   "tools/widget_gallery",

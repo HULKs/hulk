@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
 };
 
+use crate::dynamic::schema_service::LocalSchemas;
 use tracing::debug;
 use zenoh::{Session, Wait};
 
@@ -125,6 +126,7 @@ impl ContextBuilder {
         let graph = Arc::new(Graph::new(&session).await?);
 
         Ok(Context {
+            local_schemas: None,
             session,
             counter: Arc::new(GlobalCounter::default()),
             namespace,
@@ -168,6 +170,7 @@ fn resolve_namespace(
 /// ```
 #[derive(Clone)]
 pub struct Context {
+    local_schemas: Option<LocalSchemas>,
     pub(crate) session: Session,
     // Global counter for the participants
     counter: Arc<GlobalCounter>,
@@ -186,6 +189,12 @@ impl std::fmt::Debug for Context {
 }
 
 impl Context {
+    /// Keep the schema registries of subsequent nodes for offline readers.
+    /// Enable before cloning the context or creating the publishing nodes.
+    pub fn retain_local_schemas(&mut self) -> LocalSchemas {
+        self.local_schemas.get_or_insert_default().clone()
+    }
+
     /// Call `.build().await` on the returned [`NodeBuilder`] to
     /// produce the node.
     pub fn create_node<S: AsRef<str>>(&self, name: S) -> NodeBuilder {
@@ -198,6 +207,7 @@ impl Context {
             clock: self.clock.clone(),
             runtime_parameter_inputs: self.runtime_parameter_inputs.clone(),
             enable_schema_service: true,
+            local_schemas: self.local_schemas.clone(),
         }
     }
 

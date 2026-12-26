@@ -1,0 +1,6 @@
+{
+  tracking: {
+    // Synthetic detections have no pixel noise by default.
+    max_pixel_distance: 20.0,
+  },
+}

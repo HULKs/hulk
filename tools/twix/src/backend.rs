@@ -26,6 +26,53 @@ pub struct RobotBackend {
     replay: Mutex<ReplaySession>,
     connection: Mutex<Connection>,
     live: Arc<Live>,
+    clock: Mutex<tokio_util::task::AbortOnDropHandle<()>>,
+}
+
+/// Live windows use wall time unless the selected namespace advertises a source clock.
+/// A separate subscription avoids evaluating the clock against its own cursor.
+fn follow_clock(
+    runtime: &Handle,
+    node: Arc<Node>,
+    namespace: &str,
+    cursor: CursorHandle,
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    let topic = format!("{}/clock", namespace.trim_end_matches('/'));
+    let task = runtime.spawn(async move {
+        let subscription = node
+            .subscriber::<ros_z::time::Time>(&topic)
+            .qos(QosProfile {
+                durability: ros_z::qos::QosDurability::TransientLocal,
+                ..Default::default()
+            })
+            .build()
+            .await;
+        let subscriber = match subscription {
+            Ok(subscriber) => subscriber,
+            Err(error) => {
+                log::warn!("Failed to subscribe to {topic}: {error}");
+                return;
+            }
+        };
+        let mut graph = node.graph().watch_revisions();
+        loop {
+            tokio::select! {
+                sample = subscriber.recv() => match sample {
+                    Ok(time) => cursor.advance(time),
+                    Err(_) => break,
+                },
+                changed = graph.changed() => {
+                    if changed.is_none() { break; }
+                    graph.mark_seen();
+                    if cursor.position().cursor != Cursor::Live && node.graph().lock().publishers_on(&topic).next().is_none() {
+                        cursor.set(Cursor::Live);
+                    }
+                }
+            }
+        }
+        cursor.set(Cursor::Live);
+    });
+    tokio_util::task::AbortOnDropHandle::new(task)
 }
 
 impl RobotBackend {
@@ -67,6 +114,12 @@ impl RobotBackend {
             cursor: CursorHandle::new(Cursor::Live),
         };
         observer.set_backend(connection.clone());
+        let clock = Mutex::new(follow_clock(
+            &runtime_handle,
+            node.clone(),
+            &namespace,
+            connection.cursor.clone(),
+        ));
 
         Ok(Self {
             runtime_handle,
@@ -78,6 +131,7 @@ impl RobotBackend {
             replay: Mutex::new(Default::default()),
             connection: Mutex::new(connection),
             live,
+            clock,
         })
     }
 
@@ -117,9 +171,16 @@ impl RobotBackend {
     }
 
     pub fn use_live(&self) {
+        let cursor = CursorHandle::new(Cursor::Live);
+        *self.clock.lock().unwrap() = follow_clock(
+            &self.runtime_handle,
+            self.node.clone(),
+            &self.namespace(),
+            cursor.clone(),
+        );
         self.set_connection(Connection {
             backend: self.live.clone(),
-            cursor: CursorHandle::new(Cursor::Live),
+            cursor,
         });
     }
 
@@ -265,5 +326,51 @@ mod tests {
         assert_eq!(live.1, 0);
         assert_ne!(live.0, replacement.0);
         assert_ne!(live.0, initial.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_cursor_follows_the_selected_clock_until_it_disconnects() {
+        use ros_z::time::Time;
+        use std::time::Duration;
+
+        let backend =
+            RobotBackend::isolated_for_test(tokio::runtime::Handle::current(), "/unused".into())
+                .await
+                .unwrap();
+        let node = backend.node();
+        let time = Time::from_nanos(42);
+        let qos = QosProfile {
+            durability: ros_z::qos::QosDurability::TransientLocal,
+            ..Default::default()
+        };
+        let clock = node
+            .publisher::<Time>("/player/clock")
+            .qos(qos)
+            .build()
+            .await
+            .unwrap();
+        clock.publish(time, &time).await.unwrap();
+        backend.set_namespace("/player".into()).unwrap();
+        backend.use_live();
+        let mut position = backend.query_connection().cursor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            position
+                .wait_for(|p| p.cursor == Cursor::At(time))
+                .await
+                .unwrap();
+            drop(clock);
+            position
+                .wait_for(|p| p.cursor == Cursor::Live)
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        backend.set_namespace("/unused".into()).unwrap();
+        backend.use_live();
+        assert_eq!(
+            backend.query_connection().cursor.position().cursor,
+            Cursor::Live
+        );
     }
 }
