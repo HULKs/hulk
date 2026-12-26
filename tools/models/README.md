@@ -72,6 +72,29 @@ clips, joint limits and Blender drivers stay in Blender. When posing a GLB,
 the consuming application must handle dependent parts such as ankle rods and
 cables.
 
+## Simulator model
+
+The [simulator](../simulator/README.md) draws a light copy of the K1 with one
+simplified mesh per link and plain materials. After changing the K1, rebuild it:
+
+```sh
+uv run models simulator k1
+cp output/k1_simulator.glb ../simulator/assets/k1.glb
+```
+
+The simulator finds links, ankle cranks, rods and the torso shell by their
+names in the `.blend` file. The torso shell wears the team's jersey color.
+
+## Stadium crowd
+
+[fans.py](src/robot_models/fans.py) models the simulator's spectators in four
+poses. The simulator chooses the colors of their clothes. After a change, run:
+
+```sh
+uv run fans
+cp output/fans.glb ../simulator/assets/fans.glb
+```
+
 ## Sources and licenses
 
 The models derive from manufacturer visual meshes and URDF joint definitions.

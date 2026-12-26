@@ -47,6 +47,8 @@
         openvinoSupport = false;
       };
 
+      players = import ./nix/simulator/package.nix { inherit pkgs nativeOrt; };
+
       workspaceFiles = pkgs.lib.fileset.unions [
         (craneLibrary.fileset.commonCargoSources ./.)
         ./crates/hsl_network_messages/headers/RoboCupGameControlData.hpp
@@ -112,6 +114,8 @@
     {
       packages.${system} = {
         inherit pepsi twix rosz;
+        simulator-bhuman = players.bhuman;
+        simulator-nubots = players.nubots;
         zenoh-bridge-dds = pkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       };
 
@@ -126,7 +130,19 @@
         version = (fromTOML (builtins.readFile ./hulk.toml)).runtime_version;
       };
 
-      devShells.${system} = {
+      devShells.${system} = rec {
+        # Opt-in test shell. The default shell and native simulator need neither team.
+        external = default.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ (with pkgs; [
+            cmake
+            ninja
+            protobuf
+            util-linux
+            (python3.withPackages (ps: [ ps.protobuf ]))
+          ]);
+          buildInputs = old.buildInputs ++ (with pkgs; [ protobuf abseil-cpp ]);
+          env = old.env // players.testEnvironment;
+        });
         default = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
