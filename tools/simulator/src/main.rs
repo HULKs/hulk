@@ -6,8 +6,6 @@ use simulator::{Division, setup::Settings};
 
 #[cfg(all(unix, feature = "external"))]
 mod lineup;
-#[cfg(all(unix, feature = "external"))]
-use simulator::team_selection::prepare_team;
 
 /// Run a local soccer match with simulated K1 robots.
 #[derive(Parser)]
@@ -114,18 +112,11 @@ fn main() -> Result<()> {
     }
 
     #[cfg(all(unix, feature = "external"))]
-    let roster = {
-        if args.lineup.starts_match() {
-            // Validate the field before downloading or building a team.
-            args.settings.configuration(&paths, None)?;
-        }
-        args.settings
-            .roster(|team| prepare_team(&paths.root, team, args.settings.build_log, None))?
-    };
+    let plan = args.settings.roster_plan()?;
     #[cfg(not(all(unix, feature = "external")))]
-    let roster = simulator::Roster::default();
+    let plan = simulator::Roster::default();
     if args.start || args.headless {
-        let [home, away] = simulator::TeamId::ALL.map(|side| roster.names.get(side));
+        let [home, away] = simulator::TeamId::ALL.map(|side| plan.names.get(side));
         let mode = if args.headless {
             format!("{} s of simulation", duration.as_secs())
         } else {
@@ -149,6 +140,10 @@ fn main() -> Result<()> {
         .to_string();
     if args.headless {
         let configuration = args.settings.configuration(&paths, Some(endpoint))?;
+        #[cfg(all(unix, feature = "external"))]
+        let roster = plan.prepare(&paths.root, args.settings.build_log, None, |_| {})?;
+        #[cfg(not(all(unix, feature = "external")))]
+        let roster = plan;
         roster.print_twix(&configuration)?;
         let directory = simulator::run_headless(&runtime, configuration, duration, roster)?;
         println!("Session saved in {}", directory.display());
@@ -162,7 +157,7 @@ fn main() -> Result<()> {
             endpoint,
             args.settings,
             paths,
-            args.start.then_some(roster),
+            args.start.then_some(plan),
         )?;
     }
     Ok(())

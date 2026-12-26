@@ -653,31 +653,177 @@ impl Setup {
     }
 }
 
+/// Every phase takes the same space, and the build output opens below the buttons, so that
+/// nothing moves below the pointer.
 #[cfg(all(unix, feature = "external"))]
-pub(crate) fn preparing_team(ui: &Ui, team: &str) -> bool {
-    theme::floating(
+pub(crate) fn preparing_team(
+    ui: &Ui,
+    progress: &crate::team_selection::BuildProgress,
+    cancelling: bool,
+) -> bool {
+    use egui::{Align, Layout, collapsing_header::CollapsingState};
+
+    const PADDING: i8 = 18;
+    let id = ui.id().with("build_output");
+    let bounds = ui.max_rect().shrink(theme::MARGIN);
+    // The height without the output. Small windows move the dialog up to leave space for it.
+    let height = ui.data(|data| data.get_temp(id)).unwrap_or(210.0_f32);
+    let short = bounds.height() < height + 80.0;
+    let top = ((bounds.height() - height) / 2.0)
+        .min(bounds.height() - height - 120.0)
+        .max(0.0);
+    let space = (bounds.height() - top - height - ui.spacing().item_spacing.y).clamp(80.0, 200.0);
+
+    let show = |ui: &mut Ui| {
+        ui.set_width((bounds.width() - 2.0 * f32::from(PADDING) - 2.0).clamp(200.0, 400.0));
+        let teams = if progress.queue.len() > 1 {
+            "Preparing teams"
+        } else {
+            "Preparing team"
+        };
+        ui.label(RichText::new(teams).font(theme::display(24.0)));
+        for &team in &progress.queue {
+            let active = team == progress.team;
+            ui.horizontal(|ui| {
+                if team > progress.team {
+                    ui.weak(team.name());
+                } else {
+                    ui.label(team.name());
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if team < progress.team {
+                        ui.colored_label(theme::GREEN, "Ready");
+                    } else if !active {
+                        ui.weak("Queued");
+                    } else {
+                        let seconds = progress.started.elapsed().as_secs();
+                        let elapsed = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+                        theme::digits(ui, &elapsed, 17.0, theme::MUTED);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(4.0);
+                            let phase = RichText::new(progress.phase).weak();
+                            ui.add(egui::Label::new(phase).truncate());
+                        });
+                    }
+                });
+            });
+            if active {
+                build_track(ui, progress.steps);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(22.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some((done, total)) = progress.steps {
+                            let percentage = format!("{:.0}%", done as f64 * 100.0 / total as f64);
+                            theme::digits(ui, &percentage, 17.0, theme::CHALK);
+                            theme::digits(ui, &format!("{done}/{total}"), 17.0, theme::MUTED);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let detail = RichText::new(&progress.detail).weak();
+                            ui.add(egui::Label::new(detail).truncate());
+                        });
+                    });
+                });
+            }
+        }
+        ui.add_space(4.0);
+
+        let mut output = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let cancel = ui
+            .horizontal(|ui| {
+                let (icon, label) = if output.is_open() {
+                    (icons::ICON_KEYBOARD_ARROW_UP, "Hide build output")
+                } else {
+                    (icons::ICON_KEYBOARD_ARROW_DOWN, "Show build output")
+                };
+                let button = ui.button(theme::icon_label(icon.codepoint, "Build output", false));
+                button.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::CollapsingHeader, ui.is_enabled(), label)
+                });
+                if button.clicked() {
+                    output.toggle(ui);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let labels = ["Cancel", "Cancelling…"].map(str::to_owned);
+                    let font = TextStyle::Button.resolve(ui.style());
+                    let width = theme::button_width(ui, &font, &labels);
+                    let button = egui::Button::new(labels[usize::from(cancelling)].as_str());
+                    ui.add_enabled(!cancelling, button.min_size(vec2(width, 0.0)))
+                        .clicked()
+                })
+                .inner
+            })
+            .inner;
+        let height = ui.min_rect().height() + 2.0 * f32::from(PADDING) + 2.0;
+        ui.data_mut(|data| data.insert_temp(id, height));
+
+        output.show_body_unindented(ui, |ui| {
+            let margin = 10.0;
+            egui::Frame::new()
+                .fill(Color32::BLACK)
+                .corner_radius(8)
+                .inner_margin(margin)
+                .show(ui, |ui| {
+                    // The dialog otherwise limits its content to its previous height.
+                    ui.set_height((space - 2.0 * margin).max(0.0));
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(0.0)
+                        .auto_shrink(false)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let text = RichText::new(progress.output.trim_end());
+                            let text = text.monospace().size(12.0).color(theme::MUTED);
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                        });
+                });
+        });
+        cancel
+    };
+    theme::floating_inset(
         ui,
         "preparing_team",
         ui.max_rect(),
-        Align2::CENTER_CENTER,
+        Align2::CENTER_TOP,
+        vec2(0.0, top),
         |ui| {
-            theme::glass()
-                .inner_margin(16)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!("Preparing {team}…")).font(theme::display(22.0)),
-                        );
-                    });
-                    ui.weak("The first build can take several minutes.");
-                    ui.add_space(6.0);
-                    ui.button("Cancel").clicked()
-                })
-                .inner
+            // Opaque, as the options lie below the dialog in small windows.
+            let glass = theme::glass().fill(theme::INK).inner_margin(PADDING);
+            if short {
+                egui::ScrollArea::vertical()
+                    .max_height(bounds.height())
+                    .show(ui, |ui| glass.show(ui, show).inner)
+                    .inner
+            } else {
+                glass.show(ui, show).inner
+            }
         },
     )
     .inner
+}
+
+/// The finished share of the build, or a moving segment while the number of steps is unknown.
+#[cfg(all(unix, feature = "external"))]
+fn build_track(ui: &mut Ui, steps: Option<(u64, u64)>) {
+    let size = vec2(ui.available_width(), 6.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let (from, to) = if let Some((done, total)) = steps {
+        (0.0, done as f32 / total as f32)
+    } else {
+        ui.ctx().request_repaint();
+        let from = ui.input(|input| input.time % 1.6 / 1.6) as f32 * 1.25 - 0.25;
+        (from.max(0.0), (from + 0.25).min(1.0))
+    };
+    let bar = Rect::from_x_y_ranges(
+        rect.left() + from * rect.width()..=rect.left() + to * rect.width(),
+        rect.y_range(),
+    );
+    ui.painter()
+        .rect_filled(rect, 3.0, Color32::from_white_alpha(30));
+    ui.painter().rect_filled(bar, 3.0, theme::GREEN);
+    response.widget_info(|| {
+        let mut info = WidgetInfo::new(WidgetType::ProgressIndicator);
+        info.value = steps.map(|(done, total)| done as f64 * 100.0 / total as f64);
+        info
+    });
 }
 
 fn dimensions(field: &FieldConfiguration) -> String {

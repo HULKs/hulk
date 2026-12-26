@@ -29,7 +29,11 @@ mod team;
 #[cfg(all(unix, feature = "external"))]
 pub mod team_selection;
 pub use field::{BallSize, FieldConfiguration};
+#[cfg(not(all(unix, feature = "external")))]
+use team::Roster as RosterPlan;
 pub use team::{RobotId, Roster, TeamId, TeamNames, robot_id, robot_namespace};
+#[cfg(all(unix, feature = "external"))]
+use team_selection::RosterPlan;
 mod autoref;
 mod behavior_inputs;
 mod bevy_mujoco;
@@ -97,41 +101,45 @@ struct Application {
     starting: Option<tokio::task::JoinHandle<Result<PreparedSimulator>>>,
     cancelled: Arc<AtomicBool>,
     #[cfg(all(unix, feature = "external"))]
-    preparing: tokio::sync::watch::Sender<Option<&'static str>>,
+    preparing: tokio::sync::watch::Sender<Option<team_selection::BuildProgress>>,
     cancel_requested: bool,
     error: Option<String>,
 }
 impl Application {
-    fn start(&mut self, roster: Option<Roster>) -> Result<()> {
+    fn start(&mut self, plan: Option<RosterPlan>) -> Result<()> {
         let config = self
             .setup
             .settings
             .configuration(&self.setup.defaults, Some(self.endpoint.clone()))?;
         let runtime = self.runtime.clone();
         #[cfg(all(unix, feature = "external"))]
-        let (settings, preparing) = (self.setup.settings.clone(), self.preparing.clone());
+        let (plan, build_log, preparing) = (
+            match plan {
+                Some(plan) => plan,
+                None => self.setup.settings.roster_plan()?,
+            },
+            self.setup.settings.build_log,
+            self.preparing.clone(),
+        );
         self.cancel_requested = false;
         self.cancelled = Arc::new(AtomicBool::new(false));
         let cancelled = self.cancelled.clone();
         self.starting = Some(self.runtime.spawn_blocking(move || {
             #[cfg(all(unix, feature = "external"))]
-            let roster = if let Some(ready) = roster {
-                ready
-            } else {
-                let result = settings.roster(|team| {
-                    preparing.send_replace(Some(team.name()));
-                    team_selection::prepare_team(
-                        &config.paths.root,
-                        team,
-                        settings.build_log,
-                        Some(&cancelled),
-                    )
-                });
+            let roster = {
+                let result = plan.prepare(
+                    &config.paths.root,
+                    build_log,
+                    Some(&cancelled),
+                    |progress| {
+                        preparing.send_replace(Some(progress.clone()));
+                    },
+                );
                 preparing.send_replace(None);
                 result?
             };
             #[cfg(not(all(unix, feature = "external")))]
-            let roster = roster.unwrap_or_default();
+            let roster = plan.unwrap_or_default();
             roster.print_twix(&config)?;
             runtime.block_on(PreparedSimulator::new(
                 runtime.clone(),
@@ -272,8 +280,8 @@ fn interface(world: &mut World) -> bevy::prelude::Result {
             }
         }
         #[cfg(all(unix, feature = "external"))]
-        if let Some(team) = *app.preparing.borrow()
-            && setup::preparing_team(&ui, team)
+        if let Some(progress) = app.preparing.borrow().as_ref()
+            && setup::preparing_team(&ui, progress, app.cancel_requested)
         {
             app.cancel_requested = true;
             app.cancelled.store(true, Ordering::Release);
@@ -287,7 +295,7 @@ pub fn run(
     endpoint: String,
     settings: setup::Settings,
     paths: Paths,
-    start: Option<Roster>,
+    start: Option<RosterPlan>,
 ) -> Result<()> {
     let mut state = Application {
         runtime,
@@ -301,8 +309,8 @@ pub fn run(
         cancel_requested: false,
         error: None,
     };
-    if let Some(roster) = start {
-        state.start(Some(roster))?;
+    if start.is_some() {
+        state.start(start)?;
     }
     let exit = App::new()
         .insert_resource(state)

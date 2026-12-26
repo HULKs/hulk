@@ -7,7 +7,7 @@ homepage.workspace = true
 
 [features]
 default = ["external"]
-external = ["dep:futures-util", "dep:prost", "dep:prost-build", "dep:protox", "dep:rustix"]
+external = ["dep:console", "dep:futures-util", "dep:indicatif", "dep:prost", "dep:prost-build", "dep:protox", "dep:rustix"]
 
 [dependencies]
 prost = { version = "0.14", optional = true }
@@ -102,8 +102,10 @@ world_to_field_provider = { workspace = true }
 zenoh = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+console = { version = "0.16", optional = true }
 futures-util = { workspace = true, optional = true }
-rustix = { version = "1", features = ["process"], optional = true }
+indicatif = { workspace = true, optional = true }
+rustix = { version = "1", features = ["fs", "process"], optional = true }
 
 [dev-dependencies]
 field_mark_association = { workspace = true }
