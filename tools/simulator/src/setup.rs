@@ -391,9 +391,30 @@ impl Setup {
 
     /// The fixture with a stepper for each team's size.
     fn line_up(&mut self, ui: &mut Ui, compact: bool) {
+        ui.spacing_mut().interact_size.y = 44.0;
         ui.horizontal(|ui| {
             stepper(ui, TeamId::Hulks, &mut self.settings.robot_count);
             let [home, away] = [self.settings.robot_count, self.settings.opponent_count];
+            #[cfg(all(unix, feature = "external"))]
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let width = if compact { 118.0 } else { 154.0 };
+                self.team_picker(ui, TeamId::Hulks, width);
+                let (score, _) = ui.allocate_exact_size(
+                    vec2(if compact { 72.0 } else { 90.0 }, 44.0),
+                    Sense::hover(),
+                );
+                ui.painter().rect_filled(score, 0, theme::CHALK);
+                ui.painter().text(
+                    score.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{home} v {away}"),
+                    theme::display(32.0),
+                    theme::INK,
+                );
+                self.team_picker(ui, TeamId::Opponents, width);
+            });
+            #[cfg(not(all(unix, feature = "external")))]
             theme::fixture(
                 ui,
                 &format!("{home} v {away}"),
@@ -401,6 +422,106 @@ impl Setup {
                 crate::TeamNames::default().labels(compact),
             );
             stepper(ui, TeamId::Opponents, &mut self.settings.opponent_count);
+        });
+    }
+
+    #[cfg(all(unix, feature = "external"))]
+    fn team_picker(&mut self, ui: &mut Ui, side: TeamId, width: f32) {
+        use crate::team_selection::TeamChoice;
+
+        let settings = &mut self.settings;
+        let (title, team, count, west, east) = match side {
+            TeamId::Hulks => (
+                "Home team",
+                &mut settings.teams.home,
+                settings.robot_count,
+                10,
+                0,
+            ),
+            TeamId::Opponents => (
+                "Away team",
+                &mut settings.teams.away,
+                settings.opponent_count,
+                0,
+                10,
+            ),
+        };
+        let empty = count == 0;
+        let custom = settings.player_options.custom_label(side, count);
+        let current = if empty {
+            "No team"
+        } else {
+            custom.unwrap_or(team.name())
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let color = theme::team_color(side);
+        let color = if response.hovered() || response.has_focus() || open {
+            color.lerp_to_gamma(theme::CHALK, 0.12)
+        } else {
+            color
+        };
+        let corners = egui::CornerRadius {
+            nw: west,
+            sw: west,
+            ne: east,
+            se: east,
+        };
+        ui.painter().rect_filled(rect, corners, color);
+        ui.painter().text(
+            rect.center() - vec2(9.0, 0.0),
+            Align2::CENTER_CENTER,
+            current.to_uppercase(),
+            theme::display(23.0),
+            theme::CHALK,
+        );
+        ui.painter().text(
+            rect.right_center() - vec2(17.0, 0.0),
+            Align2::CENTER_CENTER,
+            icons::ICON_KEYBOARD_ARROW_DOWN.codepoint,
+            TextStyle::Body.resolve(ui.style()),
+            theme::CHALK,
+        );
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::ComboBox,
+                ui.is_enabled(),
+                format!("{title}: {current}"),
+            )
+        });
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(title);
+        menu(&response, 212.0, true, |ui| {
+            ui.label(theme::heading(title));
+            if custom.is_some() {
+                ui.weak("Command-line players keep their slots. Your choice applies to the remaining players.");
+            }
+            for choice in [TeamChoice::Hulks, TeamChoice::Bhuman, TeamChoice::Nubots] {
+                let detail = if choice == TeamChoice::Hulks {
+                    "In process"
+                } else {
+                    "External"
+                };
+                let option = theme::choice(ui, !empty && *team == choice, choice.name(), detail);
+                if choice != TeamChoice::Hulks {
+                    option
+                        .clone()
+                        .on_hover_text("The first match downloads and builds this team.");
+                }
+                if option.clicked() {
+                    *team = choice;
+                    if empty {
+                        settings.opponent_count = settings.robot_count;
+                    }
+                }
+            }
+            if side == TeamId::Opponents
+                && theme::choice(ui, empty, "No team", "Empty goal").clicked()
+            {
+                settings.opponent_count = 0;
+                *team = TeamChoice::Hulks;
+            }
         });
     }
 
@@ -480,18 +601,37 @@ impl Setup {
                 }
             });
 
-            let nodes = format!("{} nodes", settings.profile.nodes().count());
-            let profile = option(ui, cell, "Profile", settings.profile.summary(), &nodes);
-            menu(&profile, 300.0, false, |ui| {
-                profile_options(ui, &mut settings.profile)
-            });
-
-            let (value, detail) = if settings.mcap_enabled {
-                ("MCAP", "Every robot")
+            let native = settings.hulk_players();
+            let mixed = native < settings.robot_count + settings.opponent_count;
+            if native == 0 {
+                ui.add_enabled_ui(false, |ui| {
+                    option(ui, cell, "Profile", "Unavailable", "HULKs only")
+                });
             } else {
-                ("Logs only", "No replay")
+                let nodes = format!("{} nodes", settings.profile.nodes().count());
+                let detail = if mixed { "HULKs only" } else { &nodes };
+                let profile = option(ui, cell, "Profile", settings.profile.summary(), detail);
+                menu(&profile, 300.0, false, |ui| {
+                    profile_options(ui, &mut settings.profile)
+                });
+            }
+
+            // The parameter directory still applies to all-external matches.
+            let (title, value, detail) = if native == 0 {
+                ("Parameters", "Paths", "No MCAP")
+            } else {
+                let (value, detail) = if settings.mcap_enabled {
+                    ("MCAP", "Every robot")
+                } else {
+                    ("Logs only", "No replay")
+                };
+                (
+                    "Recording",
+                    value,
+                    if mixed { "HULKs only" } else { detail },
+                )
             };
-            let recording = option(ui, cell, "Recording", value, detail);
+            let recording = option(ui, cell, title, value, detail);
             menu(&recording, 330.0, false, |ui| {
                 recording_options(ui, settings, &self.defaults)
             });
@@ -511,6 +651,33 @@ impl Setup {
         })
         .inner
     }
+}
+
+#[cfg(all(unix, feature = "external"))]
+pub(crate) fn preparing_team(ui: &Ui, team: &str) -> bool {
+    theme::floating(
+        ui,
+        "preparing_team",
+        ui.max_rect(),
+        Align2::CENTER_CENTER,
+        |ui| {
+            theme::glass()
+                .inner_margin(16)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Preparing {team}…")).font(theme::display(22.0)),
+                        );
+                    });
+                    ui.weak("The first build can take several minutes.");
+                    ui.add_space(6.0);
+                    ui.button("Cancel").clicked()
+                })
+                .inner
+        },
+    )
+    .inner
 }
 
 fn dimensions(field: &FieldConfiguration) -> String {
@@ -648,34 +815,45 @@ fn referee_options(ui: &mut Ui, settings: &mut Settings) {
 }
 
 fn recording_options(ui: &mut Ui, settings: &mut Settings, defaults: &Paths) {
-    theme::toggle(ui, &mut settings.mcap_enabled, "Record MCAP")
-        .on_hover_text("Topics of every robot for replay. Without it, simulation runs faster.");
-    for (label, path, default) in [
+    let available = settings.hulk_players() > 0;
+    let mut enabled = available && settings.mcap_enabled;
+    ui.add_enabled_ui(available, |ui| {
+        theme::toggle(ui, &mut enabled, "Record HULKs players to MCAP")
+            .on_hover_text("Record HULKs topics for replay. Without it, simulation runs faster.");
+    });
+    if available {
+        settings.mcap_enabled = enabled;
+    }
+    for (label, path, default, enabled) in [
         (
             "Parameters",
             &mut settings.parameter_root,
             &defaults.parameter_root,
+            true,
         ),
         (
             "Motion models",
             &mut settings.model_directory,
             &defaults.model_directory,
+            available,
         ),
     ] {
         ui.add_space(4.0);
-        ui.label(theme::heading(label));
-        let mut text = path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        let edit = egui::TextEdit::singleline(&mut text)
-            .hint_text(default.display().to_string())
-            .desired_width(f32::INFINITY)
-            .min_size(vec2(0.0, ui.spacing().interact_size.y))
-            .margin(egui::Margin::symmetric(8, 6));
-        if ui.add(edit).changed() {
-            *path = (!text.is_empty()).then(|| text.into());
-        }
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.label(theme::heading(label));
+            let mut text = path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            let edit = egui::TextEdit::singleline(&mut text)
+                .hint_text(default.display().to_string())
+                .desired_width(f32::INFINITY)
+                .min_size(vec2(0.0, ui.spacing().interact_size.y))
+                .margin(egui::Margin::symmetric(8, 6));
+            if ui.add(edit).changed() {
+                *path = (!text.is_empty()).then(|| text.into());
+            }
+        });
     }
 }
 
@@ -1094,6 +1272,21 @@ mod tests {
         output: egui::FullOutput,
     }
     impl Screen {
+        fn new() -> Self {
+            let context = egui::Context::default();
+            theme::install(&context);
+            context.global_style_mut(|style| style.animation_time = 0.0);
+            let mut screen = Screen {
+                context,
+                setup: Setup::new(Settings::default(), Paths::test()),
+                output: Default::default(),
+            };
+            for _ in 0..4 {
+                screen.frame(vec![]);
+            }
+            screen
+        }
+
         fn frame(&mut self, events: Vec<egui::Event>) {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))),
@@ -1111,12 +1304,14 @@ mod tests {
                 .output
                 .shapes
                 .iter()
-                .find_map(|shape| match &shape.shape {
+                .filter_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text().starts_with(label) => {
-                        Some(text.pos)
+                        Some((text.galley.text() != label, text.pos))
                     }
                     _ => None,
-                });
+                })
+                .min_by_key(|(prefix_only, _)| *prefix_only)
+                .map(|(_, pos)| pos);
             position.unwrap_or_else(|| panic!("missing {label}"))
         }
 
@@ -1139,19 +1334,75 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, feature = "external"))]
+    #[test]
+    fn setup_selects_and_remembers_both_teams() {
+        use crate::team_selection::TeamChoice;
+        use clap::CommandFactory;
+
+        let mut screen = Screen::new();
+        screen.setup.settings.robot_count = 3;
+        screen.click("NO TEAM");
+        screen.click("B-Human");
+        assert_eq!(screen.setup.settings.opponent_count, 3);
+        screen.position("HULKs only");
+        screen.setup.settings.mcap_enabled = true;
+        screen.click("HULKS");
+        screen.click("NUbots");
+        screen.click("Unavailable");
+        screen.position("No MCAP");
+        let saved = serde_json::to_value(&screen.setup.settings).unwrap();
+        let mut restored: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(restored.teams.home, TeamChoice::Hulks);
+        assert_eq!(restored.teams.away, TeamChoice::Hulks);
+        restored.restore(
+            serde_json::from_value(saved).unwrap(),
+            &Cli::command().get_matches_from(["simulator"]),
+        );
+        assert_eq!(restored.teams.home, TeamChoice::Nubots);
+        assert_eq!(restored.teams.away, TeamChoice::Bhuman);
+        assert_eq!(restored.opponent_count, 3);
+        let recording = |s: &Settings| s.configuration(&Paths::test(), None).unwrap().mcap_enabled;
+        assert_eq!(recording(&restored), Some(false));
+        restored.teams.home = TeamChoice::Hulks;
+        assert_eq!(recording(&restored), Some(true));
+
+        screen.setup.settings.opponent_count = 2;
+        screen.click("B-HUMAN");
+        screen.click("HULKs");
+        assert_eq!(screen.setup.settings.opponent_count, 2);
+        assert_eq!(screen.setup.settings.teams.away, TeamChoice::Hulks);
+        screen.click("HULKS");
+        screen.click("No team");
+        assert_eq!(screen.setup.settings.opponent_count, 0);
+    }
+
+    #[cfg(all(unix, feature = "external"))]
+    #[test]
+    fn setup_labels_overridden_slots_on_retry() {
+        let mut screen = Screen::new();
+        let id = crate::RobotId::FIRST;
+        screen
+            .setup
+            .settings
+            .player_options
+            .overrides
+            .insert(id, crate::ExternalPlayer::new("/bin/sh", "/"));
+        screen.frame(vec![]);
+        screen.click("CUSTOM");
+        screen.click("B-Human");
+        screen.setup.settings.robot_count = 2;
+        screen.frame(vec![]);
+        screen.click("MIXED");
+        assert_eq!(
+            screen.setup.settings.teams.home,
+            crate::team_selection::TeamChoice::Bhuman
+        );
+    }
+
     #[test]
     fn choices_update_the_settings_without_moving_anything() {
-        let context = egui::Context::default();
-        theme::install(&context);
-        context.global_style_mut(|style| style.animation_time = 0.0);
-        let mut screen = Screen {
-            context,
-            setup: Setup::new(Settings::default(), Paths::test()),
-            output: Default::default(),
-        };
-        for _ in 0..4 {
-            screen.frame(vec![]);
-        }
+        let mut screen = Screen::new();
         let bar = |screen: &Screen| {
             ["REFEREE", "FIELD", "BALL", "RECORDING"].map(|label| screen.position(label))
         };
