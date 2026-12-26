@@ -16,6 +16,10 @@ use tokio::runtime::Handle;
 mod controller;
 mod demand;
 mod driver;
+#[cfg(all(unix, feature = "external"))]
+mod external;
+#[cfg(all(unix, feature = "external"))]
+pub use external::{CameraFeatures, ExternalPlayer, run_external};
 mod field;
 mod headless;
 mod hud;

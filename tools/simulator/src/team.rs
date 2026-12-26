@@ -30,22 +30,38 @@ impl Member {
     pub(crate) fn hulk(&self) -> &HulkDriver {
         self.io.hulk().expect("HULK test player")
     }
+    #[cfg(all(unix, feature = "external"))]
+    pub(crate) fn into_external(self) -> Arc<crate::external::ExternalDriver> {
+        let Driver::External(driver) = self.io else {
+            panic!("expected external test player")
+        };
+        driver
+    }
 }
 
 enum PlayerConnection {
     Hulk(Arc<crate::network::Connection>),
+    #[cfg(all(unix, feature = "external"))]
+    External(
+        crate::ExternalPlayer,
+        Arc<crate::network::external::Endpoint>,
+    ),
 }
 
 #[derive(Resource, Clone)]
 pub(crate) struct Team(Arc<Inner>);
-enum BallSource {
+enum ParameterSource {
     Live(ros_z::parameter::NodeParameters<SimulatorParameters>),
+    #[cfg(all(unix, feature = "external"))]
+    Fixed(Arc<SimulatorParameters>),
 }
 
 /// A launch-time roster. Names are for the display only, never for transport or routing.
 #[derive(Default)]
 pub struct Roster {
     pub names: TeamNames,
+    #[cfg(all(unix, feature = "external"))]
+    pub players: BTreeMap<RobotId, crate::ExternalPlayer>,
 }
 
 impl Configuration {
@@ -62,6 +78,11 @@ impl Roster {
         let Some(endpoint) = &configuration.router else {
             return Ok(());
         };
+        #[cfg(all(unix, feature = "external"))]
+        let first = configuration
+            .player_ids()
+            .find(|id| !self.players.contains_key(id));
+        #[cfg(not(all(unix, feature = "external")))]
         let first = Some(RobotId::FIRST);
         if let Some(first) = first {
             let prefix = if std::env::current_dir()? == configuration.paths.root {
@@ -127,7 +148,7 @@ struct Inner {
     fixed_roster: bool,
     names: TeamNames,
     workers: Option<Arc<ObservationWorkers>>,
-    parameters: std::sync::OnceLock<BallSource>,
+    parameters: std::sync::OnceLock<ParameterSource>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     runtime: Handle,
     configuration: Configuration,
@@ -158,6 +179,27 @@ impl Team {
         self.0.names
     }
 
+    #[cfg(all(unix, feature = "external"))]
+    pub(crate) fn stop_external(&self, failed: bool) -> Result<()> {
+        // Finish every shutdown, even if a peer fails its Stop exchange.
+        let players = self
+            .members()
+            .into_iter()
+            .filter_map(|member| match member.io {
+                Driver::Hulk { .. } => None,
+                Driver::External(driver) => Some(async move {
+                    driver
+                        .shutdown(failed)
+                        .await
+                        .map_err(|e| eyre!("Stopping player {}: {e:#}", member.id))
+                }),
+            });
+        self.runtime()
+            .block_on(futures_util::future::join_all(players))
+            .into_iter()
+            .collect()
+    }
+
     pub async fn new_cancellable(
         runtime: Handle,
         configuration: Configuration,
@@ -177,6 +219,15 @@ impl Team {
             configuration.opponent_count <= 5,
             "Choose zero to five opponents"
         );
+        #[cfg(all(unix, feature = "external"))]
+        let mut slots = roster.players;
+        #[cfg(all(unix, feature = "external"))]
+        for id in slots.keys() {
+            ensure!(
+                configuration.player_ids().any(|slot| slot == *id),
+                "External player {id} is not in this match"
+            );
+        }
         let field = &configuration.field;
         field.validate().map_err(|error| eyre!(error))?;
         let clock = Clock::logical(Clock::wallclock().now());
@@ -193,11 +244,28 @@ impl Team {
         } else {
             Network::new(3838, 3939).await?
         };
+        #[cfg(all(unix, feature = "external"))]
+        let all_external =
+            slots.len() == usize::from(configuration.robot_count + configuration.opponent_count);
+        #[cfg(not(all(unix, feature = "external")))]
+        let all_external = false;
         let parameters = std::sync::OnceLock::new();
+        #[cfg(all(unix, feature = "external"))]
+        if all_external {
+            let fixed = SimulatorParameters::load(&configuration.paths, &configuration.location)?;
+            parameters.get_or_init(|| ParameterSource::Fixed(fixed));
+        }
         let team = Self(Arc::new(Inner {
+            #[cfg(all(unix, feature = "external"))]
+            fixed_roster: !slots.is_empty(),
+            #[cfg(not(all(unix, feature = "external")))]
             fixed_roster: false,
             names: roster.names,
-            workers: Some(Arc::new(ObservationWorkers::new(4)?)),
+            workers: if all_external {
+                None
+            } else {
+                Some(Arc::new(ObservationWorkers::new(4)?))
+            },
             parameters,
             cancelled,
             runtime,
@@ -222,6 +290,12 @@ impl Team {
                     spawn_pose(&field.dimensions, id.number - 1),
                     id.team.default_away(),
                 );
+                #[cfg(all(unix, feature = "external"))]
+                if let Some(player) = slots.remove(&id) {
+                    let endpoint = network.add_external(id).await?;
+                    initial.push((id, pose, PlayerConnection::External(player, endpoint)));
+                    continue;
+                }
                 let connection =
                     PlayerConnection::Hulk(Arc::new(network.add_robot(id.team).await?));
                 initial.push((id, pose, connection));
@@ -258,7 +332,7 @@ impl Team {
             if let Some(hulk) = member.io.hulk() {
                 team.0
                     .parameters
-                    .get_or_init(|| BallSource::Live(hulk.parameters.clone()));
+                    .get_or_init(|| ParameterSource::Live(hulk.parameters.clone()));
             }
             if member.io.away() != member.id.team.default_away() {
                 member.pose = on_field_side(member.pose, true);
@@ -279,6 +353,39 @@ impl Team {
         Ok(())
     }
 
+    /// The single-player motion test has no match sockets, ROS-Z workers or recorder.
+    #[cfg(all(unix, feature = "external"))]
+    pub(crate) fn motion_test(
+        runtime: Handle,
+        configuration: Configuration,
+        io: Arc<crate::external::ExternalDriver>,
+    ) -> Self {
+        let id = RobotId::FIRST;
+        let member = Member {
+            id,
+            io: Driver::External(io),
+            jerseys: Default::default(),
+            entity: None,
+            pose: spawn_pose(&configuration.field.dimensions, 0),
+        };
+        Self(Arc::new(Inner {
+            fixed_roster: true,
+            names: TeamNames::default(),
+            runtime,
+            configuration,
+            clock: Clock::logical(ros_z::time::Time::zero()),
+            members: Mutex::new(BTreeMap::from([(id, member)])),
+            selected: Mutex::new(id),
+            controller: Mutex::new(None),
+            workers: None,
+            jerseys: Default::default(),
+            network: None,
+            referee: None,
+            recording_directory: Default::default(),
+            parameters: Default::default(),
+            cancelled: Default::default(),
+        }))
+    }
     pub fn referee(&self) -> Option<&crate::autoref::AutoRef> {
         self.0.referee.as_ref()
     }
@@ -316,8 +423,16 @@ impl Team {
         &self.0.configuration
     }
     pub fn ball_parameters(&self) -> BallParameters {
+        self.simulator_parameters().ball
+    }
+
+    /// The first native slot supplies live match settings. An external-only
+    /// lineup reads the same parameter layers without starting a ROS node.
+    pub(crate) fn simulator_parameters(&self) -> SimulatorParameters {
         match self.0.parameters.get().expect("match initialized") {
-            BallSource::Live(parameters) => parameters.snapshot().typed().ball.clone(),
+            ParameterSource::Live(parameters) => parameters.snapshot().typed().clone(),
+            #[cfg(all(unix, feature = "external"))]
+            ParameterSource::Fixed(fixed) => fixed.as_ref().clone(),
         }
     }
     pub fn members(&self) -> Vec<Member> {
@@ -397,6 +512,19 @@ impl Team {
     ) -> Result<RobotId> {
         let pose = self.starting_pose(id, pose);
         let io = match connection {
+            #[cfg(all(unix, feature = "external"))]
+            PlayerConnection::External(player, endpoint) => {
+                let io = crate::external::ExternalDriver::join(
+                    self.configuration(),
+                    id,
+                    player,
+                    endpoint,
+                    self.0.clock.clone(),
+                )
+                .await
+                .map_err(|e| eyre!("Starting player {id}: {e:#}"))?;
+                Driver::External(io)
+            }
             PlayerConnection::Hulk(connection) => {
                 let player = [
                     hsl_network_messages::PlayerNumber::One,

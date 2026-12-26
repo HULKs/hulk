@@ -61,8 +61,16 @@ pub(crate) fn schedule_steps(physics: &SharedPhysics, duration: Duration) -> Res
     Ok(())
 }
 
+/// Always reap the players, preserving the original simulation error on failure.
 pub(crate) fn run_for(physics: SharedPhysics, team: &Team, duration: Duration) -> Result<()> {
-    PhysicsWorker::run_for(physics, team.clone(), duration)
+    let result = PhysicsWorker::run_for(physics, team.clone(), duration);
+    #[cfg(all(unix, feature = "external"))]
+    {
+        let stopped = team.stop_external(result.is_err());
+        result.and(stopped)
+    }
+    #[cfg(not(all(unix, feature = "external")))]
+    result
 }
 
 /// Run for a fixed amount of simulation time and return the session directory.
@@ -72,6 +80,10 @@ pub fn run_headless(
     duration: Duration,
     roster: Roster,
 ) -> Result<PathBuf> {
+    #[cfg(all(unix, feature = "external"))]
+    if !roster.players.is_empty() {
+        crate::external::validate_duration(duration)?;
+    }
     let result = (|| {
         let team = Team::new(runtime, configuration, roster)?;
         let (_app, physics) = scene(&team, true);

@@ -34,6 +34,19 @@ pub(crate) fn default_ball_parameters() -> BallParameters {
 }
 
 impl SimulatorParameters {
+    #[cfg(all(unix, feature = "external"))]
+    pub(crate) fn load(
+        paths: &crate::Paths,
+        location: &str,
+    ) -> color_eyre::Result<std::sync::Arc<Self>> {
+        let parameters = ros_z::parameter::load_parameters::<SimulatorParameters>(
+            "simulator",
+            &paths.parameter_layers(location),
+        )?;
+        SimulatorParameters::validate(&parameters).map_err(color_eyre::eyre::Error::msg)?;
+        Ok(parameters)
+    }
+
     pub fn validate(parameters: &Self) -> Result<(), String> {
         parameters.ball.validate()?;
         if !parameters.goal_height.is_finite() || parameters.goal_height <= 0.0 {

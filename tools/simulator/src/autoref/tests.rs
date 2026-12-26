@@ -1849,3 +1849,226 @@ fn control_packets_follow_each_lineup_across_halftime_and_additions() {
         check(&engine, home, away + 1, Half::Second);
     }
 }
+
+#[cfg(all(unix, feature = "external"))]
+#[test]
+#[ignore = "requires Python bindings and HULK models"]
+fn mixed_match() {
+    use crate::buttons::ButtonInput;
+    use crate::{
+        bevy_mujoco::SimulationMode,
+        simulation::{PhysicsWorker, Speed},
+        team::Team,
+    };
+    use std::{path::Path, thread, time::Instant};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let paths = crate::Paths::test();
+    let config = crate::Configuration {
+        referee: RefereeMode::Automatic,
+        competition: Competition::default(),
+        field: crate::FieldConfiguration::load(&paths, "hsl_middle").unwrap(),
+        paths,
+        router: None,
+        location: "hsl_middle".into(),
+        robot_count: 1,
+        opponent_count: 1,
+        mcap_enabled: Some(false),
+        profile: crate::Profile::MotionBehavior,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let player = crate::ExternalPlayer {
+        world: true,
+        ..crate::ExternalPlayer::new(root.join("external/match_probe.py"), dir.path())
+    };
+    let roster = crate::Roster {
+        players: [(id(TeamId::Opponents, 1), player)].into(),
+        ..Default::default()
+    };
+    let team = Team::new(&runtime, config, roster).unwrap();
+    let referee = team.referee().unwrap();
+    {
+        let mut engine = referee.engine.lock().unwrap();
+        engine.core.params.competition.set_plays[SetPlay::KickOff].ready_duration =
+            Duration::from_secs(3);
+    }
+    let (_app, physics) = crate::headless::scene(&team, true);
+    let members = team.members();
+    let external = &members[1];
+    let mut worker = PhysicsWorker::start_team(physics.clone(), team.clone());
+    worker.set_speed(Speed::Quadruple);
+    let mut wait = |label: &str, ok: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ok() {
+            if let Some(error) = worker.poll() {
+                panic!("{label}: {error}");
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{label}: {:?}",
+                std::fs::read_to_string(dir.path().join("match.log"))
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let trace = || std::fs::read_to_string(dir.path().join("match.log")).unwrap_or_default();
+    let time = team.now().as_nanos();
+    external
+        .io
+        .button_event(1, booster::ButtonEventType::PressDown)
+        .unwrap();
+    external
+        .io
+        .button_event(1, booster::ButtonEventType::PressUp)
+        .unwrap();
+    external.io.whistle();
+    physics.lock().mode = SimulationMode::Running;
+    wait("paused inputs", &|| {
+        trace().contains(&format!(
+            "button 1 True\nbutton 1 False\nwhistle {time} {time}"
+        ))
+    });
+    wait("automatic whistle and both returns", &|| {
+        let engine = referee.engine.lock().unwrap();
+        engine.core.get_game(false).state == State::Playing
+            && engine.returns.contains_key(&(5, 1))
+            && engine.returns.contains_key(&(24, 1))
+            && trace().matches("whistle ").count() >= 2
+    });
+    {
+        let mut e = referee.engine.lock().unwrap();
+        e.enabled = false;
+        let _ = e.call(Call::Release(external.id));
+    }
+    wait("unpenalized", &|| !external.io.penalized());
+    referee
+        .engine
+        .lock()
+        .unwrap()
+        .call(Call::Penalize(external.id, PenaltyCall::RequestForPickUp))
+        .unwrap();
+    wait("acknowledged penalty", &|| external.io.penalized());
+    referee
+        .engine
+        .lock()
+        .unwrap()
+        .call(Call::Release(external.id))
+        .unwrap();
+    wait("released", &|| !external.io.penalized());
+    referee
+        .engine
+        .lock()
+        .unwrap()
+        .call(Call::FinishHalf)
+        .unwrap();
+    wait("finished", &|| trace().contains("state 1 4"));
+    {
+        let mut e = referee.engine.lock().unwrap();
+        e.call(Call::SecondHalf).unwrap();
+        e.enabled = true;
+    }
+    wait("second half Ready", &|| {
+        trace().contains("state 0 1") && members[0].io.away() && !external.io.away()
+    });
+    assert_eq!(trace().matches("start").count(), 2);
+    assert!(trace().contains("state 0 0"));
+    drop(worker);
+    team.stop_external(false).unwrap();
+}
+
+#[cfg(all(unix, feature = "external"))]
+#[tokio::test]
+async fn external_datagrams_preserve_identity_boundaries_and_budget_in_five_vs_five() {
+    use tokio::time::{sleep, timeout};
+    let (mut engine, snapshot) = fixture();
+    playing(&mut engine, &snapshot);
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
+    let mut transport = transport::Transport::new(engine.clone()).await.unwrap();
+    let network = crate::network::Network::automatic(transport.endpoints())
+        .await
+        .unwrap();
+    let mut slots = Vec::new();
+    for team in TeamId::ALL {
+        for number in 1..=5 {
+            let id = id(team, number);
+            slots.push((id, network.add_external(id).await.unwrap()));
+        }
+    }
+    transport.connect(
+        network.address().unwrap(),
+        engine.clone(),
+        ros_z::time::Clock::wallclock(),
+    );
+    timeout(Duration::from_secs(3), async {
+        while slots[0].1.inbox.lock().unwrap().state.take().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let budget =
+        |team| engine.lock().unwrap().core.get_game(false).teams[side(team)].message_budget;
+    let before = budget(TeamId::Opponents);
+    for (id, endpoint) in &slots {
+        let mut status = [0; 32];
+        status[..4].copy_from_slice(b"RGrt");
+        status[4] = 4;
+        status[5] = id.number;
+        status[6] = id.team.wire_number();
+        let data = [
+            vec![status[6], status[5], 0],
+            vec![status[6], status[5], 1, 0],
+        ];
+        endpoint.send(&status, &data).await.unwrap();
+        status[5] = id.number % 5 + 1;
+        assert!(endpoint.send(&status, &data).await.is_err());
+        assert!(
+            endpoint
+                .send(&[], &[vec![1], vec![0; 65508]])
+                .await
+                .is_err()
+        );
+    }
+    timeout(Duration::from_secs(3), async {
+        while engine.lock().unwrap().returns.len() != 10
+            || TeamId::ALL
+                .into_iter()
+                .any(|team| budget(team) > before - 10)
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (id, endpoint) in &slots {
+        let mut packets = endpoint.inbox.lock().unwrap().team.take();
+        packets.sort();
+        let expected = (1..=5)
+            .filter(|n| *n != id.number)
+            .flat_map(|n| {
+                [
+                    vec![id.team.wire_number(), n, 0],
+                    vec![id.team.wire_number(), n, 1, 0],
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(packets, expected, "team packets at {id}");
+        assert_eq!(budget(id.team), before - 10);
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .returns
+                .contains_key(&(id.team.wire_number(), id.number))
+        );
+    }
+    slots[5].1.send(&[], &[vec![0; 513]]).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !engine.lock().unwrap().core.get_game(false).teams[Side::Away].illegal_communication {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!engine.lock().unwrap().core.get_game(false).teams[Side::Home].illegal_communication);
+}

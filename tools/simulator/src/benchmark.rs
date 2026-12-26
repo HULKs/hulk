@@ -110,8 +110,22 @@ fn measure(robot_count: u8, opponent_count: u8, roster: crate::Roster) {
     println!("Startup {:.3} s", started.elapsed().as_secs_f64());
     physics.lock().mode = SimulationMode::Running;
     let stats = Measurements::default();
+    #[cfg(all(target_os = "linux", feature = "external"))]
+    let stats = Measurements {
+        children: team
+            .members()
+            .iter()
+            .filter_map(|m| match &m.io {
+                crate::team::Driver::External(d) => Some(d.pid()),
+                crate::team::Driver::Hulk { .. } => None,
+            })
+            .collect(),
+        ..stats
+    };
     let mut worker = PhysicsWorker::start(physics, team.clone(), false, Some(stats));
     worker.thread.take().unwrap().join().unwrap().unwrap();
+    #[cfg(all(target_os = "linux", feature = "external"))]
+    team.stop_external(false).unwrap();
     drop(team);
     assert!(crate::finish_recordings().is_empty());
 }
