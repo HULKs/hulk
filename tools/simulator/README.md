@@ -32,13 +32,19 @@ port, run these commands in separate terminals.
 
 ```sh
 ./simulator --port 7450 --start --robots 2 --opponents 1
-./twix /hulks/1 --connect tcp/127.0.0.1:7450
+./twix --connect tcp/127.0.0.1:7450
 ```
 
-Select `/hulks/2` or `/opponents/1` in Twix to change the robot under inspection.
-The simulator and Twix keep independent selections. In **Map**, choose **Field**
-to see the player's estimate in its team's frame. Twix follows the player's
-clock and projects `localization/estimate` using `robot_to_ground`. Pausing
+Click a robot or its label in the scene, or select it in either line-up. Twix
+follows the selection, including when you connect after the match starts.
+You can change the namespace in Twix without affecting the simulator's controls.
+The next robot click switches Twix back, even if you click the same robot again.
+To keep a Twix window independent of simulator clicks, pass a namespace at
+startup (`./twix /hulks/2 --connect tcp/127.0.0.1:7450`).
+
+In **Map**, choose **Field** to see the player's estimate in its team's frame.
+Twix follows the player's clock and projects `localization/estimate` using
+`robot_to_ground`. Pausing
 keeps the current pose visible. If you connect or switch players while paused,
 the pose appears once play resumes and both inputs arrive.
 

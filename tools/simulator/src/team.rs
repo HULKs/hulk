@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
 
 #[derive(Clone)]
 pub(crate) struct Member {
@@ -33,7 +33,7 @@ struct Inner {
     referee: Option<crate::autoref::AutoRef>,
     network: tokio::sync::Mutex<Network>,
     members: Mutex<BTreeMap<RobotId, Member>>,
-    selected: Mutex<RobotId>,
+    selected: watch::Sender<RobotId>,
     controller: Mutex<Option<crate::controller::Controller>>,
 }
 impl Team {
@@ -82,7 +82,7 @@ impl Team {
             network: tokio::sync::Mutex::new(network),
             referee,
             members: Mutex::new(BTreeMap::new()),
-            selected: Mutex::new(RobotId::FIRST),
+            selected: watch::Sender::new(RobotId::FIRST),
             controller: Mutex::new(None),
             configuration: configuration.clone(),
         }));
@@ -192,14 +192,49 @@ impl Team {
             .members
             .lock()
             .unwrap()
-            .get(&*self.0.selected.lock().unwrap())
+            .get(&*self.0.selected.borrow())
             .cloned()
     }
     pub fn select(&self, id: RobotId) {
         if let Some(controller) = self.0.controller.lock().unwrap().as_ref() {
             controller.select(Some(id));
         }
-        *self.0.selected.lock().unwrap() = id;
+        self.0.selected.send_replace(id);
+    }
+
+    pub fn publish_selection(&self) -> tokio_util::task::AbortOnDropHandle<()> {
+        // Reuse the initial player's connection for this match-wide topic. Its
+        // absolute name keeps it outside the player's telemetry and recordings.
+        let node = self
+            .selected()
+            .expect("a running match has a selected player")
+            .io
+            .node()
+            .clone();
+        let mut selected = self.0.selected.subscribe();
+        tokio_util::task::AbortOnDropHandle::new(self.runtime().spawn(async move {
+            let publisher = match node
+                .publisher::<String>("/simulator/selected_namespace")
+                .qos(crate::observations::retained_qos())
+                .build()
+                .await
+            {
+                Ok(publisher) => publisher,
+                Err(error) => {
+                    tracing::warn!("Failed to advertise simulator selection: {error}");
+                    return;
+                }
+            };
+            loop {
+                let namespace = robot_namespace(*selected.borrow_and_update());
+                if let Err(error) = publisher.publish(node.clock().now(), &namespace).await {
+                    tracing::warn!("Failed to publish simulator selection: {error}");
+                }
+                if selected.changed().await.is_err() {
+                    break;
+                }
+            }
+        }))
     }
     pub fn away(&self, side: TeamId) -> bool {
         let members = self.members();
@@ -1021,10 +1056,31 @@ mod runtime_tests {
             // New subscribers get no sensor samples until the physics clock advances.
             physics.lock().mode = SimulationMode::Paused;
             let paused = team.now();
+            let _selection = team.publish_selection();
+            let selection = runtime.block_on(async {
+                router
+                    .create_node("observer")
+                    .build()
+                    .await
+                    .unwrap()
+                    .subscriber::<String>("/simulator/selected_namespace")
+                    .qos(crate::observations::retained_qos())
+                    .cache(1)
+                    .build()
+                    .await
+                    .unwrap()
+            });
+            wait(&mut worker, || {
+                selection.get_latest().as_deref() == Some(&robot_namespace(RobotId::FIRST))
+            });
             for (member, (estimate, ground, _)) in members.iter().zip(&estimates) {
                 use types::localization::{project_ground_to_field, robot_to_ground_at};
                 team.select(member.id);
                 assert_eq!(team.selected().unwrap().id, member.id);
+                let expected = robot_namespace(member.id);
+                wait(&mut worker, || {
+                    selection.get_latest().as_deref() == Some(&expected)
+                });
                 let pose = || {
                     let estimate = estimate.get_latest()?;
                     let transform = robot_to_ground_at(ground, estimate.time)?;

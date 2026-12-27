@@ -559,7 +559,6 @@ impl RobotStack {
             .block_on(crate::buttons::publish(&self.sdk, button, event))
     }
 
-    #[cfg(test)]
     pub(crate) fn node(&self) -> &Arc<Node> {
         &self._node
     }

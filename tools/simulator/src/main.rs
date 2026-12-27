@@ -47,7 +47,8 @@ fn main() -> Result<()> {
         let root = paths.root.display().to_string().replace('\'', "'\\''");
         format!("cd '{root}' && ")
     };
-    println!("Twix: {prefix}./twix /hulks/1 --connect {endpoint}");
+    let target = if args.headless { " /hulks/1" } else { "" };
+    println!("Twix: {prefix}./twix{target} --connect {endpoint}");
     if args.headless {
         let directory = simulator::run_headless(
             &runtime,

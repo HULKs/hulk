@@ -30,6 +30,7 @@ const ROOMY: f32 = 1060.0;
 pub(crate) struct Match {
     // Stop and join physics before the team drops its node resources.
     worker: simulation::PhysicsWorker,
+    _selection: tokio_util::task::AbortOnDropHandle<()>,
     physics: SharedPhysics,
     team: Team,
     buttons: BodyButtons,
@@ -62,6 +63,7 @@ impl Match {
     pub(crate) fn new(team: Team, physics: SharedPhysics) -> Self {
         Self {
             worker: simulation::PhysicsWorker::start_team(physics.clone(), team.clone()),
+            _selection: team.publish_selection(),
             physics,
             started: team.now(),
             team,
@@ -133,8 +135,9 @@ impl Match {
     fn select(&mut self, id: RobotId) {
         if id != self.selected().id {
             self.release_button();
-            self.team.select(id);
         }
+        // Re-selecting the same robot also redirects a manually changed Twix window.
+        self.team.select(id);
     }
 
     fn release_button(&mut self) {
