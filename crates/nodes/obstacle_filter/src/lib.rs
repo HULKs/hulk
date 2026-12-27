@@ -361,11 +361,10 @@ impl ObstacleFilter {
         primary_state: PrimaryState,
         fall_detection: Option<&FallDetection>,
     ) -> Vec<Obstacle> {
-        self.remove_hypotheses(
-            now,
-            parameters.hypothesis_timeout,
-            parameters.hypothesis_merge_distance,
-        );
+        self.hypotheses.retain(|hypothesis| {
+            now.duration_since(hypothesis.last_update) < parameters.hypothesis_timeout
+        });
+        self.merge_hypotheses(parameters.hypothesis_merge_distance);
 
         let became_unpenalized = self.last_primary_state == PrimaryState::Penalized
             && primary_state != PrimaryState::Penalized;
@@ -470,26 +469,22 @@ impl ObstacleFilter {
             );
             return;
         }
-        matching_hypotheses.for_each(|hypothesis| {
+        let measurement_noise = if kind == MeasurementKind::NetworkRobot {
+            measurement_noise
+        } else {
+            measurement_noise * (detected_position.coords().norm_squared() + f32::EPSILON)
+        };
+        for hypothesis in matching_hypotheses {
             hypothesis.state.update(
                 Matrix2::identity(),
                 detected_position.inner.coords,
-                if kind == MeasurementKind::NetworkRobot {
-                    measurement_noise
-                } else {
-                    measurement_noise * (detected_position.coords().norm_squared() + f32::EPSILON)
-                },
+                measurement_noise,
             );
-            hypothesis.obstacle_kind = match hypothesis.obstacle_kind {
-                ObstacleKind::Robot | ObstacleKind::GoalPost | ObstacleKind::Person => {
-                    hypothesis.obstacle_kind
-                }
-                ObstacleKind::Unknown => detected_obstacle_kind,
-                _ => panic!("Unexpected obstacle kind"),
-            };
+            hypothesis.obstacle_kind =
+                refine_obstacle_kind(hypothesis.obstacle_kind, detected_obstacle_kind);
             hypothesis.measurement_count += 1;
             hypothesis.last_update = detection_time;
-        });
+        }
     }
 
     fn spawn_hypothesis(
@@ -511,10 +506,7 @@ impl ObstacleFilter {
         self.hypotheses.push(new_hypothesis);
     }
 
-    fn remove_hypotheses(&mut self, now: Time, hypothesis_timeout: Duration, merge_distance: f32) {
-        self.hypotheses
-            .retain(|hypothesis| now.duration_since(hypothesis.last_update) < hypothesis_timeout);
-
+    fn merge_hypotheses(&mut self, merge_distance: f32) {
         let mut deduplicated_hypotheses = Vec::<Hypothesis>::new();
         for hypothesis in self.hypotheses.drain(..) {
             let hypothesis_in_merge_distance =
@@ -524,25 +516,29 @@ impl ObstacleFilter {
                         (existing_hypothesis.state.mean - hypothesis.state.mean).norm()
                             < merge_distance
                     });
-            match hypothesis_in_merge_distance {
-                Some(existing_hypothesis) => {
-                    existing_hypothesis.state.update(
-                        Matrix2::identity(),
-                        hypothesis.state.mean,
-                        hypothesis.state.covariance,
-                    );
-                    existing_hypothesis.obstacle_kind = match existing_hypothesis.obstacle_kind {
-                        ObstacleKind::Robot | ObstacleKind::GoalPost | ObstacleKind::Person => {
-                            existing_hypothesis.obstacle_kind
-                        }
-                        ObstacleKind::Unknown => hypothesis.obstacle_kind,
-                        _ => panic!("Unexpected obstacle kind"),
-                    };
-                }
-                None => deduplicated_hypotheses.push(hypothesis),
+            if let Some(existing_hypothesis) = hypothesis_in_merge_distance {
+                existing_hypothesis.state.update(
+                    Matrix2::identity(),
+                    hypothesis.state.mean,
+                    hypothesis.state.covariance,
+                );
+                existing_hypothesis.obstacle_kind = refine_obstacle_kind(
+                    existing_hypothesis.obstacle_kind,
+                    hypothesis.obstacle_kind,
+                );
+            } else {
+                deduplicated_hypotheses.push(hypothesis);
             }
         }
         self.hypotheses = deduplicated_hypotheses;
+    }
+}
+
+fn refine_obstacle_kind(existing: ObstacleKind, incoming: ObstacleKind) -> ObstacleKind {
+    match existing {
+        ObstacleKind::Robot | ObstacleKind::GoalPost | ObstacleKind::Person => existing,
+        ObstacleKind::Unknown => incoming,
+        _ => panic!("Unexpected obstacle kind"),
     }
 }
 
@@ -661,22 +657,47 @@ mod tests {
     }
 
     #[test]
-    fn spawn_hypothesis_records_measurement_time_and_kind() {
+    fn measurements_spawn_then_update_every_matching_hypothesis() {
         let mut filter = ObstacleFilter::default();
         let detection_time = ros_z::time::Time::from_nanos(1);
         let position = linear_algebra::point![1.0, 2.0];
 
-        filter.spawn_hypothesis(
+        filter.update_hypotheses_with_measurement(
             position,
             ObstacleKind::Robot,
             detection_time,
+            0.5,
             nalgebra::Matrix2::identity(),
+            MeasurementKind::Own,
         );
 
         assert_eq!(filter.hypotheses.len(), 1);
         assert_eq!(filter.hypotheses[0].obstacle_kind, ObstacleKind::Robot);
         assert_eq!(filter.hypotheses[0].measurement_count, 1);
         assert_eq!(filter.hypotheses[0].last_update, detection_time);
+
+        filter.spawn_hypothesis(
+            point!(1.1, 2.0),
+            ObstacleKind::Unknown,
+            detection_time,
+            Matrix2::identity(),
+        );
+        let next_time = detection_time + Duration::from_millis(1);
+        filter.update_hypotheses_with_measurement(
+            position,
+            ObstacleKind::GoalPost,
+            next_time,
+            0.5,
+            Matrix2::identity(),
+            MeasurementKind::Own,
+        );
+        assert_eq!(filter.hypotheses.len(), 2);
+        for hypothesis in &filter.hypotheses {
+            assert_eq!(hypothesis.measurement_count, 2);
+            assert_eq!(hypothesis.last_update, next_time);
+        }
+        assert_eq!(filter.hypotheses[0].obstacle_kind, ObstacleKind::Robot);
+        assert_eq!(filter.hypotheses[1].obstacle_kind, ObstacleKind::GoalPost);
     }
 
     #[test]
