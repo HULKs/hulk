@@ -52,11 +52,6 @@ impl Default for ObstacleFilter {
     }
 }
 
-struct ObstacleFilterOutput {
-    hypotheses: Vec<Hypothesis>,
-    obstacles: Vec<Obstacle>,
-}
-
 #[derive(PartialEq)]
 enum MeasurementKind {
     Own,
@@ -170,17 +165,17 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
     let mut obstacle_filter = ObstacleFilter::default();
     let mut last_processed_player_state_times = Players::new(None);
     loop {
-        tokio::select! {
+        let obstacles = tokio::select! {
             received_detections = detections.recv() => {
                 let parameters_snapshot = parameters.snapshot();
                 let parameters = parameters_snapshot.typed();
                 let item = received_detections?;
-
-                let outputs = block_in_place(|| {
-                    let Some(field_dimensions) = field_dimensions_cache.get_latest() else {
-                        return Vec::new();
-                    };
-                    let mut outputs = Vec::new();
+                block_in_place(|| {
+                    let field_dimensions = field_dimensions_cache.get_latest()?;
+                    if item.persistent.is_empty() {
+                        return None;
+                    }
+                    let mut last_ground_to_field = None;
                     for (detection_time, (detected_objects,)) in item.persistent {
                         let detected_objects = detected_objects.unwrap_or_default();
                         let camera_matrix = ground_camera_at(&head, &kinematics, &ground, detection_time)
@@ -189,7 +184,7 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             });
                         let current_odometry_to_last_odometry =
                             current_odometry_to_last_odometry_cache.get_nearest(detection_time);
-                        let ground_to_field = ground_to_field_at(detection_time);
+                        last_ground_to_field = ground_to_field_at(detection_time);
 
                         obstacle_filter.process_detection(
                             detection_time,
@@ -205,34 +200,25 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             .unwrap_or(PrimaryState::Damping);
                         let fall_detection = fall_detection_cache.get_latest();
 
-                        let obstacles = obstacle_filter.compose_outputs(
+                        obstacle_filter.maintain_hypotheses(
                             node.clock().now(),
                             parameters,
-                            field_dimensions.as_ref(),
-                            ground_to_field.as_ref(),
                             primary_state,
                             fall_detection.as_ref().map(Arc::as_ref),
                         );
-                        outputs.push(ObstacleFilterOutput {
-                            hypotheses: obstacle_filter.hypotheses.clone(),
-                            obstacles,
-                        });
                     }
-                    outputs
-                });
-
-                for output in outputs {
-                    obstacle_filter_hypotheses_pub
-                        .publish(node.clock().now(), &output.hypotheses)
-                        .await?;
-                    obstacles_pub.publish(node.clock().now(), &output.obstacles).await?;
-                }
+                    Some(obstacle_filter.obstacles(
+                        parameters,
+                        field_dimensions.as_ref(),
+                        last_ground_to_field.as_ref(),
+                    ))
+                })
             }
             received_player_states = player_states_subscriber.recv() => {
                 let parameters_snapshot = parameters.snapshot();
                 let parameters = parameters_snapshot.typed();
                 let player_states = received_player_states?;
-                let output = block_in_place(|| {
+                block_in_place(|| {
                     let own_player_number = player_number_cache
                         .get_latest()
                         .map(|player_number| *player_number);
@@ -242,7 +228,6 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                         &mut last_processed_player_state_times,
                     );
                     let mut last_ground_to_field = None;
-                    let mut processed_player_state = false;
 
                     for (player_state_time, player_state) in network_player_states {
                         let Some(ground_to_field) =
@@ -258,13 +243,9 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                             &ground_to_field,
                         );
                         last_ground_to_field = Some(ground_to_field);
-                        processed_player_state = true;
                     }
 
-                    if !processed_player_state {
-                        return None;
-                    }
-
+                    let ground_to_field = last_ground_to_field?;
                     let field_dimensions = field_dimensions_cache.get_latest()?;
                     let primary_state = primary_state_cache
                         .get_latest()
@@ -272,28 +253,29 @@ async fn run(ctx: Arc<Context>) -> Result<()> {
                         .unwrap_or(PrimaryState::Damping);
                     let fall_detection = fall_detection_cache.get_latest();
 
-                    let obstacles = obstacle_filter.compose_outputs(
+                    obstacle_filter.maintain_hypotheses(
                         node.clock().now(),
                         parameters,
-                        field_dimensions.as_ref(),
-                        last_ground_to_field.as_ref(),
                         primary_state,
                         fall_detection.as_ref().map(Arc::as_ref),
                     );
 
-                    Some(ObstacleFilterOutput {
-                        hypotheses: obstacle_filter.hypotheses.clone(),
-                        obstacles,
-                    })
-                });
-
-                if let Some(output) = output {
-                    obstacle_filter_hypotheses_pub
-                        .publish(node.clock().now(), &output.hypotheses)
-                        .await?;
-                    obstacles_pub.publish(node.clock().now(), &output.obstacles).await?;
-                }
+                    Some(obstacle_filter.obstacles(
+                        parameters,
+                        field_dimensions.as_ref(),
+                        Some(&ground_to_field),
+                    ))
+                })
             }
+        };
+
+        if let Some(obstacles) = obstacles {
+            obstacle_filter_hypotheses_pub
+                .publish_if_subscribed(node.clock().now(), || async { &obstacle_filter.hypotheses })
+                .await?;
+            obstacles_pub
+                .publish(node.clock().now(), &obstacles)
+                .await?;
         }
     }
 }
@@ -352,15 +334,13 @@ impl ObstacleFilter {
         );
     }
 
-    fn compose_outputs(
+    fn maintain_hypotheses(
         &mut self,
         now: Time,
         parameters: &ObstacleFilterParameters,
-        field_dimensions: &FieldDimensions,
-        ground_to_field: Option<&Isometry2<Ground, Field>>,
         primary_state: PrimaryState,
         fall_detection: Option<&FallDetection>,
-    ) -> Vec<Obstacle> {
+    ) {
         self.hypotheses.retain(|hypothesis| {
             now.duration_since(hypothesis.last_update) < parameters.hypothesis_timeout
         });
@@ -382,7 +362,14 @@ impl ObstacleFilter {
             self.hypotheses
                 .retain(|obstacle| obstacle.obstacle_kind != ObstacleKind::Unknown);
         }
+    }
 
+    fn obstacles(
+        &self,
+        parameters: &ObstacleFilterParameters,
+        field_dimensions: &FieldDimensions,
+        ground_to_field: Option<&Isometry2<Ground, Field>>,
+    ) -> Vec<Obstacle> {
         let obstacles = self
             .hypotheses
             .iter()
@@ -698,6 +685,62 @@ mod tests {
         }
         assert_eq!(filter.hypotheses[0].obstacle_kind, ObstacleKind::Robot);
         assert_eq!(filter.hypotheses[1].obstacle_kind, ObstacleKind::GoalPost);
+    }
+
+    #[test]
+    fn maintenance_expires_and_merges_before_following_measurements() {
+        let parameters = ObstacleFilterParameters {
+            hypothesis_timeout: Duration::from_secs(1),
+            hypothesis_merge_distance: 0.5,
+            network_robot_measurement_matching_distance: 0.5,
+            network_robot_measurement_noise: na::Vector2::repeat(1.0),
+            ..Default::default()
+        };
+        let mut filter = ObstacleFilter::default();
+        let now = Time::from_nanos(2_000_000_000);
+        for (position, time) in [
+            (point!(5.0, 0.0), Time::from_nanos(0)),
+            (point!(1.0, 0.0), now),
+            (point!(1.2, 0.0), now),
+        ] {
+            filter.spawn_hypothesis(position, ObstacleKind::Robot, time, Matrix2::identity());
+        }
+        filter.maintain_hypotheses(now, &parameters, PrimaryState::Damping, None);
+        assert_eq!(filter.hypotheses.len(), 1);
+
+        let player_state = PlayerState {
+            pose: point!(1.1, 0.0).into(),
+            head_yaw: 0.0,
+            ball_position: None,
+        };
+        filter.process_network_player_state(
+            now,
+            &parameters,
+            &player_state,
+            &Isometry2::identity(),
+        );
+        filter.maintain_hypotheses(now, &parameters, PrimaryState::Damping, None);
+        assert_eq!(filter.hypotheses.len(), 1);
+        assert_eq!(filter.hypotheses[0].measurement_count, 2);
+        let obstacles = filter.obstacles(&parameters, &FieldDimensions::SPL_2025, None);
+        assert_eq!(obstacles.len(), 1);
+        assert_eq!(
+            obstacles[0].position.inner.coords,
+            filter.hypotheses[0].state.mean
+        );
+
+        filter.last_primary_state = PrimaryState::Penalized;
+        filter.maintain_hypotheses(now, &parameters, PrimaryState::Damping, None);
+        assert!(filter.hypotheses.is_empty());
+        filter.process_network_player_state(
+            now,
+            &parameters,
+            &player_state,
+            &Isometry2::identity(),
+        );
+        filter.maintain_hypotheses(now, &parameters, PrimaryState::Damping, None);
+        assert_eq!(filter.hypotheses.len(), 1);
+        assert_eq!(filter.hypotheses[0].measurement_count, 1);
     }
 
     #[test]
