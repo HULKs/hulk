@@ -260,6 +260,20 @@ struct RemoteObservation {
     sender: PlanSender,
 }
 
+fn publish_progress(sender: &PlanSender, revision: u64, evaluation: Evaluation) {
+    // A watch receiver may not read the last completion before playback catches up.
+    if matches!(evaluation.state, State::Pending) {
+        let previous = sender.borrow();
+        if previous.revision == revision && !matches!(previous.evaluation.state, State::Pending) {
+            return;
+        }
+    }
+    sender.send_replace(Arc::new(PlanSnapshot {
+        revision,
+        evaluation: Arc::new(evaluation),
+    }));
+}
+
 impl RemoteObservation {
     async fn run(self) {
         let mut positions = self.cursor.subscribe();
@@ -297,10 +311,11 @@ impl RemoteObservation {
                 }
                 continue;
             }
-            self.sender.send_replace(Arc::new(PlanSnapshot {
-                revision: position.revision,
-                evaluation: Arc::new(Evaluation::unresolved(time, State::Pending)),
-            }));
+            publish_progress(
+                &self.sender,
+                position.revision,
+                Evaluation::unresolved(time, State::Pending),
+            );
             let result = tokio::select! {
                 _ = self.sender.closed() => break,
                 _ = replacement.changed() => continue,
@@ -364,10 +379,7 @@ impl RemoteObservation {
                         });
                     }
                     if self.cursor.position().revision == revision {
-                        self.sender.send_replace(Arc::new(PlanSnapshot {
-                            revision,
-                            evaluation: Arc::new(result),
-                        }));
+                        publish_progress(&self.sender, revision, result);
                     }
                 }
                 Response::RecordingChanged => {
@@ -410,6 +422,49 @@ mod tests {
     use super::*;
     use crate::query::plan::{self, Frame, Value};
     use ros_z::{Message, context::ContextBuilder};
+
+    #[test]
+    fn playback_keeps_latest_completion_until_a_seek() {
+        let cursor = CursorHandle::new(Cursor::At(Time::from_nanos(10)));
+        let (observation, sender) = PlanObservation::channel(cursor.clone());
+        let publish = |time, state| {
+            publish_progress(
+                &sender,
+                cursor.position().revision,
+                Evaluation::unresolved(Time::from_nanos(time), state),
+            );
+        };
+        publish(10, State::Pending);
+        assert!(matches!(
+            observation.snapshot().evaluation.state,
+            State::Pending
+        ));
+        for time in [10, 20] {
+            cursor.advance(Time::from_nanos(time + 10));
+            publish(time, State::Ready(Value::Frames(vec![])));
+            publish(time + 10, State::Pending);
+            publish(time + 10, State::Pending);
+        }
+        let latest = observation.snapshot();
+        assert_eq!(latest.evaluation.cursor, Time::from_nanos(20));
+        assert!(matches!(latest.evaluation.state, State::Ready(_)));
+
+        publish(30, State::Failed("read failed".into()));
+        cursor.advance(Time::from_nanos(40));
+        publish(40, State::Pending);
+        assert!(matches!(
+            observation.snapshot().evaluation.state,
+            State::Failed(_)
+        ));
+
+        cursor.set(Cursor::At(Time::from_nanos(10)));
+        publish(10, State::Pending);
+        assert!(observation.status().current);
+        assert!(matches!(
+            observation.snapshot().evaluation.state,
+            State::Pending
+        ));
+    }
 
     #[test]
     fn shared_payloads_round_trip_once_and_invalid_references_are_rejected() {
