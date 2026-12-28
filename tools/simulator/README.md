@@ -8,8 +8,8 @@ On Unix, run a [mixed match](external/README.md#run-a-mixed-match)
 or a [single external motion test](external/README.md#run-one-external-player). The
 [B-Human motion tests](external/bhuman/README.md) exercise the Booster SDK
 adapter during standing, walking and recovery from falls.
-[B-Human and NUbots](external/README.md#play-on-any-field) play autonomously
-on all simulator fields with up to five players per side. Both use synthetic
+[B-Human, NUbots and RoboÉireann](external/README.md#play-on-any-field) play autonomously
+on all simulator fields with up to five players per side. They use synthetic
 camera detections without image rendering or detector inference. B-Human
 can also use an explicitly enabled world model. The
 [autonomous 3v3 test](external/nubots/README.md#autonomous-3v3) runs B-Human
@@ -28,7 +28,7 @@ Fetch the Git LFS assets, including the K1 meshes and the ONNX models under
 ```
 
 Click the blue and red team names above the pitch to choose **HULKs**,
-**B-Human** or **NUbots** for either side. Adding the first away team gives it
+**B-Human**, **NUbots** or **RoboÉireann** for either side. Adding the first away team gives it
 the same number of players as the home team. Choose **No team** for an empty goal.
 Use **−** and **+** or click a slot on the pitch to change each side's size.
 The bar below sets the referee, field, ball, [estimators](PROFILES.md) and
@@ -45,13 +45,13 @@ without resetting the match.
 The power button opens **End session** to return to setup. The simulator saves the setup under
 `$XDG_CONFIG_HOME/hulks/simulator.json` (by default `~/.config/hulks/simulator.json`).
 
-### Play against B-Human or NUbots
+### Play against an external team
 
 Open a 5v5 match on HSL Middle with HULKs at home. Press **Space** or **Run**
 to start play.
 
 ```sh
-./simulator --vs bhuman --players 5 --field middle
+./simulator --vs roboeireann --players 5 --field middle
 ```
 
 Use the same options with the installed `simulator`. For example, to open a
@@ -61,7 +61,7 @@ Use the same options with the installed `simulator`. For example, to open a
 simulator --home bhuman --vs nubots --players 3 --field small
 ```
 
-* Choose `hulks`, `bhuman` or `nubots` on either side. `--away` also works
+* Choose `hulks`, `bhuman`, `nubots` or `roboeireann` on either side. `--away` also works
   for `--vs`. Naming a team starts a 1v1 by default.
 * Use `--players N` for one to five players per side or give separate counts
   with `--robots N --opponents M`. Use `--opponents 0` for an empty goal.
@@ -76,7 +76,7 @@ simulator --home bhuman --vs nubots --players 3 --field small
 
 **Start match** or a direct launch prepares only teams with active external
 players. Opening setup and changing the lineup do not fetch or build anything.
-B-Human and NUbots require Nix on Linux x86-64 in addition to the simulator
+The three packaged teams require Nix on Linux x86-64 in addition to the simulator
 itself. The first launch may need network access and several minutes to build.
 The window and terminal show each team's progress. Expand **Build output**
 for recent messages or add `--build-log` for full terminal logs. **Cancel**

@@ -497,7 +497,7 @@ impl Setup {
             if custom.is_some() {
                 ui.weak("Command-line players keep their slots. Your choice applies to the remaining players.");
             }
-            for choice in [TeamChoice::Hulks, TeamChoice::Bhuman, TeamChoice::Nubots] {
+            for &choice in <TeamChoice as clap::ValueEnum>::value_variants() {
                 let detail = if choice == TeamChoice::Hulks {
                     "In process"
                 } else {
@@ -1494,6 +1494,9 @@ mod tests {
         screen.position("HULKs only");
         screen.setup.settings.mcap_enabled = true;
         screen.click("HULKS");
+        screen.click("RoboÉireann");
+        assert_eq!(screen.setup.settings.teams.home, TeamChoice::RoboEireann);
+        screen.click("ROBOÉIREANN");
         screen.click("NUbots");
         screen.click("Unavailable");
         screen.position("No MCAP");

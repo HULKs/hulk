@@ -54,6 +54,7 @@ pub(super) fn setup(id: RobotId, field: &FieldConfiguration) -> wire::Setup {
                 }
             })
             .collect(),
+        players_per_team: 0,
         world_available: false,
         match_available: false,
         camera_available: false,

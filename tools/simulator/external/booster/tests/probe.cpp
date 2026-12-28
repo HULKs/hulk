@@ -69,6 +69,13 @@ int main(int argc, char **argv) {
     auto press = [&](const void *) { ++presses; };
     ChannelSubscriber<ButtonEventMsg> button("rt/button_event", press, true);
     ChannelSubscriber<ButtonEventMsg> legacy("rt/button_even2", press);
+    ChannelSubscriber<ButtonEventMsg> reButton("rt/button_re", press);
+    int currentMode = -1;
+    ChannelSubscriber<RobotStatesMsg> states("rt/robot_states", [&](const void *msg) {
+      currentMode = static_cast<const RobotStatesMsg *>(msg)->current_mode();
+    });
+    states.InitChannel();
+    reButton.InitChannel();
     button.InitChannel();
     legacy.InitChannel();
     if (action == "topic") {
@@ -104,7 +111,8 @@ int main(int argc, char **argv) {
     while (sim::receive(time)) {
       sim::dispatch();
       if (!tick && action != "modes" && action != "callback") {
-        if (presses != 2 || !publisher.Write(&packet))
+        if (presses != 3 || currentMode != int(RobotMode::kDamping) ||
+            !publisher.Write(&packet))
           throw std::runtime_error("button delivery or publish failed");
       }
       if (writer) {

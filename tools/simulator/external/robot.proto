@@ -35,6 +35,8 @@ message Setup {
   // Nominal walk-in slots indexed by player number minus one, in the team's
   // field frame (m, rad). Static lineup rules only, never measured poses.
   repeated Pose2 walk_in = 10;
+  // Initial GameController limit, including the lineup cap.
+  uint32 players_per_team = 11;
 }
 
 enum CameraFeatures {

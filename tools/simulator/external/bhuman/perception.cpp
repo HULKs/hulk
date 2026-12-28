@@ -15,7 +15,13 @@
 #include "Representations/Perception/FieldPercepts/PenaltyMarkPercept.h"
 #include "Representations/Perception/ImagePreprocessing/CameraMatrix.h"
 #include "Representations/Perception/ImagePreprocessing/FieldBoundary.h"
+#ifdef K1_ROBOEIREANN
+#include "Representations/Perception/ObstaclesPercepts/ObstaclesImagePercept.h"
+#include "Representations/Perception/ObstaclesPercepts/ObstaclesFieldPercept.h"
+#include "Representations/Perception/FieldPercepts/MLIntersectionsPercept.h"
+#else
 #include "Representations/Perception/ObstaclePercepts/RobotPercept.h"
+#endif
 #include "Tools/Math/Transformation.h"
 #include <map>
 
@@ -56,7 +62,13 @@ MODULE(SimDetections, {
                           REQUIRES(BallSpecification),
                           REQUIRES(FieldDimensions),
                           PROVIDES(BallPercept),
+#ifdef K1_ROBOEIREANN
+                          PROVIDES(ObstaclesFieldPercept),
+                          PROVIDES(ObstaclesImagePercept),
+                          PROVIDES(MLIntersectionsPercept),
+#else
                           PROVIDES(RobotPercept),
+#endif
                           PROVIDES(PenaltyMarkPercept),
                           PROVIDES(FieldBoundary),
                           PROVIDES(CirclePercept),
@@ -101,13 +113,51 @@ class SimDetections : public SimDetectionsBase {
         }
       }
   }
+#ifdef K1_ROBOEIREANN
+  void update(MLIntersectionsPercept &value) override {
+    using I = MLIntersectionsPercept::Intersection;
+    value.intersections.clear();
+    if (!theCameraMatrix.isValid)
+      return;
+    for (const auto &b : frame().objects()) {
+      if (b.label() != Box::T && b.label() != Box::L && b.label() != Box::X)
+        continue;
+      Vector2f pos;
+      Matrix2f cov;
+      if (theMeasurementCovariance.transformPointWithCov(center(b), 0.f, pos, cov))
+        value.intersections.emplace_back(b.label() == Box::L ? I::L :
+                                         b.label() == Box::T ? I::T : I::X, pos, cov);
+    }
+  }
+  void update(ObstaclesImagePercept &value) override {
+    value.obstacles.clear();
+    for (const auto &b : frame().objects())
+      if (b.label() == Box::ROBOT) {
+        auto &r = value.obstacles.emplace_back();
+        r.left = int(b.min().x());
+        r.right = int(b.max().x());
+        r.top = int(b.min().y());
+        r.bottom = int(b.max().y());
+        r.bottomFound = true;
+        r.fallen = b.fallen();
+      }
+  }
+  void update(ObstaclesFieldPercept &value) override {
+    using Robot = ObstaclesFieldPercept::Obstacle;
+    using Percept = ObstaclesFieldPercept;
+    auto &robots = value.obstacles;
+#else
   void update(RobotPercept &value) override {
-    value.robots.clear();
+    using Robot = RobotPercept::Robot;
+    using Percept = RobotPercept;
+    auto &robots = value.robots;
+#endif
+    robots.clear();
     if (!theCameraMatrix.isValid)
       return;
     for (const auto &b : frame().objects())
       if (b.label() == Box::ROBOT) {
-        RobotPercept::Robot r;
+        Robot r;
         Vector2f bottom(center(b).x(), b.max().y());
         if (!theMeasurementCovariance.transformPointWithCov(
                 bottom, 0.f, r.center, r.covariance) ||
@@ -115,13 +165,17 @@ class SimDetections : public SimDetectionsBase {
             !ground(pixel(b.max()), r.right))
           continue;
         r.fallen = b.fallen();
+#ifdef K1_ROBOEIREANN
+        r.confidence = 1.f;
+#else
         r.topLeftInImage = pixel(b.min()).cast<int>();
         r.bottomRightInImage = pixel(b.max()).cast<int>();
+#endif
         if (const auto team = match_io::teamForJersey(b.jersey()))
           r.type = int(team) == Global::getSettings().teamNumber
-                       ? RobotPercept::ownPlayer
-                       : RobotPercept::opponentPlayer;
-        value.robots.push_back(r);
+                       ? Percept::ownPlayer
+                       : Percept::opponentPlayer;
+        robots.push_back(r);
       }
   }
   void update(FieldBoundary &value) override {

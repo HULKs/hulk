@@ -1,10 +1,18 @@
 #include "Framework/ModuleGraphCreator.h"
 #include "Framework/ModuleGraphRunner.h"
 #include "Framework/ThreadFrame.h"
+#ifdef K1_ROBOEIREANN
+#include "Modules/Infrastructure/RobotProvider/BoosterK1Provider.h"
+#include "Representations/Communication/RETeamMessage2025.h"
+
+using BoosterProvider = BoosterK1Provider;
+#else
 #include "Modules/Infrastructure/BoosterProvider/BoosterProvider.h"
+#include "Representations/Communication/BHumanMessageOutputGenerator.h"
+#endif
+#include <onnxruntime_cxx_api.h>
 #include "Platform/File.h"
 #include "Platform/Time.h"
-#include "Representations/Communication/BHumanMessageOutputGenerator.h"
 #include "Representations/Infrastructure/GameState.h"
 #include "Representations/Infrastructure/GroundTruthWorldState.h"
 #include "Representations/Infrastructure/RobotHealth.h"
@@ -18,7 +26,6 @@
 #include "transport.hpp"
 #include <booster/match.hpp>
 #include <iostream>
-#include <onnxruntime_cxx_api.h>
 #include <optional>
 #include <stdexcept>
 
@@ -26,7 +33,6 @@ namespace Main {
 booster::robot::b1::B1LocoClient client;
 booster::robot::light::LightControlClient ledControl;
 } // namespace Main
-SystemCall::Mode SystemCall::getMode() { return SystemCall::simulatedRobot; }
 namespace wire = simulator::k1::v1;
 static Whistle whistle;
 MODULE(MatchInputs, {
@@ -113,13 +119,42 @@ private:
   bool main() override { return true; }
   void terminate() override {}
 };
+
+#ifdef K1_ROBOEIREANN
+#include "../roboeireann/player.hpp"
+#else
+SystemCall::Mode SystemCall::getMode() { return SystemCall::simulatedRobot; }
+
+static constexpr auto activationRequest = "module:GameStateProvider:active";
+static unsigned startHardware() { return 100000; }
+static void updateHardware(unsigned elapsed, wire::Mode) {
+  if (!elapsed && Main::client.ChangeMode(booster::robot::RobotMode::kCustom))
+    throw std::runtime_error("Custom refused");
+}
+
+static void sendTeamMessage(ModuleRuntime &cognition) {
+  const auto &gen = cognition.get<BHumanMessageOutputGenerator>(
+      "BHumanMessageOutputGenerator");
+  if (gen.send && gen.sendThisFrame && gen.sendThisFrame())
+    gen.send();
+}
+
+static Ort::Env createInference() {
+  Ort::ThreadingOptions threading;
+  threading.SetGlobalIntraOpNumThreads(2)
+      .SetGlobalInterOpNumThreads(1)
+      .SetGlobalSpinControl(0);
+  return Ort::Env(threading, ORT_LOGGING_LEVEL_WARNING, "k1-soccer");
+}
+#endif
+
 static void configure(ModuleRuntime &motion, ModuleRuntime &cognition,
                       ModuleRuntime *camera) {
   Configuration original, config;
   InMapFile input(std::string(File::getBHDir()) +
                   "/Config/Scenarios/Default/K1/threads.cfg");
   if (!input.exists())
-    throw std::runtime_error("Missing B-Human Config/Scenarios/Default/K1/threads.cfg");
+    throw std::runtime_error("Missing Config/Scenarios/Default/K1/threads.cfg");
   input >> original;
   for (const char *name : {"Motion", "Cognition"}) {
     auto it = std::find_if(original().begin(), original().end(),
@@ -128,6 +163,9 @@ static void configure(ModuleRuntime &motion, ModuleRuntime &cognition,
       throw std::runtime_error("missing native graph");
     config().push_back(*it);
   }
+#ifdef K1_ROBOEIREANN
+  configureGraphs(original, config);
+#else
   config.defaultRepresentations = {"CameraCalibrationStatus",
                                    "EmergencyButtonState",
                                    "GroundTruthRobotPose", "BallSpots"};
@@ -181,6 +219,7 @@ static void configure(ModuleRuntime &motion, ModuleRuntime &cognition,
           "LinesPercept", "IntersectionsPercept", "CirclePercept"})
       color.emplace_back(name, "SimDetections");
   }
+#endif
   ModuleGraphCreator creator(config);
   OutBinaryMemory serialized;
   serialized << config;
@@ -217,17 +256,17 @@ static void play(const Settings &settings, bool world) {
   booster::sim::ready(world ? 10 : 0, world ? 0 : 10);
   uint64_t ns;
   std::optional<uint64_t> origin;
+  const auto startTime = startHardware();
   bool activated = false;
   wire::MatchOutput out;
   while (booster::sim::receive(ns)) {
     if (!origin)
       origin = ns;
     unsigned elapsed = static_cast<unsigned>((ns - *origin) / 1000000);
-    unsigned now = 100000 + elapsed;
+    unsigned now = startTime + elapsed;
     Time::addSimulatedTime(int(now) - int(Time::getCurrentSystemTime()));
-    if (!elapsed && Main::client.ChangeMode(booster::robot::RobotMode::kCustom))
-      throw std::runtime_error("Custom refused");
     const auto &s = booster::sim::sensors();
+    updateHardware(elapsed, s.mode());
     receiveTraffic(s, now);
     motion.setGlobals();
     booster::sim::dispatch();
@@ -247,15 +286,11 @@ static void play(const Settings &settings, bool world) {
       // One activation replaces the operator button after the hardware
       // leaves damping. Strategy and skills own every MotionRequest.
       if (!activated && elapsed >= 60) {
-        Global::getDebugRequestTable().addRequest(
-            DebugRequest("module:GameStateProvider:active"));
+        Global::getDebugRequestTable().addRequest(DebugRequest(activationRequest));
         activated = true;
       }
       cognition.execute();
-      const auto &gen = cognition.get<BHumanMessageOutputGenerator>(
-          "BHumanMessageOutputGenerator");
-      if (gen.send && gen.sendThisFrame && gen.sendThisFrame())
-        gen.send();
+      sendTeamMessage(cognition);
       const auto &game = cognition.get<GameState>("GameState");
       out.set_penalized(game.isPenalized());
       out.set_second_half_initialized(game.phase == GameState::secondHalf &&
@@ -278,18 +313,25 @@ int main() {
     auto setup = booster::sim::connect(std::chrono::milliseconds(2));
     const auto directory = booster::sim::configDirectory();
     match_io::configureSimulation(File::getBHDir(), directory);
-    Ort::ThreadingOptions threading;
-    threading.SetGlobalIntraOpNumThreads(2)
-        .SetGlobalInterOpNumThreads(1)
-        .SetGlobalSpinControl(0);
-    Ort::Env inference(threading, ORT_LOGGING_LEVEL_WARNING, "k1-soccer");
+    auto inference = createInference();
     FunctionList::execute();
     Time::initialize();
     Time::setSimulatedTime(true);
-    Settings settings("SimulatedK1", 0.002f, Settings::k1, setup.team,
+    const char *scenario = "Default";
+#ifdef K1_ROBOEIREANN
+    const auto players = booster::sim::matchSetup().players_per_team();
+    if (players && players <= 3)
+      scenario = "RC2026-3v3";
+    setup.worldAvailable = false;
+#endif
+    Settings settings("SimulatedK1",
+#ifdef K1_ROBOEIREANN
+                      "SimulatedK1",
+#endif
+                      0.002f, Settings::k1, setup.team,
                       setup.team == 24 ? Settings::blue : Settings::red,
                       setup.team == 24 ? Settings::blue : Settings::red,
-                      setup.player, "Default", "Default", 0);
+                      setup.player, "Default", scenario, 0);
     settings.searchPath.insert(settings.searchPath.begin(),
                                {directory + "/", "./config/"});
     play(settings, setup.worldAvailable);

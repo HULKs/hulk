@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run in the external Nix shell. The SDK checkout supplies source examples only.
 set -euo pipefail
-# CI exercises both packages. Include full matches when changing a source pin.
+# CI exercises all three packages. Include full matches when changing a source pin.
 case ${1:-} in
     --full)
         profile=(--release)
@@ -10,7 +10,8 @@ case ${1:-} in
     "")
         profile=()
         filters=(--skip unaided_stand --skip native_motion --skip autonomous_match
-                 --skip nubots_goalkeeper --skip soccer::detections --skip soccer::perfect_world)
+                 --skip nubots_goalkeeper --skip soccer::detections --skip soccer::perfect_world
+                 --skip soccer::roboeireann_detections)
         ;;
     *) echo "Usage: $0 [--full]" >&2; exit 2 ;;
 esac

@@ -7,7 +7,7 @@ revision. No SDK binaries or team Docker images are required.
 
 ## Autonomous 3v3
 
-The [test shell](../VALIDATION.md) supplies both teams and their working
+The [test shell](../VALIDATION.md) supplies all three teams and their working
 directories. Run from the HULK root.
 
 ```sh

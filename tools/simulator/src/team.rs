@@ -130,6 +130,7 @@ impl TeamNames {
             (true, "Opponents") => "OPP",
             (true, "B-Human") => "B-H",
             (true, "NUbots") => "NUB",
+            (true, "RoboÉireann") => "RE",
             (true, "Custom") => "EXT",
             _ => name,
         };

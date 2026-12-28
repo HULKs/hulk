@@ -148,7 +148,8 @@ fn mixed(count: u8) {
     let away = match std::env::var("K1_MATCH_TEAM").as_deref() {
         Ok("bhuman") => TeamChoice::Bhuman,
         Ok("nubots") => TeamChoice::Nubots,
-        _ => panic!("set K1_MATCH_TEAM to bhuman or nubots"),
+        Ok("roboeireann") => TeamChoice::RoboEireann,
+        _ => panic!("set K1_MATCH_TEAM to bhuman, nubots or roboeireann"),
     };
     let root = crate::Paths::test().root;
     let roster = TeamSelection {

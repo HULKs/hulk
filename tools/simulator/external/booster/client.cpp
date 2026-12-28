@@ -125,9 +125,10 @@ void subscribe(const void *owner, const std::string &topic,
   const bool supported =
       (topic == robot::b1::kTopicLowState && type == typeid(LowState)) ||
       (topic == "rt/device_gateway" && type == typeid(RobotStatusDdsMsg)) ||
-      (topic == "rt/remote_controller_stat2" &&
+      (topic == "rt/robot_states" && type == typeid(RobotStatesMsg)) ||
+      ((topic == "rt/remote_controller_stat2" || topic == "rt/remote_controller_re") &&
        type == typeid(RemoteControllerState)) ||
-      ((topic == "rt/button_event" || topic == "rt/button_even2") &&
+      ((topic == "rt/button_event" || topic == "rt/button_even2" || topic == "rt/button_re") &&
        type == typeid(ButtonEventMsg));
   if (!supported || !callback)
     throw std::invalid_argument("unsupported K1 subscription or handler: " +
@@ -274,14 +275,22 @@ void stopTimers() {
   clockChanged.notify_all();
 }
 
+void dispatchButton(ButtonEventMsg event) {
+  deliver("rt/button_even2", event);
+  deliver("rt/button_event", event);
+  deliver("rt/button_re", event);
+}
+
 void dispatch() {
   const auto &sample = connection.request.sensors();
-  for (const auto &button : sample.buttons()) {
-    ButtonEventMsg event{button.button(),
-                         button.pressed() ? PRESS_DOWN : PRESS_UP};
-    deliver("rt/button_even2", event);
-    deliver("rt/button_event", event);
-  }
+  for (const auto &button : sample.buttons())
+    dispatchButton({button.button(), button.pressed() ? PRESS_DOWN : PRESS_UP});
+  using robot::BodyControl;
+  const auto mode = static_cast<RobotMode>(sample.mode());
+  const auto body = mode == RobotMode::kCustom ? BodyControl::kCustom
+                    : mode == RobotMode::kPrepare ? BodyControl::kPrepare
+                    : BodyControl::kDamping;
+  deliver("rt/robot_states", RobotStatesMsg{int(mode), int(body)});
   static const RobotStatusDdsMsg status;
   deliver("rt/device_gateway", status);
   LowState state;

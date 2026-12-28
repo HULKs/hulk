@@ -13,6 +13,7 @@ Press **Space** in the window to play. Adding `--seconds` runs headlessly.
 
 ```sh
 ./simulator --vs bhuman --players 5 --field middle
+./simulator --vs roboeireann --players 3 --field small
 ./simulator --home bhuman --vs nubots --players 3 --field small --seconds 90
 ```
 
@@ -21,9 +22,9 @@ Press **Space** in the window to play. Adding `--seconds` runs headlessly.
 On Linux x86-64, a [working simulator](../README.md#run) and Nix on
 `PATH` are sufficient to start the named opponents. The launcher resolves
 each selected package once per match, after applying slot overrides. It
-checks for x86-64-v3 support before asking Nix to prepare B-Human. On older
-CPUs, supply a compatible build with `--external-player` for each B-Human
-slot. Opening setup, running HULKs or supplying every slot yourself skips
+checks for x86-64-v3 support before preparing B-Human or RoboÉireann. On
+older CPUs, supply a compatible build with `--external-player` for each
+affected slot. Opening setup, running HULKs or supplying every slot yourself skips
 package preparation.
 
 * [B-Human](../../../nix/simulator/bhuman.nix) includes the 2026 release,
@@ -32,6 +33,10 @@ package preparation.
   NUClear, NLopt, fmt, ExprTk and the flake's ONNX Runtime. The package supplies
   all three policies and their YAML. Nix supplies the Python generator,
   `casefy` and Protobuf at build time.
+* [RoboÉireann](../../../nix/simulator/roboeireann.nix) builds the 2026 K1
+  release with its CPU ONNX Runtime and native walking and kicking policies.
+  See [RoboÉireann integration](roboeireann/README.md) for formation selection
+  and how to reproduce the autonomous scoring test.
 
 Nix fetches the pinned inputs and builds or substitutes the package on first
 use. Worktrees share the store. A link under `target/simulator-teams/` keeps
@@ -60,20 +65,23 @@ If `onnxruntime` appears among the builds, check whether your Nix daemon
 can use the HULKs cache configured in [flake.nix](../../../flake.nix).
 Compiling ONNX Runtime from source can take much longer than the player build.
 
-To prepare packages ahead of time, run either command from the HULK root.
+To prepare packages ahead of time, choose the relevant builds from the HULK root.
 
 ```sh
 mkdir -p target/simulator-teams
 nix build --out-link target/simulator-teams/simulator-bhuman .#simulator-bhuman
 nix build --out-link target/simulator-teams/simulator-nubots .#simulator-nubots
+nix build --out-link target/simulator-teams/simulator-roboeireann .#simulator-roboeireann
 ```
 
 This product includes software developed by B-Human (http://www.b-human.de).
+This product includes software developed by Nao Devils (https://naodevils.de).
+This product includes software developed by RoboÉireann (http://www.roboeireann.ie).
 Each package includes its notices in `share/licenses`.
 
 ## Run a mixed match
 
-Choose `hulks` (default), `bhuman` or `nubots` with `--home` and `--vs`.
+Choose `hulks` (default), `bhuman`, `nubots` or `roboeireann` with `--home` and `--vs`.
 On Unix, override individual slots with trusted local executables.
 
 ```sh
@@ -88,10 +96,10 @@ On Unix, override individual slots with trusted local executables.
   until the window closes. Only named team choices persist on disk.
 * `--external-timeout-ms` sets the wall-clock reply deadline for all external
   slots. Defaults are 1000 ms, or 15000 ms for named NUbots players.
-* Both teams use [synthetic detections](PROTOCOL.md#synthetic-camera-detections).
-  NUbots receives objects and intersections. B-Human and custom clients also
-  receive field markings by default. `--world` allows B-Human and custom
-  clients to request ground truth. NUbots continues to use detections.
+* All three teams use [synthetic detections](PROTOCOL.md#synthetic-camera-detections).
+  NUbots receives objects and intersections. B-Human, RoboÉireann and custom
+  clients also receive field markings by default. Only B-Human and custom
+  clients can request ground truth with `--world`.
 * Recording, `--profile` and [Twix](../README.md#connect-twix) apply to HULK.
 
 ### Play on any field
@@ -103,7 +111,7 @@ any location under `--parameter-root` and set division and rules independently.
 ./simulator --vs nubots --robots 2 --opponents 3 --location leipzig --division small
 ```
 
-* Both stacks use the resolved dimensions. Use `--ball location` for the
+* All stacks use the resolved dimensions. Use `--ball location` for the
   field radius or select `mini`, `size3`, `size4` or `size5`. Each player
   receives nominal team-relative walk-in poses in `Setup.walk_in` and a private
   `SIMULATOR_CONFIG_DIR` on every launch. Changing fields needs no rebuild.
@@ -116,11 +124,11 @@ any location under `--parameter-root` and set division and rules independently.
   The simulator receives UDP on 3838 and sends returns to 3939. Packet order
   sets the [world frame](PROTOCOL.md#match-traffic-and-acknowledgments).
 
-Run the [field test](../src/external/tests/soccer.rs) with the packaged players.
+Run the [field tests](../src/external/tests/soccer.rs) with the packaged players.
 
 ```sh
 nix develop .#external --command cargo test --locked --release -p simulator --lib \
-  external::tests::soccer::autonomous_match_locations -- --ignored --exact --nocapture
+  external::tests::soccer::autonomous_match_locations -- --ignored --test-threads=1 --nocapture
 ```
 
 ## Run one external player

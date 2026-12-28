@@ -23,7 +23,7 @@ int main() {
     const CameraMatrix matrix(Pose3f(0.f, 0.f, 1000.f));
     Vector2f relative;
     if (!Transformation::imageToRobot(Vector2f(x, y), matrix, info, relative))
-      throw std::runtime_error("B-Human projection failed");
+      throw std::runtime_error("K1 camera projection failed");
     return std::pair{relative.x() * .001, relative.y() * .001};
   });
 }

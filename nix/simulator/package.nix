@@ -3,10 +3,10 @@ let
   inherit (pkgs) lib;
   external = ../../tools/simulator/external;
   # Filter the local inputs per team. Rust changes and documentation edits
-  # must not invalidate either C++ build.
+  # must not invalidate the C++ builds.
   adapters = team: lib.fileset.toSource {
     root = external;
-    fileset = lib.fileset.unions [
+    fileset = lib.fileset.unions ([
       (external + "/robot.proto")
       (external + "/projection.hpp")
       (external + "/patch.cmake")
@@ -17,7 +17,9 @@ let
         file.name == "CMakeLists.txt" || file.name == "nuclear" ||
         lib.any file.hasExt [ "cmake" "cpp" "hpp" "cfg" "py" ]
       ) (external + "/${team}"))
-    ];
+    ] ++ lib.optionals (team == "roboeireann") (map (file: external + "/bhuman/${file}") [
+      "soccer.cpp" "perception.cpp" "projection.cpp" "configuration.hpp" "transport.cpp" "transport.hpp"
+    ]));
   };
 
   player = team: attrs: pkgs.clangStdenv.mkDerivation (attrs // {
@@ -46,6 +48,7 @@ let
   });
 in rec {
   bhuman = pkgs.callPackage ./bhuman.nix { inherit player; };
+  roboeireann = pkgs.callPackage ./roboeireann.nix { inherit player; };
   nubots = pkgs.callPackage ./nubots.nix { inherit player nativeOrt; };
 
   testEnvironment = {
@@ -59,11 +62,14 @@ in rec {
     K1_MOTION_CWD = "${bhuman}/share/simulator";
     K1_SOCCER_CWD = "${bhuman}/share/simulator";
     K1_WALK_CWD = "${nubots}/share/simulator";
+    K1_ROBOEIREANN_CWD = "${roboeireann}/share/simulator";
     K1_NUBOTS_CWD = "${nubots}/share/simulator";
     K1_STAND_CLIENT = "${bhuman.tests}/bin/k1-stand";
     K1_MOTION_CLIENT = "${bhuman.tests}/bin/k1-motion";
     K1_SOCCER_CLIENT = "${bhuman}/bin/k1-soccer";
     K1_BHUMAN_PROJECTION = "${bhuman.tests}/bin/k1-projection";
+    K1_ROBOEIREANN_CLIENT = "${roboeireann}/bin/k1-roboeireann";
+    K1_ROBOEIREANN_PROJECTION = "${roboeireann.tests}/bin/k1-projection";
     K1_NUBOTS_PROJECTION = "${nubots.tests}/bin/k1-projection";
     K1_WALK_CLIENT = "${nubots.tests}/bin/k1-walk";
     K1_NUBOTS_CLIENT = "${nubots}/bin/k1-nubots";

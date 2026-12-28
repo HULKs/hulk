@@ -15,9 +15,10 @@ without sending those measurements to a player in a detection-only trial.
 | [B-Human motion](bhuman/README.md#walking-and-recovery) | Walk, pause, recover from both falls and repeat at 4×. Compare all 22 measured joint angles every 2 ms. |
 | [NUbots motion](nubots/README.md#walking-trial) | The native policy walks and stops. [NUClear timing](nubots/soccer/timing.cpp) also covers delayed reactions, pauses and two playback rates. |
 | [Match traffic](../src/autoref/tests.rs) | Exercise 1v1 buttons, whistles, penalties and halftime. Check 5v5 isolation, identity and budget accounting. [External controller tests](../src/external/tests.rs) also check side changes and malformed packets. |
-| [Camera geometry](../src/external/tests/soccer.rs) | Head rotation and occlusion change the detections. Both teams recover surveyed landmarks within 1 mm. |
+| [Camera geometry](../src/external/tests/soccer.rs) | Head rotation and occlusion change the detections. All three teams recover surveyed landmarks within 1 mm. |
 | [B-Human soccer](bhuman/README.md#autonomous-soccer) | Three players score unopposed with the world model and again with detections alone. Each player's 90th percentile position error stays below 10 cm and 50 cm respectively. |
-| [Field coverage](README.md#play-on-any-field) | Both teams load every bundled field. Each player reports a pose within 30 cm of the physical pose in the first three seconds. The test rotates ball and competition settings. |
+| [RoboÉireann soccer](roboeireann/README.md) | Three players score unopposed with detections. Check the field players for recent sightings, all players for position error below 50 cm at the 90th percentile and close ball reports for median error below 2 cm. |
+| [Field coverage](README.md#play-on-any-field) | All three teams load every bundled field. Each player reports a pose within 30 cm of the physical pose in the first three seconds. The test rotates ball and competition settings. |
 | [Autonomous 3v3](nubots/README.md#autonomous-3v3) | All six players enter play in both 60-second halves on HSL Small, switch ends and report recent ball sightings using detections alone. The score is descriptive. |
 
 NUbots can still lose localization after a fall or a referee placement.
@@ -27,11 +28,11 @@ A completed match does not establish reliable recovery or relative playing stren
 
 ## Running the checks
 
-The `external` development shell prepares **both** packages and sets the
+The `external` development shell prepares **all three** packages and sets the
 `K1_*_CLIENT` and `K1_*_CWD` variables for Cargo tests. It also provides the
 pinned Booster SDK examples. Each team builds its own projection test.
-The Rust test sends the same camera frames to `K1_BHUMAN_PROJECTION` and
-`K1_NUBOTS_PROJECTION` and checks each result against the surveyed target.
+The Rust test sends the same camera frames to all three projection clients
+and checks each result against the surveyed target.
 Run from the HULK root on Linux x86-64 with x86-64-v3 support.
 
 ```sh
@@ -44,9 +45,9 @@ the SDK, Python client, Rust transport, camera projection and NUbots walking
 fixture. The job skips package preparation and tests when the simulator and
 its selected inputs are unchanged. The second command runs
 the complete external suite in release mode, including B-Human standing,
-motion and soccer, goalkeeper localization and autonomous matches. For
-individual tests see the [B-Human](bhuman/README.md#reproduce-the-tests)
-and [NUbots](nubots/README.md#autonomous-3v3) guides.
+motion and soccer, RoboÉireann scoring, goalkeeper localization and autonomous
+matches. For individual tests see the [B-Human](bhuman/README.md#reproduce-the-tests),
+[NUbots](nubots/README.md#autonomous-3v3) and [RoboÉireann](roboeireann/README.md) guides.
 
 ## Performance checks
 
@@ -59,7 +60,7 @@ referee and recording off. Speed is simulated seconds per wall second.
 
 ### Mixed match performance
 
-On Linux, set `K1_MATCH_TEAM` to `bhuman` or `nubots`. The [benchmarks](../src/benchmark.rs)
+On Linux, set `K1_MATCH_TEAM` to `bhuman`, `nubots` or `roboeireann`. The [benchmarks](../src/benchmark.rs)
 use the normal team launcher and synthetic detections. Team preparation finishes
 before startup timing begins. CPU time includes the host and players. Each
 tick's wait metric measures the longest player wait. These runs measure the

@@ -28,7 +28,7 @@ configuration and models. Run from the HULK root on Linux x86-64-v3.
 nix develop .#external --command cargo test --locked --release -p simulator --lib -- \
   external::tests::unaided_stand external::tests::motion::native_motion \
   external::tests::soccer::detections external::tests::soccer::perfect_world \
-  external::tests::soccer::both_team_projections --ignored --test-threads=1
+  external::tests::soccer::team_projections --ignored --test-threads=1
 ```
 
 The cross-team check compiles the pinned NUbots `utility::vision::unproject`

@@ -116,6 +116,7 @@
         inherit pepsi twix rosz;
         simulator-bhuman = players.bhuman;
         simulator-nubots = players.nubots;
+        simulator-roboeireann = players.roboeireann;
         zenoh-bridge-dds = pkgs.callPackage ./nix/zenoh-bridge-dds/package.nix { };
       };
 
@@ -131,7 +132,7 @@
       };
 
       devShells.${system} = rec {
-        # Opt-in test shell. The default shell and native simulator need neither team.
+        # Opt-in test shell. The default shell and native simulator need no external teams.
         external = default.overrideAttrs (old: {
           nativeBuildInputs = old.nativeBuildInputs ++ (with pkgs; [
             cmake

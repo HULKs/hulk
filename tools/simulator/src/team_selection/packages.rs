@@ -38,8 +38,9 @@ pub(super) fn prepare(
 
 fn check_cpu(team: TeamChoice, supports_v3: bool) -> Result<()> {
     ensure!(
-        team != TeamChoice::Bhuman || supports_v3,
-        "The B-Human package requires x86-64-v3 (including AVX2). Select another team or supply a compatible build with --external-player."
+        !matches!(team, TeamChoice::Bhuman | TeamChoice::RoboEireann) || supports_v3,
+        "The {} package requires x86-64-v3 (including AVX2). Select another team or supply a compatible build with --external-player.",
+        team.name()
     );
     Ok(())
 }
@@ -87,6 +88,7 @@ fn build_package(
     let (package, binary) = match team {
         TeamChoice::Bhuman => ("simulator-bhuman", "k1-soccer"),
         TeamChoice::Nubots => ("simulator-nubots", "k1-nubots"),
+        TeamChoice::RoboEireann => ("simulator-roboeireann", "k1-roboeireann"),
         TeamChoice::Hulks => return Err(eyre!("HULKs runs in process")),
     };
     let name = team.name();
@@ -207,12 +209,14 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
-    fn only_packaged_bhuman_requires_v3() {
+    fn packaged_bhuman_and_roboeireann_require_v3() {
         let error = check_cpu(TeamChoice::Bhuman, false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("x86-64-v3") && error.contains("--external-player"));
         check_cpu(TeamChoice::Bhuman, true).unwrap();
+        assert!(check_cpu(TeamChoice::RoboEireann, false).is_err());
+        check_cpu(TeamChoice::RoboEireann, true).unwrap();
         check_cpu(TeamChoice::Nubots, false).unwrap();
     }
 

@@ -72,6 +72,27 @@ fn timed_match_uses_each_teams_working_directory_and_capabilities() {
 }
 
 #[test]
+fn roboeireann_uses_detections_on_either_side() {
+    for flags in [
+        "--vs roboeireann --home bhuman",
+        "--vs bhuman --home RoboÉireann",
+    ] {
+        let args = parse(&format!("{flags} --players 3 --field small --world")).unwrap();
+        let roster = args.settings.roster(fake_team).unwrap();
+        assert_eq!(roster.players.len(), 6);
+        for (id, player) in roster.players {
+            let is_re = roster.names.get(id.team) == "RoboÉireann";
+            assert_eq!(is_re, player.directory == Path::new("RoboÉireann"));
+            assert_eq!(player.world, !is_re);
+            assert_eq!(
+                player.default_camera_features,
+                simulator::CameraFeatures::All
+            );
+        }
+    }
+}
+
+#[test]
 fn native_hulks_never_prepare_an_adapter() {
     let args = parse("--players 2 --field medium --division small").unwrap();
     assert_eq!(args.settings.location, "hsl_middle");
@@ -193,6 +214,7 @@ fn invalid_options_fail_before_provisioning() {
         "--external-player opponents/9=/bin/sh",
         "--vs nubots --external /bin/sh",
         "--vs nubots --world",
+        "--vs roboeireann --world",
         "--home bhuman --external-player hulks/1=/bin/sh --external-player hulks/1=/bin/sh",
         "--vs bhuman --external-player opponents/2=/bin/sh",
         "--vs bhuman --external-cwd /tmp",

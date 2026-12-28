@@ -22,7 +22,7 @@ unsigned match_io::teamForJersey(unsigned jersey) {
 int match_io::RefereeSocket::read(char *buffer, size_t capacity,
                                   unsigned &from) {
   from = 0;
-  if (referee.empty())
+  if (!acceptReferee || referee.empty())
     return 0;
   auto packet = std::move(referee.front());
   referee.pop_front();
@@ -53,19 +53,27 @@ void TeamMessageChannel::startLocal(int port, unsigned localId) {
   this->localId = localId;
 }
 void TeamMessageChannel::start(int port) { this->port = port; }
+#ifdef K1_ROBOEIREANN
+void TeamMessageChannel::trySetBroadcastTarget() {}
+bool TeamMessageChannel::send() {
+#else
 void TeamMessageChannel::trySetWifiTarget() {}
 void TeamMessageChannel::send() {
+#endif
   if (out.length == 0 || out.length > sizeof(out.data))
     throw std::runtime_error("invalid outgoing native team packet");
   match_io::sent.emplace_back(reinterpret_cast<const char *>(out.data),
                               out.length);
+#ifdef K1_ROBOEIREANN
+  return true;
+#endif
 }
 bool TeamMessageChannel::receive() {
   auto &queue = match_io::team;
   if (queue.empty())
     return false;
   const auto &packet = queue.front();
-  if (packet.empty() || packet.size() > sizeof(in.data))
+  if (packet.empty() || packet.size() > sizeof(in.data) || packet.size() > UINT8_MAX)
     throw std::runtime_error("invalid incoming native team packet");
   std::memcpy(in.data, packet.data(), packet.size());
   in.length = static_cast<uint8_t>(packet.size());

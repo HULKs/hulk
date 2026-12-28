@@ -52,7 +52,7 @@ timestamp as the body sample. Each relaunch negotiates both streams again.
 
 Use `Ready.camera_features` to select which parts of the frame to generate.
 This field only applies when `camera_every_n_steps` is positive. Omit it for
-the lineup default. B-Human and custom clients get `ALL`. Named NUbots
+the lineup default. B-Human, RoboÉireann and custom clients get `ALL`. Named NUbots
 players get `OBJECTS_ONLY`. An explicit selection overrides the default.
 
 | Selection | Contents |
@@ -116,7 +116,11 @@ length as a four-byte unsigned big-endian integer. Reject lengths outside
 1–1,048,576 bytes before allocating. Keep stdout and stderr available for logs.
 
 1. Send `Setup` at sequence 0 with protocol version 1, identity, joint names,
-   field dimensions, walk-in slots, timestep, match and camera availability and world permission. Require
+   field dimensions, walk-in slots, timestep, match and camera availability
+   and world permission. `players_per_team` is the larger lineup size capped
+   by the competition limit, matching the built-in GameController. Zero
+   means unspecified. This is a startup hint for choosing formations.
+   Use live GameController packets for substitutions and penalties. Require
    a compatible `Ready` and reject unavailable capabilities before joining physics.
 2. Send one `Sensors` request per advancing tick. The first sample can have a
    nonzero timestamp. Subsequent samples advance by 2,000,000 ns. The reply

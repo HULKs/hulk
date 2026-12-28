@@ -36,6 +36,8 @@ pub enum TeamChoice {
     #[value(alias = "b-human")]
     Bhuman,
     Nubots,
+    #[value(name = "roboeireann", aliases = ["robo-eireann", "RoboÉireann", "roboéireann"])]
+    RoboEireann,
 }
 
 impl TeamChoice {
@@ -44,6 +46,7 @@ impl TeamChoice {
             Self::Hulks => "HULKs",
             Self::Bhuman => "B-Human",
             Self::Nubots => "NUbots",
+            Self::RoboEireann => "RoboÉireann",
         }
     }
 }
@@ -195,7 +198,7 @@ impl RosterPlan {
                 player.default_camera_features = crate::CameraFeatures::ObjectsOnly;
                 // Native relocalization can take several seconds of wall time.
                 player.reply_timeout.get_or_insert(Duration::from_secs(15));
-            } else {
+            } else if team == TeamChoice::Bhuman {
                 player.world = options.world;
             }
             slots.extend(ids.into_iter().map(|id| (id, player.clone())));

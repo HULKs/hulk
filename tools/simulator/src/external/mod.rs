@@ -102,6 +102,11 @@ impl ExternalDriver {
         player.executable = player.executable.canonicalize()?;
         player.directory = player.directory.canonicalize()?;
         let mut setup = protocol::setup(id, &configuration.field);
+        setup.players_per_team = configuration
+            .competition
+            .players()
+            .min(configuration.robot_count.max(configuration.opponent_count))
+            .into();
         setup.world_available = player.world;
         setup.match_available = game.is_some();
         setup.camera_available = game.is_some();

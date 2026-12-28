@@ -5,24 +5,31 @@ use game_controller_core::types::{SetPlay, Side};
 #[test]
 #[ignore = "requires K1_SOCCER_CLIENT and K1_SOCCER_CWD"]
 fn perfect_world() {
-    trial(true);
+    trial(TeamChoice::Bhuman, true);
 }
 
 #[test]
 #[ignore = "requires K1_SOCCER_CLIENT and K1_SOCCER_CWD"]
 fn detections() {
-    trial(false);
+    trial(TeamChoice::Bhuman, false);
 }
 
-fn trial(world: bool) {
+#[test]
+#[ignore = "requires K1_ROBOEIREANN_CLIENT and K1_ROBOEIREANN_CWD"]
+fn roboeireann_detections() {
+    trial(TeamChoice::RoboEireann, false);
+}
+
+fn trial(home: TeamChoice, world: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut config = small_field();
     config.robot_count = 3;
-    let team = soccer_team(&rt, config, TeamChoice::Bhuman, world).unwrap();
+    let team = soccer_team(&rt, config, home, world).unwrap();
     let referee = team.referee().unwrap();
     let mut drivers = Vec::new();
     for member in team.members() {
         let driver = member.into_external();
+        assert_eq!(driver.setup.players_per_team, 3);
         let game = driver.game.as_ref().unwrap();
         assert_eq!(
             game.subscription().world_every_n_steps,
@@ -89,7 +96,11 @@ fn trial(world: bool) {
             seen |= (0.0..0.25).contains(&status.ball_age);
         }
         let id = driver.id;
-        assert!(seen, "{id} reported no recent ball sighting");
+        // RoboÉireann's keeper stays behind two players on the centre line
+        // and can have the ball occluded for the entire attack.
+        if home != TeamChoice::RoboEireann || id.number != 1 {
+            assert!(seen, "{id} reported no recent ball sighting");
+        }
         assert!(errors.len() >= 15, "{id} returned too few poses");
         errors.sort_by(f32::total_cmp);
         let p90 = errors[(errors.len() * 9).div_ceil(10) - 1];
@@ -363,15 +374,19 @@ fn visibility_follows_head_and_occluders() {
 }
 
 #[test]
-#[ignore = "requires the packaged B-Human and NUbots projection fixtures"]
-fn both_team_projections() {
+#[ignore = "requires the packaged team projection fixtures"]
+fn team_projections() {
     use prost::Message;
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
     let frame = surveyed_frame(0., false).encode_to_vec();
-    for client in ["K1_BHUMAN_PROJECTION", "K1_NUBOTS_PROJECTION"] {
+    for client in [
+        "K1_BHUMAN_PROJECTION",
+        "K1_NUBOTS_PROJECTION",
+        "K1_ROBOEIREANN_PROJECTION",
+    ] {
         let mut child = Command::new(std::env::var_os(client).expect(client))
             .stdin(Stdio::piped())
             .spawn()
@@ -402,6 +417,7 @@ fn soccer_team(
             let (program, cwd) = match team {
                 TeamChoice::Bhuman => ("K1_SOCCER_CLIENT", "K1_SOCCER_CWD"),
                 TeamChoice::Nubots => ("K1_NUBOTS_CLIENT", "K1_NUBOTS_CWD"),
+                TeamChoice::RoboEireann => ("K1_ROBOEIREANN_CLIENT", "K1_ROBOEIREANN_CWD"),
                 TeamChoice::Hulks => unreachable!(),
             };
             Ok((std::env::var(program)?.into(), std::env::var(cwd)?.into()))
@@ -410,11 +426,21 @@ fn soccer_team(
     Team::new(rt, config, roster)
 }
 
-/// Exercise both native configuration loaders and localisation on every field.
+/// Exercise native configuration loaders and localisation on every field.
 /// Rotate through the six competitions and five ball settings independently.
 #[test]
 #[ignore = "requires B-Human and NUbots soccer clients"]
 fn autonomous_match_locations() -> Result<()> {
+    check_locations(TeamChoice::Bhuman)
+}
+
+#[test]
+#[ignore = "requires RoboÉireann and NUbots soccer clients"]
+fn autonomous_match_locations_roboeireann() -> Result<()> {
+    check_locations(TeamChoice::RoboEireann)
+}
+
+fn check_locations(home: TeamChoice) -> Result<()> {
     use crate::{BallSize, Competition, Division, FieldConfiguration};
     let rt = tokio::runtime::Runtime::new()?;
     for (i, (location, field)) in FieldConfiguration::all().into_iter().enumerate() {
@@ -434,7 +460,7 @@ fn autonomous_match_locations() -> Result<()> {
             opponent_count: count,
             ..configuration()
         };
-        let team = soccer_team(&rt, config, TeamChoice::Bhuman, false)?;
+        let team = soccer_team(&rt, config, home, false)?;
         let (_app, physics) = headless::scene(&team, true);
         headless::run_for(physics, &team, Duration::from_secs(3))?;
         for member in team.members() {
@@ -469,13 +495,23 @@ fn autonomous_match_locations() -> Result<()> {
 #[test]
 #[ignore = "requires B-Human and NUbots soccer clients"]
 fn autonomous_match() {
+    play_halves(TeamChoice::Bhuman);
+}
+
+#[test]
+#[ignore = "requires RoboÉireann and NUbots soccer clients"]
+fn autonomous_match_roboeireann() {
+    play_halves(TeamChoice::RoboEireann);
+}
+
+fn play_halves(home: TeamChoice) {
     use crate::simulation::Speed;
     use game_controller_core::types::{Phase, State};
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut config = small_field();
     config.robot_count = 3;
     config.opponent_count = 3;
-    let team = soccer_team(&rt, config, TeamChoice::Bhuman, false).unwrap();
+    let team = soccer_team(&rt, config, home, false).unwrap();
     let referee = team.referee().unwrap();
     let half = Duration::from_secs(60);
     referee.engine.lock().unwrap().set_test_timing(half);
@@ -502,10 +538,11 @@ fn autonomous_match() {
             let game = engine.core.get_game(false);
             if last != Some((game.phase, game.state)) {
                 eprintln!(
-                    "MATCH {:?} {:?} {:?} B-Human {} NUbots {}",
+                    "MATCH {:?} {:?} {:?} {} {} NUbots {}",
                     engine.core.get_time(),
                     game.phase,
                     game.state,
+                    home.name(),
                     game.teams[Side::Home].score,
                     game.teams[Side::Away].score
                 );

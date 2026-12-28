@@ -19,7 +19,16 @@
 namespace booster_interface::msg {
 enum CmdType : uint32_t { PARALLEL, SERIAL };
 using CommandType = CmdType;
-enum ButtonEventType { PRESS_DOWN, PRESS_UP };
+enum ButtonEventType {
+  PRESS_DOWN, PRESS_UP, SINGLE_CLICK, DOUBLE_CLICK, TRIPLE_CLICK,
+  LONG_PRESS_START, LONG_PRESS_HOLD, LONG_PRESS_END
+};
+struct RobotStatesMsg {
+  int mode, body;
+  int current_mode() const { return mode; }
+  int current_body_control() const { return body; }
+  std::array<int, 0> current_actions() const { return {}; }
+};
 struct ButtonEventMsg {
   int code;
   ButtonEventType edge;
@@ -101,6 +110,7 @@ struct RemoteControllerState {
   float ly() const { return 0; }
   float rx() const { return 0; }
   float ry() const { return 0; }
+  bool hat_c() const { return false; }
   bool hat_l() const { return false; }
   bool hat_lu() const { return false; }
   bool hat_ld() const { return false; }
@@ -147,6 +157,7 @@ void ready(unsigned worldEveryNSteps = 0, unsigned cameraEveryNSteps = 0,
            CameraFeatures features = CameraFeatures::Default);
 bool receive(uint64_t &timeNs);
 void dispatch();
+void dispatchButton(booster_interface::msg::ButtonEventMsg event);
 void reply();
 void stopped();
 void reportError(const char *message) noexcept;
@@ -167,7 +178,12 @@ void stopTimers();
 
 namespace booster::common {}
 namespace booster::robot {
-enum class RobotMode { kUnknown = -1, kDamping = 0, kPrepare = 1, kCustom = 3 };
+enum class RobotMode { kUnknown = -1, kDamping = 0, kPrepare = 1, kWalking = 2,
+                       kCustom = 3, kSoccer = 4 };
+enum class BodyControl {
+  kUnknown = 0, kDamping = 1, kPrepare = 2, kHumanlikeGait = 3, kSoccerGait = 5,
+  kCustom = 6, kGetUp = 7, kShoot = 9, kInsideFoot = 10, kGoalie = 11, kWBCGait = 12
+};
 namespace b1 {
 inline constexpr char kTopicJointCtrl[] = "rt/joint_ctrl";
 inline constexpr char kTopicLowState[] = "rt/low_state";

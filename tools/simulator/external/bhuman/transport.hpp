@@ -10,6 +10,7 @@ inline std::deque<std::string> team, referee;
 inline std::vector<std::string> sent;
 inline std::string status;
 inline unsigned receivedAt;
+inline bool acceptReferee = true;
 // Zero means the color has no unique team in the last referee packet.
 unsigned teamForJersey(unsigned jersey);
 

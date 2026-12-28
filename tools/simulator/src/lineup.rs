@@ -35,7 +35,7 @@ pub struct Lineup {
     /// Replace one slot, e.g. opponents/1=./player. Repeat for more slots.
     #[arg(long, value_name = "SIDE/N=PATH", value_parser = parse_player, help_heading = "Custom clients")]
     external_player: Vec<(RobotId, PathBuf)>,
-    /// Allow B-Human and custom clients to request ground truth. NUbots uses percepts.
+    /// Allow B-Human and custom clients to request ground truth. NUbots and RoboÉireann use percepts.
     #[arg(long = "world", visible_alias = "external-world")]
     world: bool,
     /// Run a single motion client headlessly, without match or world data.
