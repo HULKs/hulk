@@ -117,7 +117,6 @@ impl Observation {
 }
 
 fn normalize_angle(angle: f32) -> f32 {
-    // The trained feature uses [-PI, PI); atan2-based orientations can return +PI.
     (angle + PI).rem_euclid(TAU) - PI
 }
 

@@ -65,12 +65,10 @@ impl<'a> Observation<'a> {
             &LEGS.map(|joint| self.joint_velocity[joint] * self.joint_velocity_scale),
         );
         current[17] = self.frequency_offset;
-        // The remaining six slots are trained padding, not additional features.
         input
     }
 }
 
-/// Initial history omits gyro. Both trailing zero slots are part of the trained frame.
 pub(super) fn history_frame(
     sensor: &SensorFrame,
     previous_target: &Joints<f32>,
