@@ -38,6 +38,8 @@ mod camera;
 mod field;
 #[cfg(test)]
 mod gpu_test;
+#[cfg(test)]
+mod producer_test;
 mod robot;
 mod transforms;
 
