@@ -1,4 +1,4 @@
-//! Typed queries over live ROS-Z topics and indexed MCAP recordings.
+#![doc = include_str!("../README.md")]
 
 mod builder;
 mod error;
