@@ -9,7 +9,7 @@ use bevy::{
 };
 use image::{DynamicImage, RgbImage};
 use linear_algebra::point;
-use projection::intrinsic::Intrinsic;
+use projection::Pinhole;
 use ros_z::{Message, message::WireDecoder};
 use ros2::sensor_msgs::image::Image as RosImage;
 
@@ -114,7 +114,7 @@ pub(super) fn update_camera_viewport(
         &mut Visibility,
     )>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut geometry: Local<Option<([u32; 2], Intrinsic)>>,
+    mut geometry: Local<Option<([u32; 2], Pinhole)>>,
     mut gizmos: Gizmos<MapGizmos>,
 ) {
     let (plane, mut mesh, mut transform, mut visibility) = image_plane.into_inner();
@@ -126,15 +126,15 @@ pub(super) fn update_camera_viewport(
         *visibility = Visibility::Hidden;
         return;
     };
-    *transform = transform_from_isometry(robot * camera.robot_to_camera.inner.inverse());
+    *transform = transform_from_isometry(robot * camera.extrinsic.inner.inverse());
     *visibility = if plane.valid {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
 
-    let corners = camera_viewport_corners(size, camera.intrinsics);
-    let key = (size, camera.intrinsics);
+    let corners = camera_viewport_corners(size, camera.intrinsic);
+    let key = (size, camera.intrinsic);
     if *geometry != Some(key) {
         mesh.0 = meshes.add(camera_image_plane_mesh(corners));
         *geometry = Some(key);
@@ -164,7 +164,7 @@ fn camera_image_plane_mesh(corners: [Vec3; 4]) -> Mesh {
     mesh
 }
 
-fn camera_viewport_corners(size: [u32; 2], mut intrinsics: Intrinsic) -> [Vec3; 4] {
+fn camera_viewport_corners(size: [u32; 2], mut intrinsics: Pinhole) -> [Vec3; 4] {
     let [width, height] = size.map(|n| n.max(1) as f32);
     intrinsics.focals = intrinsics.focals.map(|focal| focal.max(f32::EPSILON));
     [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]].map(|[x, y]| {

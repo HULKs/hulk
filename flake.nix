@@ -100,7 +100,7 @@
         cargoToml = ./tools/twix/Cargo.toml;
         extraFiles = [
           ./tools/twix/presets
-          ./tools/mujoco-simulator/mujoco-simulator/K1/meshes
+          ./tools/machine-learning/konerl/model/meshes
         ];
         nativeBuildInputs = with pkgs; [ pkg-config rustPlatform.bindgenHook ];
         libraries = guiLibraries;

@@ -64,7 +64,7 @@ macro_rules! link {
         LinkDescriptor {
             name: $name,
             mesh: include_bytes!(concat!(
-                "../../../../mujoco-simulator/mujoco-simulator/K1/meshes/",
+                "../../../../machine-learning/konerl/model/meshes/",
                 $name,
                 ".STL"
             )),
@@ -162,10 +162,7 @@ pub(super) fn update(
     mut links: Query<(&RobotLink, &mut Transform, &mut Visibility)>,
 ) {
     let robot_to_display = robot_to_display(&data).filter(|_| settings.robot);
-    let kinematics = data
-        .robot_kinematics
-        .as_ref()
-        .map(|sample| &sample.value.inner);
+    let kinematics = data.robot_kinematics.as_ref().map(|sample| &sample.value);
 
     for (link, mut transform, mut visibility) in &mut links {
         let Some(robot_to_display) = robot_to_display else {

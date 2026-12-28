@@ -19,17 +19,15 @@ use ros2::sensor_msgs::image::Image as RosImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
-    camera_geometry::CameraGeometry, field_dimensions::FieldDimensions,
-    localization::LocalizationStatus, time_wrapper::TimeWrapper,
+    field_dimensions::FieldDimensions, localization::LocalizationStatus, time_wrapper::TimeWrapper,
     visual_localization::VisualLocalizationFrame as FieldMarkAssociations, world_state::BallState,
 };
 
 use super::{
-    localized_image::{
-        POSE_WINDOW, associations_input, camera_at, geometry_input, localization_at,
-    },
+    camera::{RobotCamera, camera_inputs, robot_camera_at},
+    localized_image::{CAMERA_GAP, POSE_WINDOW, associations_input, localization_at},
     map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, samples},
-    sample::{source, timed_input},
+    sample::source,
 };
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
@@ -72,8 +70,8 @@ impl Default for Settings {
 struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
     localization: Option<Isometry3<Robot, Field>>,
-    robot_kinematics: Option<Arc<SampleRecord<TimeWrapper<RobotKinematics>>>>,
-    camera_geometry: Option<CameraGeometry>,
+    robot_kinematics: Option<Arc<SampleRecord<RobotKinematics>>>,
+    camera_geometry: Option<RobotCamera>,
     camera_frame: Option<Sample>,
     field_mark_associations: Option<Arc<SampleRecord<TimeWrapper<FieldMarkAssociations>>>>,
     ball: Option<BallState>,
@@ -81,7 +79,7 @@ struct ViewerData {
 
 struct Slots {
     kinematics: [usize; 2],
-    geometry: Option<usize>,
+    geometry: Option<[usize; 2]>,
     associations: Option<usize>,
     ball: Option<usize>,
 }
@@ -132,8 +130,11 @@ impl Observations {
     fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
         let (mut primary, mut inputs) = base_inputs(POSE_WINDOW)?;
         let live = Self::live(context);
-        let before =
-            timed_input::<TimeWrapper<RobotKinematics>>("robot_kinematics", Selection::latest())?;
+        let before = InputSpec {
+            source: source::<RobotKinematics>("robot_kinematics", TimeProjection::SourceTime)
+                .into(),
+            selection: Selection::latest(),
+        };
         let after = InputSpec {
             source: before.source.clone(),
             selection: Selection::After {
@@ -142,12 +143,19 @@ impl Observations {
         };
         let kinematics = [before, after].map(|input| push(&mut inputs, input));
         let geometry = if settings.camera || settings.associations {
-            let geometry = geometry_input()?;
+            let [calibration, kinematics] = camera_inputs(CAMERA_GAP);
             if settings.camera {
-                primary =
-                    camera_anchor(live, &[inputs[ESTIMATE].clone(), geometry.clone()], primary)?;
+                primary = camera_anchor(
+                    live,
+                    &[
+                        inputs[ESTIMATE].clone(),
+                        calibration.clone(),
+                        kinematics.clone(),
+                    ],
+                    primary,
+                )?;
             }
-            Some(push(&mut inputs, geometry))
+            Some([calibration, kinematics].map(|input| push(&mut inputs, input)))
         } else {
             None
         };
@@ -201,9 +209,15 @@ impl ViewerData {
             .into_iter()
             .flatten()
             .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
-        let camera_geometry = slots
-            .geometry
-            .and_then(|slot| camera_at(samples(frame, slot).ok()?, time).ok()?);
+        let camera_geometry = slots.geometry.and_then(|[calibration, kinematics]| {
+            robot_camera_at(
+                samples(frame, calibration).ok()?,
+                samples(frame, kinematics).ok()?,
+                time,
+                CAMERA_GAP,
+            )
+            .ok()?
+        });
         let field_mark_associations = slots.associations.and_then(|slot| {
             let status = status?;
             input::<TimeWrapper<FieldMarkAssociations>>(frame, slot)
@@ -419,10 +433,7 @@ mod tests {
         let t = 1_000_000_000;
         let first = frame(t, 3.0);
         let at = |time| {
-            let value = TimeWrapper {
-                time: Time::from_nanos(time),
-                inner: RobotKinematics::default(),
-            };
+            let value = RobotKinematics::default();
             vec![sample("/robot_kinematics", time as u64, time, &value)]
         };
         let mut corrupt = at(t);
@@ -443,7 +454,7 @@ mod tests {
             let selected = data
                 .robot_kinematics
                 .as_ref()
-                .map(|record| record.value.time);
+                .map(|record| record.source_time);
             assert_eq!(selected, expected.map(Time::from_nanos));
         }
         assert!(apply(ready(first.clone()))?.is_none());

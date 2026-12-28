@@ -4,12 +4,9 @@ use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
 use linear_algebra::{Isometry2, Isometry3, point, vector};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use types::{
-    localization::{
-        LocalizationEstimate, LocalizationState, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
-        project_ground_to_field,
-    },
-    time_wrapper::TimeWrapper,
+use types::localization::{
+    LocalizationEstimate, LocalizationState, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
+    project_ground_to_field,
 };
 
 use self::observation::MapData;
@@ -251,18 +248,19 @@ impl Panel for MapPanel {
 fn ground_to_field_at(
     estimate: &LocalizationEstimate,
     status: &LocalizationStatus,
-    ground: &TimeWrapper<Option<Isometry3<Ground, Robot>>>,
+    ground_time: ros_z::time::Time,
+    ground: Option<Isometry3<Ground, Robot>>,
 ) -> Option<Isometry2<Ground, Field>> {
     if estimate.state != LocalizationState::Tracking
         || status.state != LocalizationState::Tracking
         || (estimate.epoch, estimate.generation) != (status.epoch, status.generation)
-        || estimate.time.abs_diff(ground.time) > MAX_GROUND_POSE_TIME_DISTANCE
+        || estimate.time.abs_diff(ground_time) > MAX_GROUND_POSE_TIME_DISTANCE
     {
         return None;
     }
     Some(project_ground_to_field(
         estimate.robot_to_field?.pose,
-        ground.inner?.inverse(),
+        ground?.inverse(),
     ))
 }
 
@@ -277,25 +275,23 @@ mod tests {
         let time = 1_000_000_000;
         let mut estimate = tracking_estimate(time, 3.0);
         let mut status = tracking_status(time);
-        let mut ground = TimeWrapper {
-            time: estimate.time,
-            inner: Some(Isometry3::wrap(nalgebra::Isometry3::translation(
-                0.2, 2.0, -0.5,
-            ))),
-        };
-        let pose = ground_to_field_at(&estimate, &status, &ground).unwrap();
+        let mut ground_time = estimate.time;
+        let mut ground = Some(Isometry3::wrap(nalgebra::Isometry3::translation(
+            0.2, 2.0, -0.5,
+        )));
+        let pose = ground_to_field_at(&estimate, &status, ground_time, ground).unwrap();
         assert!((pose.translation().x() - 3.2).abs() < 1e-6);
         assert!((pose.translation().y() - 2.0).abs() < 1e-6);
         status.generation = 3;
-        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        assert!(ground_to_field_at(&estimate, &status, ground_time, ground).is_none());
         status.generation = 2;
-        ground.time = Time::zero();
-        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
-        ground.time = estimate.time;
-        ground.inner = None;
-        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
-        ground.inner = Some(Isometry3::identity());
+        ground_time = Time::zero();
+        assert!(ground_to_field_at(&estimate, &status, ground_time, ground).is_none());
+        ground_time = estimate.time;
+        ground = None;
+        assert!(ground_to_field_at(&estimate, &status, ground_time, ground).is_none());
+        ground = Some(Isometry3::identity());
         estimate.robot_to_field = None;
-        assert!(ground_to_field_at(&estimate, &status, &ground).is_none());
+        assert!(ground_to_field_at(&estimate, &status, ground_time, ground).is_none());
     }
 }

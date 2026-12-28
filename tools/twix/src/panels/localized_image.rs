@@ -9,7 +9,6 @@ use ros_z_debug::query::{
     plan::{InputSpec, Sample, Selection},
 };
 use types::{
-    camera_geometry::{CameraGeometry, interpolate_camera_geometry},
     localization::{LocalizationEstimate, LocalizationState, LocalizationStatus},
     time_wrapper::TimeWrapper,
     visual_localization::VisualLocalizationFrame,
@@ -17,43 +16,17 @@ use types::{
 
 use super::sample::timed_input;
 
-const CAMERA_GAP: Duration = Duration::from_millis(200);
+pub(super) const CAMERA_GAP: Duration = Duration::from_millis(200);
 pub(super) const POSE_WINDOW: Selection = Selection::Window {
     before: Duration::from_millis(100),
     after: Duration::from_millis(100),
 };
-
-pub(super) fn geometry_input() -> Result<InputSpec> {
-    timed_input::<TimeWrapper<CameraGeometry>>(
-        "camera_geometry",
-        Selection::Bracket {
-            max_gap: CAMERA_GAP,
-        },
-    )
-}
 
 pub(super) fn associations_input() -> Result<InputSpec> {
     timed_input::<TimeWrapper<VisualLocalizationFrame>>(
         "field_mark_association/visual_localization",
         Selection::Exact,
     )
-}
-
-pub(super) fn camera_at(samples: &[Sample], time: Time) -> Result<Option<CameraGeometry>> {
-    let Some(first) = samples.first() else {
-        return Ok(None);
-    };
-    let geometry = |sample: &Sample| {
-        decode_record::<TimeWrapper<CameraGeometry>>(&sample.record, &sample.topic)
-    };
-    let before = geometry(first)?;
-    let after = samples.get(1).map(geometry).transpose()?;
-    Ok(interpolate_camera_geometry(
-        &before.value,
-        &after.as_ref().unwrap_or(&before).value,
-        time,
-        CAMERA_GAP,
-    ))
 }
 
 pub(super) fn localization_at(

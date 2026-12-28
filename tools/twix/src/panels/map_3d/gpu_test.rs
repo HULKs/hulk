@@ -17,7 +17,7 @@ async fn headless_render_state() -> RenderState {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires a working WGPU adapter"]
 async fn gpu_camera_image_is_transparent_and_updates_after_resize() {
-    use super::{CameraGeometry, Settings, ViewerData, camera};
+    use super::{RobotCamera, Settings, ViewerData, camera};
     use crate::panels::tests::sample;
     use bevy::{
         camera::RenderTarget,
@@ -31,7 +31,7 @@ async fn gpu_camera_image_is_transparent_and_updates_after_resize() {
     };
     use egui_bevy::BevyWidget;
     use linear_algebra::{Isometry3, point};
-    use projection::intrinsic::Intrinsic;
+    use projection::Pinhole;
     use ros2::sensor_msgs::image::Image as RosImage;
 
     #[derive(Default, Resource)]
@@ -47,9 +47,9 @@ async fn gpu_camera_image_is_transparent_and_updates_after_resize() {
     app.add_plugins(super::setup_map_gizmos)
         .insert_resource(Settings::default())
         .insert_resource(ViewerData {
-            camera_geometry: Some(CameraGeometry {
-                robot_to_camera: Isometry3::identity(),
-                intrinsics: Intrinsic::new(nalgebra::vector![8.0, 8.0], point![4.0, 4.0]),
+            camera_geometry: Some(RobotCamera {
+                extrinsic: Isometry3::identity(),
+                intrinsic: Pinhole::new(nalgebra::vector![8.0, 8.0], point![4.0, 4.0]),
             }),
             ..default()
         })

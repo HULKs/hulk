@@ -4,7 +4,7 @@ use color_eyre::Report;
 use coordinate_systems::{Camera, Field, Pixel};
 use eframe::egui::{Color32, Stroke};
 use linear_algebra::{Isometry3, Point2, Point3, point};
-use projection::intrinsic::Intrinsic;
+use projection::Pinhole;
 use ros_z::time::Time;
 use ros_z_debug::{
     SampleRecord,
@@ -20,10 +20,9 @@ use super::super::{
     inputs::{OverlayInput, samples, single, tracked, untracked},
 };
 use crate::panels::{
+    camera::{camera_inputs, robot_camera_at},
     field_markings,
-    localized_image::{
-        POSE_WINDOW, associations_input, camera_at, geometry_input, localization_at,
-    },
+    localized_image::{CAMERA_GAP, POSE_WINDOW, associations_input, localization_at},
     map_observation::localization_inputs,
 };
 use twix_visualization::twix_painter::TwixPainter;
@@ -46,8 +45,10 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
 
     fn inputs() -> Result<Vec<OverlayInput>, Report> {
         let [dimensions, status, estimate] = localization_inputs(POSE_WINDOW)?;
+        let [calibration, kinematics] = camera_inputs(CAMERA_GAP);
         Ok(vec![
-            tracked(geometry_input()?),
+            untracked(calibration),
+            tracked(kinematics),
             tracked(estimate),
             untracked(status),
             untracked(dimensions),
@@ -56,15 +57,28 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
     }
 
     fn decode(time: Time, inputs: &[State<Vec<Sample>>]) -> Result<Option<FieldSample>, Report> {
-        let [camera, estimates, status, dimensions, associations] = inputs else {
-            color_eyre::eyre::bail!("expected five projected field inputs");
+        let [
+            calibration,
+            kinematics,
+            estimates,
+            status,
+            dimensions,
+            associations,
+        ] = inputs
+        else {
+            color_eyre::eyre::bail!("expected six projected field inputs");
         };
         let Some(status) = single::<LocalizationStatus>(status)? else {
             return Ok(None);
         };
         let status = &status.value;
-        let Some(projection) =
-            FieldProjection::at(samples(camera)?, samples(estimates)?, status, time)?
+        let Some(projection) = FieldProjection::at(
+            samples(calibration)?,
+            samples(kinematics)?,
+            samples(estimates)?,
+            status,
+            time,
+        )?
         else {
             return Ok(None);
         };
@@ -112,23 +126,24 @@ pub(in crate::panels::image) struct FieldSample {
 
 struct FieldProjection {
     field_to_camera: Isometry3<Field, Camera>,
-    intrinsics: Intrinsic,
+    intrinsics: Pinhole,
 }
 
 impl FieldProjection {
     fn at(
-        camera: &[Sample],
+        calibration: &[Sample],
+        kinematics: &[Sample],
         estimates: &[Sample],
         status: &LocalizationStatus,
         time: Time,
     ) -> Result<Option<Self>, Report> {
-        let Some(camera) = camera_at(camera, time)? else {
+        let Some(camera) = robot_camera_at(calibration, kinematics, time, CAMERA_GAP)? else {
             return Ok(None);
         };
         let Some(robot_to_field) = localization_at(estimates, time, status)? else {
             return Ok(None);
         };
-        let field_to_camera = camera.robot_to_camera * robot_to_field.inverse();
+        let field_to_camera = camera.extrinsic * robot_to_field.inverse();
         if !field_to_camera
             .inner
             .to_homogeneous()
@@ -139,7 +154,7 @@ impl FieldProjection {
         }
         Ok(Some(Self {
             field_to_camera,
-            intrinsics: camera.intrinsics,
+            intrinsics: camera.intrinsic,
         }))
     }
 
@@ -171,8 +186,7 @@ impl FieldProjection {
         if !point.inner.iter().all(|v| v.is_finite()) || point.z() < NEAR_Z {
             return None;
         }
-        let pixel = self.intrinsics.project(point.coords());
-        pixel.inner.iter().all(|v| v.is_finite()).then_some(pixel)
+        self.intrinsics.project(point.coords()).ok()
     }
 
     fn segment(&self, start: Point2<Field>, end: Point2<Field>) -> Option<[Point2<Pixel>; 2]> {
@@ -244,12 +258,13 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
 
     use super::*;
+    use crate::panels::camera::HeadCamera;
     use crate::panels::image::image_overlay::ImageOverlays;
     use crate::panels::tests::{sample, tracking_estimate, tracking_status};
+    use kinematics::robot_kinematics::RobotKinematics;
     use linear_algebra::vector;
     use ros_z_debug::{TargetIdentity, query::plan::Frame};
     use serde_json::json;
-    use types::camera_geometry::CameraGeometry;
 
     fn renders_field_lines(paint: impl Fn(&TwixPainter<Pixel>)) -> bool {
         use eframe::egui::{Context, Shape};
@@ -274,19 +289,13 @@ mod tests {
     fn field_lines_render_without_associations() -> Result<(), Report> {
         let time = Time::from_nanos(20);
         let camera = sample(
-            "/robot/camera_geometry",
+            "/robot/head_to_left_camera_pixel",
             1,
             20,
-            &TimeWrapper {
-                time,
-                inner: CameraGeometry {
-                    robot_to_camera: Isometry3::from_translation(vector![0.0, 0.0, 10.0]),
-                    intrinsics: Intrinsic::new(
-                        nalgebra::vector![100.0, 100.0],
-                        point![100.0, 100.0],
-                    ),
-                },
-            },
+            &HeadCamera::new(
+                Isometry3::from_translation(vector![0.0, 0.0, 10.0]),
+                Pinhole::new(nalgebra::vector![100.0, 100.0], point![100.0, 100.0]),
+            ),
         );
         let estimate = sample(
             "/robot/localization/estimate",
@@ -299,6 +308,12 @@ mod tests {
             primary: sample("/robot/inputs/left_image", 1, 20, &7u64),
             inputs: vec![
                 State::Pending,
+                State::Ready(vec![sample(
+                    "/robot/robot_kinematics",
+                    1,
+                    20,
+                    &RobotKinematics::default(),
+                )]),
                 State::Ready(vec![estimate]),
                 State::Ready(vec![status]),
                 State::Ready(vec![]),
@@ -309,7 +324,7 @@ mod tests {
             ImageOverlays::new(Some(&json!({"projected_field_lines":{"active":true}})));
         assert_eq!(
             overlays.inputs(Some(&TargetIdentity::new("/robot")?)).len(),
-            5
+            6
         );
         let mut renders = |frame: &Frame| {
             overlays.update(Some(frame));
@@ -318,7 +333,7 @@ mod tests {
         assert!(!renders(&frame));
         frame.inputs[0] = State::Ready(vec![camera]);
         assert!(renders(&frame));
-        frame.inputs[4] = State::Failed("associations failed".into());
+        frame.inputs[5] = State::Failed("associations failed".into());
         let data = ProjectedFieldLinesOverlay::decode(time, &frame.inputs)?.unwrap();
         assert!(ProjectedFieldLinesOverlay::warning(&data).is_some());
         assert!(renders(&frame));
@@ -332,7 +347,7 @@ mod tests {
     fn projection_rejects_invalid_depth_and_clips_crossing_segments() {
         let projection = FieldProjection {
             field_to_camera: Isometry3::from_axis_angle(vector![0.0, -FRAC_PI_2, 0.0]),
-            intrinsics: Intrinsic::default(),
+            intrinsics: Pinhole::default(),
         };
         assert!(projection.project(point![f32::NAN, 0.0, 0.0]).is_none());
         assert!(

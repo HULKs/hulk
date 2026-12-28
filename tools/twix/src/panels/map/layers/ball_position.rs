@@ -14,7 +14,6 @@ use types::field_dimensions::FieldDimensions;
 use types::localization::{
     LocalizationEstimate, LocalizationStatus, MAX_GROUND_POSE_TIME_DISTANCE,
 };
-use types::time_wrapper::TimeWrapper;
 use types::world_state::{BallSource, BallState};
 
 use crate::{
@@ -30,7 +29,7 @@ pub struct BallPosition {
     ball_state: TopicObservation<Option<BallState>>,
     localization: TopicObservation<LocalizationEstimate>,
     status: TopicObservation<LocalizationStatus>,
-    ground: TopicObservation<TimeWrapper<Option<Isometry3<Ground, Robot>>>>,
+    ground: TopicObservation<Option<Isometry3<Ground, Robot>>>,
     ball_position: TopicObservation<Option<Ball<Ground>>>,
     team_ball: TopicObservation<Option<Ball<Field>>>,
 }
@@ -59,13 +58,12 @@ impl Layer<Field> for BallPosition {
             status: observer
                 .observe_typed("localization/status")
                 .expect("failed to construct localization status observer")
-                .projection(payload_time.clone())
+                .projection(payload_time)
                 .policy(latched_policy())
                 .spawn(),
             ground: observer
                 .observe_typed("ground_to_robot")
                 .expect("failed to construct ground_to_robot observer")
-                .projection(payload_time)
                 .retention(history)
                 .spawn(),
             ball_position: observer
@@ -113,8 +111,11 @@ impl Layer<Field> for BallPosition {
             if estimate.time.abs_diff(time) > MAX_GROUND_POSE_TIME_DISTANCE {
                 return None;
             }
-            let ground = &self.ground.get_nearest(estimate.time)?.value;
-            Some(ground_to_field_at(estimate, status, ground)? * ball.position)
+            let ground = self.ground.get_nearest(estimate.time)?;
+            Some(
+                ground_to_field_at(estimate, status, ground.source_time, ground.value)?
+                    * ball.position,
+            )
         };
         for sample in self.ball_position.get_all() {
             if let Some(position) = project(&sample) {

@@ -18,10 +18,10 @@ pub(super) fn update(
     ) else {
         return;
     };
-    let camera_to_field = robot_to_field * camera.robot_to_camera.inverse();
+    let camera_to_field = robot_to_field * camera.extrinsic.inverse();
     let origin = camera_to_field.translation();
     for association in &frame.value.inner.associations {
-        let ray = camera_to_field * camera.intrinsics.bearing(association.detection);
+        let ray = camera_to_field * camera.intrinsic.bearing(association.detection);
         let depth = -origin.z() / ray.z();
         if !depth.is_finite() || depth <= 0.0 {
             continue;
