@@ -84,7 +84,7 @@ Choose a panel from the **+** picker.
 | Panel | Purpose |
 | --- | --- |
 | Text | Display a topic's latest payload or a selected field as JSON. |
-| Image | Display the latest raw camera frame from a `Nv12Image` or ROS `Image` topic, defaulting to `inputs/left_image`. |
+| [Image](#image-overlays) | Display camera frames from an `Nv12Image` or ROS `Image` topic, defaulting to `inputs/left_image`. |
 | Map | Display field or ground views with selectable layers for robot pose, balls, obstacles, and paths. |
 | [3D Map](#3d-map) | Display the field, articulated K1 robot, ball, camera, and field-mark associations. |
 | Parameter | Discover nodes with remote parameter services, display snapshots or selected paths as JSON, and write selected paths to active layers with revision checks. |
@@ -98,11 +98,15 @@ Select **3D Map** in the panel selector. Its **Layers** menu independently toggl
 
 The **Ball** layer draws the ball at the field position reported by `ball_state`, using the radius from the field dimensions. If either is unavailable, the ball is hidden.
 
-With the camera enabled, Live selects the newest exposure in the last 500 ms with nearby localization and matching camera geometry. If no image qualifies or the camera is disabled, the latest localization estimate sets the scene time.
+With the robot, camera, or associations enabled, Twix chooses the scene time from camera images (if enabled), field-mark associations (if enabled), then localization estimates, in that order. With just the field, the ball, or both enabled, it uses the latest timestamp from field dimensions and, if enabled, `ball_state`.
+Live looks back 500 ms and favors nearby localization, matching camera kinematics, and exact association matches for enabled layers. If no preferred source has a recent sample, Twix uses the newest sample across all active inputs.
+Replay uses the latest sample at or before the cursor from the first available source in that order. If none is available, it uses the newest sample at or before the cursor across all active inputs.
 
 The robot uses the available `robot_kinematics` sample closest to the scene time, before or after it, regardless of age. If no sample is available, Twix uses fixed offsets for the robot's links instead of measured joint positions.
 
-As in Projected Field Lines, Twix uses a tracking pose from the epoch and generation at the scene time. Within 100 ms it prefers an exact match, then the first valid estimate after that time, then the last before it. The camera and associations share camera geometry derived from `head_to_left_camera_pixel` and `robot_kinematics` sampled at the scene time. Associations must match that timestamp exactly; missing associations do not hide the camera or robot.
+As in Projected Field Lines, Twix uses a tracking pose from the epoch and generation at the scene time. Within 100 ms it prefers an exact match, then the first valid estimate after that time, then the last before it.
+The camera uses `head_to_left_camera_pixel` and `robot_kinematics` at exposure time, with a maximum interpolation gap of 200 ms.
+Field-mark associations use the calibration and extrinsics embedded by the matcher, so they also work with the camera layer disabled. They must match the scene time, tracking epoch, and generation exactly. Missing associations leave the camera and robot visible.
 
 K1 meshes are compiled into Twix; no mesh files or source checkout are needed at runtime. The panel requires a WGPU adapter supporting at least nine storage buffers per shader stage.
 
@@ -190,13 +194,14 @@ See [MCAP replay](https://github.com/HULKs/hulk/blob/main/tools/mcap-replay/READ
 
 The Image panel defaults to `inputs/left_image`.
 X5 NV12 topics use the capture time in the message metadata. ROS image topics use `.header.stamp`.
-In Live mode, Twix paces playback toward the oldest available timestamp among the latest results from tracked overlay inputs. It plays intermediate images in order, skipping ahead when the delay exceeds 200 ms. If no tracked timestamps are available or the image stream stalls for 200 ms, Twix shows the latest image.
+Overlays are available for the selected namespace's `inputs/left_image`. Enable **Object Detection** for labeled bounding boxes or **Pose Detection** for human skeletons. Both require an exact exposure timestamp.
+Live looks back up to 200 ms and chooses the image with the most matching preferred inputs from enabled overlays. Ties favor the newest image. If no inputs match or the stream stalls, Twix shows the latest image.
 Replay selects the newest image at or before the timeline cursor. Twix waits up to 200 ms for pending overlays, keeping that image and its deadline while playback advances. Seeking cancels the wait. Overlays use the image's acquisition time, including results published or logged later than the cursor.
 Each overlay draws only against the displayed exposure. Late inputs can update overlays on the current image without decoding it again.
-Changing the image topic, namespace, or backend rebuilds the image observation. Changing overlays retains the image render cache.
+Seeking or changing the image topic, namespace, or backend clears the previous image and overlays until a new frame arrives. Changing overlays retains the image texture.
 The Horizon overlay uses the latest `head_to_left_camera_pixel` calibration whose source timestamp is at or before the exposure. It interpolates camera poses from `robot_kinematics` and ground transforms from `ground_to_robot` at exposure time using their ROS-Z source timestamps. Each pair of samples must span at most 100 ms. A missing ground pose at either endpoint hides the horizon.
 
-Enable **Overlays > Projected Field Lines** to project the field using `localization/estimate`, `head_to_left_camera_pixel`, and `robot_kinematics`. Kinematics must match or bracket the exposure within 200 ms. For the pose, Twix prefers an exact estimate, then the first estimate after the exposure, then the last before it, within 100 ms. The estimate must have a valid field pose in the tracking epoch and generation at exposure. Field associations at the exact image timestamp add optional magenta residuals. Curves use at most 256 segments and skip pieces behind the camera.
+Enable **Overlays > Projected Field Lines** to project the field using `localization/estimate`, `head_to_left_camera_pixel`, and `robot_kinematics`. Kinematics must match or bracket the exposure within 200 ms. For the pose, Twix prefers an exact estimate, then the first estimate after the exposure, then the last before it, within 100 ms. The estimate must have a valid field pose in the tracking epoch and generation at exposure. Field associations that match the image timestamp, epoch, and generation add optional magenta residuals.
 
 Live ingestion is independent of the UI frame rate. Shared histories are bounded by sample count and bytes; observations report when retention limits their coverage. Replay uses server-side indexes instead of accumulating panel histories. Image and overlay timestamp projections are developer-owned query declarations; legacy saved projection overrides are ignored. The Text panel always uses source time, as do other observations unless explicitly configured by code.
 
@@ -207,18 +212,17 @@ These controls only filter the visualization; they do not change the detector or
 
 ### Adding an image overlay
 
-Implement `ImageOverlay` in `tools/twix/src/panels/image/overlays/` and register the type in `ImageOverlays::new`. In `inputs()`, wrap each `InputSpec` in `tracked` if it should pace Live playback or `untracked` otherwise. Use `timed_input::<T>` for messages with a `.time` field.
-The registry resolves topics against the selected namespace. The panel attaches the same inputs to both the regular image query and the Live fallback for sparse images. One additional Live query computes the minimum available timestamp across tracked inputs.
-`decode(time, inputs)` receives the matched slots in declaration order when the displayed exposure or its inputs change. Return `Ok(Some(data))` to draw, `Ok(None)` when required data is absent, or an error for invalid data. `samples` and `single::<T>` treat pending slots as missing samples.
+Implement `ImageOverlay` in `tools/twix/src/panels/image/overlays/` and register the type in `ImageOverlays::new`.
+In `bind(query)`, declare the overlay's inputs on the shared `FrameQuery` and return their typed handles as `Self::Inputs`. Only enabled overlays participate.
+Use `query.prefer(topic::<T>("detections").exact())` to favor matching exposures in Live, or `query.include(...)` for inputs that should leave image selection unchanged.
+Topics use source time by default. For a ROS-Z timestamp in the payload, use `topic::<T>("detections").timestamp(".time")?.exact()`. Relative topics resolve against the selected namespace.
+
+In `decode(inputs, frame)`, read each handle with `frame.get(handle)?`. Single selections return `None` for missing or pending data. Return `Ok(Some(data))` to draw, `Ok(None)` when required data is absent, or an error for invalid data.
 `paint()` draws the decoded data using the current settings. If an optional input fails, return the usable data and expose the error through `warning()`. The registry displays the warning in the menu and still calls `paint()`.
 Optional `dropdown_ui()` controls appear beneath the overlay in the Overlays menu.
-The registry owns enablement, persistence, input ranges, and preparation caching; concrete overlays do not access the backend.
-Shared camera/interpolation helpers live in `panels/camera.rs`.
+The registry owns enablement, persistence, and prepared data. Shared camera and localization helpers live in `panels/camera.rs` and `panels/localized_image.rs`.
 The texture cache retains sample identity and pixels, not successful or failed wire payloads. Clearing the image topic releases the plan observation.
 Both Live and replay use the same overlay declarations and preparation code.
-
-Use the object-detection overlay for bounding boxes, class labels, and confidence values, and pose detection for human skeletons.
-Overlays are supported for the selected namespace's `inputs/left_image`, their producer's camera.
 
 ## Keybindings
 
