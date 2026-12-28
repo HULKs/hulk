@@ -54,7 +54,7 @@ impl LinkDescriptor {
     fn robot_link(&self, neutral: &RobotKinematics) -> RobotLink {
         RobotLink {
             link_to_robot: self.link_to_robot,
-            fallback: Isometry3::translation(0.0, 0.0, 0.6) * (self.link_to_robot)(neutral),
+            fallback: (self.link_to_robot)(neutral),
         }
     }
 }
@@ -226,14 +226,13 @@ mod tests {
         assert!(load_binary_stl(&[]).is_err());
         let neutral = compute_robot_kinematics(&Joints::default());
         for descriptor in LINK_DESCRIPTORS {
-            if matches!(descriptor.name, "Left_Foot" | "Right_Foot") {
-                let height = descriptor.robot_link(&neutral).fallback.translation.z;
-                assert!(
-                    (height - 0.08631).abs() < 1e-6,
-                    "{}: {height}",
-                    descriptor.name
-                );
-            }
+            let link = descriptor.robot_link(&neutral);
+            assert_eq!(
+                link.fallback,
+                (link.link_to_robot)(&neutral),
+                "{}",
+                descriptor.name
+            );
             let mesh = load_binary_stl(descriptor.mesh)
                 .unwrap_or_else(|error| panic!("{}: {error}", descriptor.name));
             let triangle_count =
