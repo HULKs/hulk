@@ -4,11 +4,14 @@ use crate::{
     repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates},
 };
 use chrono::{DateTime, Utc};
-use color_eyre::{Report, eyre::bail};
+use color_eyre::{
+    Report,
+    eyre::{OptionExt, bail},
+};
 use coordinate_systems::Pixel;
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Ui};
 use hulk_widgets::CompletionEdit;
-use image::RgbImage;
+use image::{DynamicImage, RgbImage, RgbaImage};
 use image_overlay::ImageOverlays;
 use inputs::OverlayInput;
 use linear_algebra::{point, vector};
@@ -60,12 +63,7 @@ impl Binding {
         let backend = context.backend();
         let target = TargetIdentity::new(backend.namespace())?;
         let topic = TopicReference::new(topic)?.resolve(&target)?;
-        let nv12 = backend
-            .topics()
-            .snapshot()
-            .topics
-            .iter()
-            .any(|info| info.name == topic && info.type_info.name == Nv12Image::type_name());
+        let nv12 = is_nv12(context, &topic);
         Ok(Self {
             target,
             topic,
@@ -73,15 +71,25 @@ impl Binding {
             generation: backend.presentation_identity().0,
         })
     }
+}
 
-    fn source(&self) -> Result<Source, Report> {
-        let projection = if self.nv12 {
-            TimeProjection::SourceTime
-        } else {
-            TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?
-        };
-        Ok(TopicSource::new(&self.topic, projection).into())
-    }
+pub(super) fn is_nv12(context: &impl ObservationContext, resolved_topic: &str) -> bool {
+    context
+        .backend()
+        .topics()
+        .snapshot()
+        .topics
+        .iter()
+        .any(|info| info.name == resolved_topic && info.type_info.name == Nv12Image::type_name())
+}
+
+pub(super) fn image_source(topic: &str, nv12: bool) -> Result<Source, Report> {
+    let projection = if nv12 {
+        TimeProjection::SourceTime
+    } else {
+        TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?
+    };
+    Ok(TopicSource::new(topic, projection).into())
 }
 
 struct ObservedImage {
@@ -246,7 +254,7 @@ impl ImagePanel {
         }
         let supported =
             binding.topic == TopicReference::new(DEFAULT_IMAGE_TOPIC)?.resolve(&binding.target)?;
-        let images = binding.source()?;
+        let images = image_source(&binding.topic, binding.nv12)?;
         let connection = context.backend().query_connection();
         let _runtime = context.backend().runtime_handle().enter();
         let inputs = self.overlays.inputs(supported.then_some(&binding.target));
@@ -443,22 +451,34 @@ impl Panel for ImagePanel {
 }
 
 fn decode_color_image(sample: &Sample) -> Result<ColorImage, Report> {
+    let image = decode_image(sample)?;
+    let size = [image.width() as usize, image.height() as usize];
+    if let Some(rgb) = image.as_rgb8() {
+        Ok(ColorImage::from_rgb(size, rgb))
+    } else {
+        Ok(ColorImage::from_rgba_premultiplied(
+            size,
+            &image.into_rgba8(),
+        ))
+    }
+}
+
+pub(super) fn decode_image(sample: &Sample) -> Result<DynamicImage, Report> {
     if sample.topic.type_info == Nv12Image::type_info() {
         let image = <Nv12Image as Message>::Codec::deserialize(&sample.record.data)?;
-        Ok(ColorImage::from_rgba_premultiplied(
-            [image.width as usize, image.height as usize],
-            &image.to_rgba()?,
-        ))
+        let rgba = RgbaImage::from_raw(image.width, image.height, image.to_rgba()?)
+            .ok_or_eyre("invalid decoded RGBA buffer")?;
+        Ok(rgba.into())
     } else if sample.topic.type_info == RosImage::type_info() {
         let image = <RosImage as Message>::Codec::deserialize(&sample.record.data)?;
         if image.width == 0 || image.height == 0 {
             bail!("image has no pixels");
         }
         let rgb: RgbImage = image.try_into()?;
-        Ok(ColorImage::from_rgb(
-            [rgb.width() as usize, rgb.height() as usize],
-            rgb.as_raw(),
-        ))
+        if rgb.as_raw().len() != rgb.width() as usize * rgb.height() as usize * 3 {
+            bail!("unexpected trailing RGB data");
+        }
+        Ok(rgb.into())
     } else {
         bail!(
             "unsupported image source type {}",

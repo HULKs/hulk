@@ -1,17 +1,14 @@
 use super::{
     MapGizmos, Settings, ViewerData, convert_point, robot_to_display, transform_from_isometry,
 };
-use crate::panels::sample::SampleIdentity;
+use crate::panels::{image::decode_image, sample::SampleIdentity};
 use bevy::{
     asset::RenderAssetUsages,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
-use image::{DynamicImage, RgbImage};
 use linear_algebra::point;
 use projection::Pinhole;
-use ros_z::{Message, message::WireDecoder};
-use ros2::sensor_msgs::image::Image as RosImage;
 
 const CAMERA_VIEWPORT_DEPTH: f32 = 1.0;
 const FRUSTUM_COLOR: Color = Color::srgb(1.0, 0.85, 0.15);
@@ -20,7 +17,16 @@ const FRUSTUM_COLOR: Color = Color::srgb(1.0, 0.85, 0.15);
 pub(super) struct CameraImagePlane {
     sample: Option<SampleIdentity>,
     size: Option<[u32; 2]>,
-    valid: bool,
+    error: Option<String>,
+}
+
+pub(super) fn image_error(world: &mut World) -> Option<&str> {
+    world
+        .query::<&CameraImagePlane>()
+        .single(world)
+        .ok()?
+        .error
+        .as_deref()
 }
 
 pub(super) fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
@@ -46,13 +52,15 @@ pub(super) fn update_camera_image(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if !settings.camera || data.localization.is_none() || data.camera_geometry.is_none() {
-        return;
-    }
-    let Some(frame) = &data.camera_frame else {
+    let (mut plane, handle) = image_plane.into_inner();
+    let Some(frame) = data.camera_frame.as_ref().filter(|_| {
+        settings.camera && data.localization.is_some() && data.camera_geometry.is_some()
+    }) else {
+        if plane.error.is_some() {
+            *plane = default();
+        }
         return;
     };
-    let (mut plane, handle) = image_plane.into_inner();
     if plane.sample.as_ref().is_some_and(|old| old.matches(frame)) {
         return;
     }
@@ -62,36 +70,22 @@ pub(super) fn update_camera_image(
         return;
     };
 
-    let previous_size = plane.size.filter(|_| plane.valid);
-    *plane = CameraImagePlane {
-        sample: Some(frame.into()),
-        ..default()
-    };
-    let frame = match <RosImage as Message>::Codec::deserialize(&frame.record.data) {
+    plane.sample = Some(frame.into());
+    plane.error = None;
+    let image = match decode_image(frame) {
         Ok(image) => image,
         Err(error) => {
-            log::warn!(
-                "Failed to deserialize camera image on {} (record {}): {error}",
-                frame.topic.name,
-                frame.record.id
-            );
+            plane.size = None;
+            plane.error = Some(format!(
+                "Failed to decode camera image on {} (record {}): {error:#}",
+                frame.topic.name, frame.record.id
+            ));
             return;
         }
     };
-    let size = [frame.width, frame.height];
-    plane.size = Some(size);
-    if size.contains(&0) {
-        return;
-    }
-    let Ok(rgb) = RgbImage::try_from(frame) else {
-        return;
-    };
-    let image = Image::from_dynamic(
-        DynamicImage::ImageRgb8(rgb),
-        true,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    if previous_size == Some(size)
+    let size = [image.width(), image.height()];
+    let image = Image::from_dynamic(image, true, RenderAssetUsages::RENDER_WORLD);
+    if plane.size == Some(size)
         && let Some(texture) = &material.base_color_texture
     {
         images
@@ -101,7 +95,7 @@ pub(super) fn update_camera_image(
         // After a resize, rebind the material so it samples the new GPU texture.
         material.base_color_texture = Some(images.add(image));
     }
-    plane.valid = true;
+    plane.size = Some(size);
 }
 
 pub(super) fn update_camera_viewport(
@@ -127,11 +121,7 @@ pub(super) fn update_camera_viewport(
         return;
     };
     *transform = transform_from_isometry(robot * camera.extrinsic.inner.inverse());
-    *visibility = if plane.valid {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
+    *visibility = Visibility::Visible;
 
     let corners = camera_viewport_corners(size, camera.intrinsic);
     let key = (size, camera.intrinsic);

@@ -132,6 +132,10 @@ async fn gpu_camera_image_is_transparent_and_updates_after_resize() {
             app.world_mut().resource_mut::<ViewerData>().localization = Some(Isometry3::identity());
         }
         let pixel = render(app);
+        assert_eq!(
+            camera::image_error(app.world_mut()).is_some(),
+            color.is_none()
+        );
         let Some(color) = color else {
             assert_eq!(pixel, background, "malformed frame left a stale image");
             continue;

@@ -3,7 +3,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
 use color_eyre::Result;
 use coordinate_systems::{Field, Robot};
-use eframe::egui::Ui;
+use eframe::egui::{Ui, UiBuilder};
 use egui_bevy::BevyWidget;
 use egui_material_icons::icons::ICON_MAP;
 use kinematics::robot_kinematics::RobotKinematics;
@@ -374,7 +374,11 @@ impl Panel for Map3DPanel {
             .world_mut()
             .resource_mut::<Settings>()
             .set_if_neq(self.settings.clone());
-        ui.add(widget);
+        let response = ui.add(&mut *widget);
+        if let Some(error) = camera::image_error(widget.bevy_app.world_mut()) {
+            ui.new_child(UiBuilder::new().max_rect(response.rect))
+                .colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 }
 
