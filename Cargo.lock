@@ -10031,6 +10031,7 @@ dependencies = [
  "ball_filter",
  "behavior_node",
  "bevy",
+ "bytemuck",
  "camera_lookup",
  "chrono",
  "clap",

@@ -16,6 +16,7 @@ mod timeline;
 pub use audio::AudioPanel;
 pub use behavior_tree::BehaviorTreePanel;
 pub use image::ImagePanel;
+pub(crate) use image::register_field_renderer;
 pub use map::MapPanel;
 pub use map_3d::Map3DPanel;
 pub use parameter::ParameterPanel;

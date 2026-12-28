@@ -10,6 +10,7 @@ homepage.workspace = true
 ball_filter = { workspace = true }
 behavior_node = { workspace = true }
 bevy = { workspace = true, features = ["3d_bevy_render"] }
+bytemuck = { workspace = true, features = ["derive"] }
 camera_lookup.workspace = true
 chrono = { workspace = true }
 clap = { workspace = true }

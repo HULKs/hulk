@@ -1,5 +1,3 @@
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
-
 use coordinate_systems::Field;
 use linear_algebra::{Point2, point};
 use types::field_dimensions::{FieldDimensions, Half, Side};
@@ -13,27 +11,6 @@ pub(super) fn segments(d: &FieldDimensions) -> impl Iterator<Item = [Point2<Fiel
     std::iter::once(halfway)
         .chain(sidelines)
         .chain(HALVES.into_iter().flat_map(|half| half_segments(d, half)))
-}
-
-pub(super) fn arcs(
-    d: &FieldDimensions,
-) -> impl Iterator<Item = (Point2<Field>, f32, f32, f32)> + '_ {
-    let corner = |half, side, start| {
-        (
-            d.corner(half, side),
-            d.corner_arc_radius,
-            start,
-            start + FRAC_PI_2,
-        )
-    };
-    [
-        (d.center(), d.center_circle_diameter / 2.0, 0.0, TAU),
-        corner(Half::Own, Side::Left, -FRAC_PI_2),
-        corner(Half::Own, Side::Right, 0.0),
-        corner(Half::Opponent, Side::Left, PI),
-        corner(Half::Opponent, Side::Right, FRAC_PI_2),
-    ]
-    .into_iter()
 }
 
 fn half_segments(d: &FieldDimensions, half: Half) -> impl Iterator<Item = [Point2<Field>; 2]> + '_ {

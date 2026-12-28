@@ -36,6 +36,7 @@ use types::nv12_image::Nv12Image;
 mod image_overlay;
 mod inputs;
 mod overlays;
+pub(crate) use overlays::register_field_renderer;
 mod playback;
 use crate::panels::sample::SampleIdentity;
 use playback::{LiveClock, Replay};

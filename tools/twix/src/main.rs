@@ -114,12 +114,13 @@ impl TwixApp {
     ) -> Self {
         let namespace_editor = backend.namespace();
         let graph_repaint = ObservationRepaint::graph(&backend, creation_context.egui_ctx.clone());
-        if let Some(render_state) = &creation_context.wgpu_render_state
-            && supports_bevy(&render_state.device)
-        {
-            creation_context.egui_ctx.data_mut(|data| {
-                data.insert_temp(panel::render_state_id(), render_state.clone());
-            });
+        if let Some(render_state) = &creation_context.wgpu_render_state {
+            panels::register_field_renderer(render_state);
+            if supports_bevy(&render_state.device) {
+                creation_context.egui_ctx.data_mut(|data| {
+                    data.insert_temp(panel::render_state_id(), render_state.clone());
+                });
+            }
         }
 
         let layout = TwixLayout::load(

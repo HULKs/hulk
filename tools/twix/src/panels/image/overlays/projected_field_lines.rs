@@ -1,9 +1,13 @@
-use std::{f32::consts::TAU, sync::Arc};
+mod gpu;
+
+pub(crate) use gpu::register_field_renderer;
+
+use std::sync::Arc;
 
 use color_eyre::Report;
 use coordinate_systems::{Camera, Field, Pixel};
-use eframe::egui::{Color32, Stroke};
-use linear_algebra::{Isometry3, Point2, Point3, point};
+use eframe::egui::{Color32, Pos2, Stroke};
+use linear_algebra::{Isometry3, Point2, Point3};
 use projection::Pinhole;
 use ros_z::time::Time;
 use ros_z_debug::{
@@ -28,17 +32,15 @@ use crate::panels::{
 use twix_visualization::twix_painter::TwixPainter;
 
 const NEAR_Z: f32 = 1.0e-4;
-const FIELD_STROKE: Stroke = Stroke {
-    width: 2.0,
-    color: Color32::from_rgb(80, 220, 255),
-};
 const RESIDUAL_STROKE: Stroke = Stroke {
     width: 2.0,
     color: Color32::from_rgb(255, 80, 200),
 };
 
 #[derive(Default)]
-pub(in crate::panels::image) struct ProjectedFieldLinesOverlay;
+pub(in crate::panels::image) struct ProjectedFieldLinesOverlay {
+    renderer: gpu::FieldRenderer,
+}
 
 impl ImageOverlay for ProjectedFieldLinesOverlay {
     type Data = FieldSample;
@@ -102,11 +104,21 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
     }
 
     fn paint(&self, painter: &TwixPainter<Pixel>, sample: &FieldSample) {
-        sample.projection.draw(
-            painter,
-            sample.dimensions.as_ref(),
-            sample.associations.as_ref().map(|frame| &frame.value.inner),
-        );
+        let dimensions = sample
+            .dimensions
+            .as_ref()
+            .unwrap_or(&FieldDimensions::SPL_2025);
+        let target = painter.egui_painter();
+        let rect = target.clip_rect();
+        if rect.is_positive() {
+            let uniforms = sample.projection.uniforms(painter, dimensions);
+            target.add(self.renderer.callback(rect, uniforms));
+        }
+        if let Some(frame) = &sample.associations {
+            sample
+                .projection
+                .draw_residuals(painter, &frame.value.inner);
+        }
     }
 }
 
@@ -158,22 +170,14 @@ impl FieldProjection {
         }))
     }
 
-    fn draw(
-        &self,
-        painter: &TwixPainter<Pixel>,
-        dimensions: Option<&FieldDimensions>,
-        associations: Option<&VisualLocalizationFrame>,
-    ) {
-        self.draw_field(painter, dimensions.unwrap_or(&FieldDimensions::SPL_2025));
-        if let Some(frame) = associations {
-            for association in &frame.associations {
-                if !association.detection.inner.iter().all(|v| v.is_finite()) {
-                    continue;
-                }
-                if let Some(projected) = self.project(association.field_point) {
-                    painter.line_segment(association.detection, projected, RESIDUAL_STROKE);
-                    painter.circle_filled(projected, 3.5, RESIDUAL_STROKE.color);
-                }
+    fn draw_residuals(&self, painter: &TwixPainter<Pixel>, frame: &VisualLocalizationFrame) {
+        for association in &frame.associations {
+            if !association.detection.inner.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if let Some(projected) = self.project(association.field_point) {
+                painter.line_segment(association.detection, projected, RESIDUAL_STROKE);
+                painter.circle_filled(projected, 3.5, RESIDUAL_STROKE.color);
             }
         }
     }
@@ -215,41 +219,31 @@ impl FieldProjection {
         Some([self.project_camera(start)?, self.project_camera(end)?])
     }
 
-    fn draw_field(&self, painter: &TwixPainter<Pixel>, d: &FieldDimensions) {
-        for [start, end] in field_markings::segments(d) {
-            if let Some([a, b]) = self.segment(start, end) {
-                painter.line_segment(a, b, FIELD_STROKE);
-            }
-        }
-        for arc in field_markings::arcs(d) {
-            self.arc(painter, arc);
-        }
-    }
-
-    fn arc(
-        &self,
-        painter: &TwixPainter<Pixel>,
-        (center, radius, start, end): (Point2<Field>, f32, f32, f32),
-    ) {
-        if !radius.is_finite() || radius <= 0.0 {
-            return;
-        }
-        let count = ((end - start).abs() / TAU * 256.0).ceil().clamp(1.0, 256.0) as usize;
-        let at = |angle: f32| {
-            self.project(point![
-                center.x() + radius * angle.cos(),
-                center.y() + radius * angle.sin(),
-                0.0
-            ])
+    fn uniforms(&self, painter: &TwixPainter<Pixel>, d: &FieldDimensions) -> gpu::Uniforms {
+        let origin = painter.transform_pixel_to_world(Pos2::ZERO);
+        let mut data = gpu::Uniforms {
+            origin: [origin.x(), origin.y()],
+            scale: painter.scaling().recip(),
+            half_size: [d.length / 2.0, d.width / 2.0],
+            center_radius: d.center_circle_diameter / 2.0,
+            corner_radius: d.corner_arc_radius,
+            ..Default::default()
         };
-        let mut previous = at(start);
-        for index in 1..=count {
-            let next = at(start + (end - start) * index as f32 / count as f32);
-            if let (Some(a), Some(b)) = (previous, next) {
-                painter.line_segment(a, b, FIELD_STROKE);
+
+        // Field points have z = 0. A singular view leaves inverse depth zero, hiding arcs.
+        let projection = self.intrinsics.as_matrix() * self.field_to_camera.inner.to_homogeneous();
+        if let Some(inverse) = projection.remove_column(2).try_inverse() {
+            for (slot, column) in data.pixel_to_field.iter_mut().zip(inverse.column_iter()) {
+                slot[..3].copy_from_slice(column.as_slice());
             }
-            previous = next;
         }
+
+        let segments = field_markings::segments(d).filter_map(|[a, b]| self.segment(a, b));
+        for (index, [a, b]) in segments.enumerate() {
+            data.segments[index] = [a.x(), a.y(), b.x(), b.y()];
+            data.segment_count += 1;
+        }
+        data
     }
 }
 
@@ -262,7 +256,7 @@ mod tests {
     use crate::panels::image::image_overlay::ImageOverlays;
     use crate::panels::tests::{sample, tracking_estimate, tracking_status};
     use kinematics::robot_kinematics::RobotKinematics;
-    use linear_algebra::vector;
+    use linear_algebra::{point, vector};
     use ros_z_debug::{TargetIdentity, query::plan::Frame};
     use serde_json::json;
 
@@ -282,7 +276,7 @@ mod tests {
         output
             .shapes
             .iter()
-            .any(|shape| matches!(shape.shape, Shape::LineSegment { stroke, .. } if stroke.color == FIELD_STROKE.color))
+            .any(|shape| matches!(shape.shape, Shape::Callback(_)))
     }
 
     #[test]

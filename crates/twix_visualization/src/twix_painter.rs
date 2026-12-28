@@ -171,6 +171,10 @@ impl<World> TwixPainter<World> {
         self.pixel_rect
     }
 
+    pub fn egui_painter(&self) -> &Painter {
+        &self.painter
+    }
+
     pub fn arc(&self, arc: &Arc<World>, stroke: Stroke) {
         let Arc {
             circle: Circle { center, radius },
