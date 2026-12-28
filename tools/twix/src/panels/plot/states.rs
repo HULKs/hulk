@@ -16,6 +16,7 @@ const PALETTE: [Color32; 8] = [
     Color32::from_rgb(118, 183, 178),
     Color32::from_rgb(156, 117, 95),
 ];
+
 // Faint fills keep the plotted lines in the foreground.
 const FILL_OPACITY: f32 = 0.07;
 const BOUNDARY_OPACITY: f32 = 0.25;

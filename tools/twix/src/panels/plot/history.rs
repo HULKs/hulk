@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt::Display,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use ros_z::{
     dynamic::{DynamicPayload, DynamicValue, SelectedValue, ValuePath},
@@ -13,7 +18,7 @@ use crate::repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates};
 
 use super::status::format_topic_observation_status;
 
-type Records = Arc<[Arc<SampleRecord<DynamicPayload>>]>;
+type Records = Vec<Arc<SampleRecord<DynamicPayload>>>;
 
 /// One time-window observation per distinct topic in this panel. Field selections
 /// share its decoded history, including samples received between UI frames.
@@ -29,8 +34,8 @@ struct TopicHistory {
     observation: DynamicTopicObservation,
     _repaint: ObservationRepaint,
     updates: TopicObservationUpdateReceiver,
-    records: Records,
-    pending: Option<Records>,
+    records: Arc<Records>,
+    pending: Option<Arc<Records>>,
     dirty: bool,
 }
 
@@ -76,18 +81,25 @@ impl PlotHistory {
             while let Ok(Some(_)) = history.updates.try_recv() {
                 history.dirty = true;
             }
+            if !paused && let Some(records) = history.pending.take() {
+                history.records = records;
+            }
             if history.dirty {
-                history.pending = Some(retain_window(
-                    history.pending.as_ref().unwrap_or(&history.records),
+                let records = if paused {
+                    history
+                        .pending
+                        .get_or_insert_with(|| history.records.clone())
+                } else {
+                    &mut history.records
+                };
+                retain_window(
+                    Arc::make_mut(records),
                     history
                         .observation
                         .window(Time::zero(), Time::from_nanos(i64::MAX)),
                     self.duration,
-                ));
+                );
                 history.dirty = false;
-            }
-            if !paused && let Some(records) = history.pending.take() {
-                history.records = records;
             }
         }
     }
@@ -162,7 +174,7 @@ impl TopicHistory {
             observation,
             _repaint: repaint,
             updates,
-            records: Arc::from([]),
+            records: Arc::default(),
             pending: None,
             dirty: true,
         })
@@ -171,12 +183,8 @@ impl TopicHistory {
 
 /// Query snapshots can drop old rows before the plot's time window ends.
 /// Merge by publication identity, preserving existing allocations for conversions.
-fn retain_window(
-    previous: &Records,
-    incoming: Vec<Arc<SampleRecord<DynamicPayload>>>,
-    duration: Duration,
-) -> Records {
-    let mut records: Vec<_> = previous.iter().cloned().chain(incoming).collect();
+fn retain_window(records: &mut Records, incoming: Records, duration: Duration) {
+    records.extend(incoming);
     records.sort_by_key(|record| (record.source_time, record.publication_id));
     records.dedup_by_key(|record| (record.source_time, record.publication_id));
     if let Some(latest) = records.last() {
@@ -185,7 +193,6 @@ fn retain_window(
         let first = records.partition_point(|record| record.source_time < start);
         records.drain(..first.saturating_sub(1));
     }
-    records.into()
 }
 
 /// Projection of one retained snapshot into numeric segments or
@@ -194,7 +201,8 @@ fn retain_window(
 /// unavailable data.
 #[derive(Default)]
 pub(super) struct SeriesData {
-    records: Option<Records>,
+    // Arc::make_mut invalidates this cache key without cloning the history buffer.
+    records: Option<Weak<Records>>,
     path: String,
     pub segments: Vec<Vec<(Time, f64)>>,
     pub states: Vec<StateInterval>,
@@ -217,7 +225,7 @@ pub(super) struct StateInterval {
 
 enum SampleValue<'a> {
     Number(f64),
-    State { index: u32, name: &'a str },
+    State { index: u32, name: &'a dyn Display },
 }
 
 impl SeriesData {
@@ -227,17 +235,17 @@ impl SeriesData {
         self.shows_states
     }
 
-    fn refresh(&mut self, records: Option<&Records>, path: &str) {
+    fn refresh(&mut self, records: Option<&Arc<Records>>, path: &str) {
         if self.path == path
             && match (&self.records, records) {
-                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                (Some(old), Some(new)) => old.as_ptr() == Arc::as_ptr(new),
                 (None, None) => true,
                 _ => false,
             }
         {
             return;
         }
-        self.records = records.cloned();
+        self.records = records.map(Arc::downgrade);
         self.path = path.to_owned();
         self.segments.clear();
         self.states.clear();
@@ -289,7 +297,7 @@ impl SeriesData {
                         start: time,
                         end: None,
                         index,
-                        name: name.to_owned(),
+                        name: name.to_string(),
                     });
                 }
                 Err(error) => {
@@ -336,7 +344,7 @@ fn sample_value(selected: SelectedValue<'_>) -> Result<SampleValue<'_>, String> 
             DynamicValue::Bool(value) => {
                 return Ok(SampleValue::State {
                     index: u32::from(*value),
-                    name: if *value { "true" } else { "false" },
+                    name: value,
                 });
             }
             DynamicValue::Enum(value) => {
@@ -573,6 +581,7 @@ mod history_window_tests {
         })
         .await
         .unwrap();
+        let mut series = SeriesData::default();
         let mut frozen = None;
         for batch in 0..2020_u64 {
             for i in batch * 5 + 1..=batch * 5 + 5 {
@@ -611,6 +620,10 @@ mod history_window_tests {
             }
             if end == 5000 || end == 5100 || end == 10100 {
                 let records = &history.topics["signal"].as_ref().unwrap().records;
+                history.project("signal", "", &mut series);
+                assert_eq!(series.segments[0].last(), Some(&(stamp(end), end as f64)));
+                // Projecting must not force a copy of the buffer on the next refresh.
+                assert_eq!(Arc::strong_count(records), 1);
                 assert!(
                     records.iter().all(|record| {
                         let expected = (record.source_time.as_nanos() - 100_000_000_000) / step_nanos;
