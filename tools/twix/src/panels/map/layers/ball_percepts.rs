@@ -1,41 +1,40 @@
-use std::sync::Arc;
-
 use color_eyre::Result;
 use eframe::epaint::{Color32, Stroke};
 
 use coordinate_systems::Ground;
 use linear_algebra::Point2;
-use ros_z_debug::{SampleRecord, TopicObservation};
-use types::{ball_percept::BallPercept, field_dimensions::FieldDimensions};
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, topic},
+};
+use types::ball_percept::BallPercept;
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct BallPercepts {
-    ball_percepts: TopicObservation<Vec<BallPercept>>,
+    ball_percepts: Latest<Vec<BallPercept>>,
 }
 
-impl Layer<Ground> for BallPercepts {
+impl Layer for BallPercepts {
+    type Space = Ground;
+    type Dimensions = ();
     const NAME: &'static str = "Ball Percepts";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let ball_percepts = backend
-            .observer()
-            .observe_typed("ball_filter/ball_percepts")
-            .expect("failed to construct ball_percepts observer")
-            .spawn();
-
-        Self { ball_percepts }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            ball_percepts: query
+                .include(topic::<Vec<BallPercept>>("ball_filter/ball_percepts").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Ground>,
-        _field_dimensions: &FieldDimensions,
+        _field_dimensions: &(),
     ) -> Result<()> {
-        let latest_sample = self.ball_percepts.latest();
+        let latest_sample = frame.get(self.ball_percepts)?;
 
         let Some(SampleRecord {
             value: ball_percepts,

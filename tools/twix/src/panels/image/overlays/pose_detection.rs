@@ -3,10 +3,9 @@ use std::sync::Arc;
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{Align2, Color32, FontId, Stroke, Ui};
-use ros_z::time::Time;
 use ros_z_debug::{
     SampleRecord,
-    query::plan::{Sample, Selection, State},
+    query::{Frame, FrameQuery, Input, topic},
 };
 use twix_visualization::twix_painter::TwixPainter;
 use types::{
@@ -15,12 +14,8 @@ use types::{
     time_wrapper::TimeWrapper,
 };
 
-use super::super::{
-    image_overlay::ImageOverlay,
-    inputs::{OverlayInput, single, tracked},
-};
+use super::super::image_overlay::ImageOverlay;
 use super::{confidence_ui, prediction_colors};
-use crate::panels::sample::timed_input;
 
 const POSE_SKELETON_KEYPOINT_LINE_MAPPING: [(usize, usize); 16] = [
     (0, 1),
@@ -59,14 +54,18 @@ type Detections = TimeWrapper<Vec<Pose<YOLOObjectLabel>>>;
 
 impl ImageOverlay for PoseDetectionOverlay {
     type Data = Arc<SampleRecord<Detections>>;
+    type Inputs = Input<Option<Self::Data>>;
 
-    fn inputs() -> Result<Vec<OverlayInput>, Report> {
-        let poses = timed_input::<Detections>("detected_poses", Selection::Exact)?;
-        Ok(vec![tracked(poses)])
+    fn bind(query: &mut FrameQuery) -> Result<Self::Inputs, Report> {
+        Ok(query.prefer(
+            topic::<Detections>("detected_poses")
+                .timestamp(".time")?
+                .exact(),
+        ))
     }
 
-    fn decode(_time: Time, inputs: &[State<Vec<Sample>>]) -> Result<Option<Self::Data>, Report> {
-        single(&inputs[0])
+    fn decode(input: &Self::Inputs, frame: &Frame) -> Result<Option<Self::Data>, Report> {
+        Ok(frame.get(*input)?)
     }
 
     fn dropdown_ui(&mut self, ui: &mut Ui) {

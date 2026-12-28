@@ -1,7 +1,8 @@
 use crate::{
     graph::TopicCompletionQuery,
     panel::{Panel, PanelCreationContext, PanelUiContext},
-    repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates},
+    panels::{presentation::Presentation, sample::SampleIdentity},
+    repaint::ObservationContext,
 };
 use chrono::{DateTime, Utc};
 use color_eyre::{
@@ -13,20 +14,17 @@ use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Ui};
 use hulk_widgets::CompletionEdit;
 use image::{DynamicImage, RgbImage, RgbaImage};
 use image_overlay::ImageOverlays;
-use inputs::OverlayInput;
 use linear_algebra::{point, vector};
 use ros_z::{Message, message::WireDecoder, time::Time};
 use ros_z_debug::{
     TargetIdentity, TopicReference,
     query::{
-        Connection, Cursor, CursorHandle, CursorPosition, TimeEncoding, TimeProjection,
-        TypedPlanObservation,
-        plan::{self, Frame, Sample, Selection, Source, State, TopicSource},
+        Cursor, TimeEncoding, TimeProjection, frame,
+        plan::{Sample, Source, TopicSource},
     },
 };
 use ros2::sensor_msgs::image::Image as RosImage;
 use serde_json::{Value, json};
-use std::{num::NonZeroUsize, time::Instant};
 use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
@@ -34,12 +32,9 @@ use twix_visualization::{
 use types::nv12_image::Nv12Image;
 
 mod image_overlay;
-mod inputs;
 mod overlays;
+
 pub(crate) use overlays::register_field_renderer;
-mod playback;
-use crate::panels::sample::SampleIdentity;
-use playback::{LiveClock, Replay};
 
 pub const DEFAULT_IMAGE_TOPIC: &str = "inputs/left_image";
 
@@ -49,29 +44,6 @@ pub struct ImagePanel {
     observation: Result<Option<ObservedImage>, String>,
     overlays: ImageOverlays,
     zoom_and_pan: ZoomAndPanTransform,
-}
-
-#[derive(PartialEq, Eq)]
-struct Binding {
-    target: TargetIdentity,
-    topic: String,
-    generation: u64,
-    nv12: bool,
-}
-
-impl Binding {
-    fn resolve(context: &impl ObservationContext, topic: &str) -> Result<Self, Report> {
-        let backend = context.backend();
-        let target = TargetIdentity::new(backend.namespace())?;
-        let topic = TopicReference::new(topic)?.resolve(&target)?;
-        let nv12 = is_nv12(context, &topic);
-        Ok(Self {
-            target,
-            topic,
-            nv12,
-            generation: backend.presentation_identity().0,
-        })
-    }
 }
 
 pub(super) fn is_nv12(context: &impl ObservationContext, resolved_topic: &str) -> bool {
@@ -94,240 +66,90 @@ pub(super) fn image_source(topic: &str, nv12: bool) -> Result<Source, Report> {
 }
 
 struct ObservedImage {
-    observation: TypedPlanObservation<Option<Frame>>,
-    cursor: CursorHandle,
-    playback: Playback,
-    binding: Binding,
-    _repaint: ObservationRepaint,
+    presentation: Presentation,
+    topic: String,
+    nv12: bool,
     render_cache: RenderedImageCache,
-}
-
-enum Playback {
-    Live(LiveImage),
-    Replay(Replay),
-}
-
-struct LiveImage {
-    latest: TypedPlanObservation<Option<Time>>,
-    watermark: Option<TypedPlanObservation<Option<Time>>>,
-    next: TypedPlanObservation<Vec<Frame>>,
-    clock: LiveClock,
-}
-
-impl LiveImage {
-    fn new(
-        connection: &Connection,
-        cursor: &CursorHandle,
-        images: &Source,
-        inputs: &[OverlayInput],
-    ) -> Result<Self, Report> {
-        let times: Vec<_> = inputs
-            .iter()
-            .filter(|input| input.tracked)
-            .map(|input| input.spec.source.latest(plan::cursor()).effective_time())
-            .collect();
-        let watermark = if times.is_empty() {
-            None
-        } else {
-            Some(
-                plan::available(times)
-                    .min()
-                    .observe(connection.backend.clone(), connection.cursor.clone())?,
-            )
-        };
-        Ok(Self {
-            watermark,
-            latest: images
-                .latest(plan::cursor())
-                .effective_time()
-                .observe(connection.backend.clone(), connection.cursor.clone())?,
-            next: images
-                .select(
-                    Selection::After {
-                        count: NonZeroUsize::MIN,
-                    },
-                    plan::cursor(),
-                )
-                .attach(inputs.iter().map(|input| input.spec.clone()))
-                .observe(connection.backend.clone(), cursor.clone())?,
-            clock: LiveClock::default(),
-        })
-    }
-
-    fn watermark(&self) -> Option<Time> {
-        match self.watermark.as_ref()?.snapshot().state {
-            State::Ready(time) => time,
-            _ => None,
-        }
-    }
-
-    fn select(
-        &mut self,
-        now: Instant,
-        cursor: &CursorHandle,
-        observation: &TypedPlanObservation<Option<Frame>>,
-    ) -> State<Option<Frame>> {
-        let latest = match self.latest.snapshot().state {
-            State::Ready(Some(time)) => time,
-            State::Ready(None) => {
-                self.clock = LiveClock::default();
-                return State::Ready(None);
-            }
-            State::Failed(error) => return State::Failed(error),
-            State::Pending => return State::Pending,
-        };
-        let watermark = self.watermark();
-        let time = self.clock.advance(now, latest, watermark);
-        cursor.advance(time);
-        let floor = latest.saturating_sub(playback::MAX_LAG);
-        match observation.snapshot().state {
-            State::Ready(None) => {}
-            State::Ready(Some(frame)) if frame.primary.record.time < floor => {}
-            state => return state,
-        }
-        // No frame in [floor, cursor]: the next frame is the earliest within budget.
-        match self.next.snapshot().state {
-            State::Ready(mut frames) => {
-                let next = frames.pop().filter(|f| f.primary.record.time <= latest);
-                if let Some(frame) = &next {
-                    self.clock.skip_to(now, frame.primary.record.time);
-                }
-                State::Ready(next)
-            }
-            State::Pending => State::Pending,
-            State::Failed(error) => State::Failed(error),
-        }
-    }
-}
-
-impl ObservedImage {
-    fn select(
-        &mut self,
-        position: CursorPosition,
-        now: Instant,
-        context: &Context,
-    ) -> State<Option<Frame>> {
-        let cursor = &self.cursor;
-        match &mut self.playback {
-            Playback::Live(live) => live.select(now, cursor, &self.observation),
-            Playback::Replay(replay) => {
-                replay.select(cursor, position, now, &self.render_cache, context, || {
-                    let snapshot = self.observation.snapshot();
-                    // A catch-up advance preserves the revision while the old request finishes.
-                    if let Cursor::At(time) = cursor.position().cursor
-                        && matches!(snapshot.state, State::Ready(_))
-                        && !snapshot.raw.evaluation.valid_for.contains(time)
-                    {
-                        return State::Pending;
-                    }
-                    snapshot.state
-                })
-            }
-        }
-    }
+    diagnostics: Vec<String>,
 }
 
 impl ImagePanel {
     fn observe(
         &mut self,
         context: &impl ObservationContext,
-        position: CursorPosition,
         overlays_changed: bool,
     ) -> Result<(), Report> {
         let topic = self.topic_editor.trim();
         if topic.is_empty() {
-            self.overlays.update(None);
+            self.overlays.bind(None);
             self.observation = Ok(None);
             return Ok(());
         }
-        let binding = Binding::resolve(context, topic)?;
+        let target = TargetIdentity::new(context.backend().namespace())?;
+        let topic = TopicReference::new(topic)?.resolve(&target)?;
+        let nv12 = is_nv12(context, &topic);
         let previous = self
             .observation
             .as_mut()
             .ok()
             .and_then(Option::as_mut)
-            .filter(|old| old.binding == binding);
-        if !overlays_changed
-            && let Some(old) = &previous
-            && matches!(old.playback, Playback::Live(_)) == (position.cursor == Cursor::Live)
-        {
+            .filter(|old| {
+                old.topic == topic && old.nv12 == nv12 && old.presentation.is_bound(context)
+            });
+        if previous.is_some() && !overlays_changed {
             return Ok(());
         }
-        let supported =
-            binding.topic == TopicReference::new(DEFAULT_IMAGE_TOPIC)?.resolve(&binding.target)?;
-        let images = image_source(&binding.topic, binding.nv12)?;
-        let connection = context.backend().query_connection();
-        let _runtime = context.backend().runtime_handle().enter();
-        let inputs = self.overlays.inputs(supported.then_some(&binding.target));
-        let cursor = CursorHandle::new(position.cursor);
-        let mut playback = match position.cursor {
-            Cursor::Live => Playback::Live(LiveImage::new(&connection, &cursor, &images, &inputs)?),
-            Cursor::At(_) => Playback::Replay(Replay::default()),
-        };
-        let observation = images
-            .latest(plan::cursor())
-            .attach(inputs.into_iter().map(|input| input.spec))
-            .observe(connection.backend, cursor.clone())?;
-        let repaint = match &playback {
-            // Live ticks every 20 ms, so paced playback continues after input stops.
-            Playback::Live(live) => live.latest.raw(),
-            Playback::Replay(_) => observation.raw(),
-        }
-        .repaint_on_updates(context);
-        // Keep shared Live feeds leased until their replacement is observing them.
-        let render_cache = if let Some(old) = previous {
-            if let (Playback::Live(new), Playback::Live(old)) = (&mut playback, &mut old.playback) {
-                new.clock = std::mem::take(&mut old.clock);
-            }
-            std::mem::take(&mut old.render_cache)
-        } else {
+
+        let mut query = frame(image_source(&topic, nv12)?);
+        let supported = topic == TopicReference::new(DEFAULT_IMAGE_TOPIC)?.resolve(&target)?;
+        if previous.is_none() {
             self.overlays.update(None);
-            RenderedImageCache::default()
-        };
+        }
+        self.overlays.bind(supported.then_some(&mut query));
+        let presentation = Presentation::new(context, query)?;
+        let render_cache = previous
+            .map(|old| std::mem::take(&mut old.render_cache))
+            .unwrap_or_default();
         self.observation = Ok(Some(ObservedImage {
-            observation,
-            cursor,
-            playback,
-            binding,
-            _repaint: repaint,
+            presentation,
+            topic,
+            nv12,
             render_cache,
+            diagnostics: vec![],
         }));
         Ok(())
     }
 
-    fn refresh(&mut self, context: &impl ObservationContext, now: Instant, overlays_changed: bool) {
-        let position = context.backend().query_connection().cursor.position();
-        if let Err(error) = self.observe(context, position, overlays_changed) {
+    fn refresh(&mut self, context: &impl ObservationContext, overlays_changed: bool) {
+        if let Err(error) = self.observe(context, overlays_changed) {
             self.observation = Err(format!("{error:#}"));
-            self.overlays.update(None);
+            self.overlays.bind(None);
             return;
         }
         let Ok(Some(observed)) = &mut self.observation else {
             return;
         };
-        let context = context.egui_context();
-        let state = observed.select(position, now, &context);
         let cache = &mut observed.render_cache;
-        match state {
-            State::Ready(Some(frame)) => {
-                if position.cursor == Cursor::Live
-                    && cache
-                        .displayed
-                        .as_ref()
-                        .is_some_and(|old| frame.primary.record.time < old.sample.time())
-                {
-                    return;
-                }
-                if cache.refresh(&context, &frame.primary) {
-                    self.overlays.update(Some(&frame));
+        match observed.presentation.update(context) {
+            Ok(Some(frame)) => {
+                observed.diagnostics = frame.diagnostics().to_vec();
+                if let Some(sample) = frame.primary() {
+                    let cursor = context
+                        .backend()
+                        .query_connection()
+                        .cursor
+                        .position()
+                        .cursor;
+                    if cache.refresh(&context.egui_context(), sample, cursor) {
+                        self.overlays.update(Some(&frame));
+                    }
+                } else {
+                    *cache = RenderedImageCache::default();
+                    self.overlays.update(None);
                 }
             }
-            State::Ready(None) => {
-                *cache = RenderedImageCache::default();
-                self.overlays.update(None);
-            }
-            State::Failed(error) => cache.error = Some(ImageError::Query(error)),
-            State::Pending => {}
+            Err(error) => cache.error = Some(ImageError::Query(format!("{error:#}"))),
+            Ok(None) => {}
         }
     }
 }
@@ -355,7 +177,7 @@ impl Panel for ImagePanel {
                 .and_then(|value| serde_json::from_value::<ZoomAndPanTransform>(value.clone()).ok())
                 .unwrap_or_default(),
         };
-        panel.refresh(&context, Instant::now(), false);
+        panel.refresh(&context, false);
         panel
     }
 
@@ -383,7 +205,7 @@ impl Panel for ImagePanel {
                 .request_focus(std::mem::take(&mut self.focus_topic_requested)),
             );
             let overlays_changed = self.overlays.ui(ui);
-            self.refresh(&context, Instant::now(), overlays_changed);
+            self.refresh(&context, overlays_changed);
             if let Ok(Some(observed)) = &self.observation
                 && let Some(DisplayedImage { sample, .. }) = &observed.render_cache.displayed
             {
@@ -410,7 +232,10 @@ impl Panel for ImagePanel {
         if let Some(error) = &observed.render_cache.error {
             ui.colored_label(ui.visuals().error_fg_color, error.message());
         }
-        let Some(DisplayedImage { texture, sample }) = &observed.render_cache.displayed else {
+        for diagnostic in &observed.diagnostics {
+            ui.colored_label(ui.visuals().error_fg_color, diagnostic);
+        }
+        let Some(DisplayedImage { texture, .. }) = &observed.render_cache.displayed else {
             ui.label("Waiting for first sample.");
             return;
         };
@@ -433,8 +258,7 @@ impl Panel for ImagePanel {
             painter.transform_world_to_pixel(point![0.0, 0.0]),
             painter.transform_world_to_pixel(point![width as f32, height as f32]),
         );
-        self.overlays
-            .paint(&painter.with_clip_rect(image_rect), sample.time());
+        self.overlays.paint(&painter.with_clip_rect(image_rect));
         if let Some(position) = response.hover_pos() {
             let pixel = painter.transform_pixel_to_world(position);
             response.on_hover_text_at_pointer(format!("x: {:.1}, y: {:.1}", pixel.x(), pixel.y()));
@@ -523,7 +347,16 @@ impl RenderedImageCache {
             .is_some_and(|old| old.sample.matches(sample))
     }
 
-    fn refresh(&mut self, context: &Context, sample: &Sample) -> bool {
+    fn refresh(&mut self, context: &Context, sample: &Sample, cursor: Cursor) -> bool {
+        // An overlay rebuild starts a new presentation with no previous exposure.
+        if cursor == Cursor::Live
+            && self
+                .displayed
+                .as_ref()
+                .is_some_and(|old| sample.record.time < old.sample.time())
+        {
+            return false;
+        }
         if self.is_displayed(sample) {
             self.error = None;
             return true;
@@ -575,14 +408,15 @@ fn format_image_time(time: Time) -> String {
 mod tests {
     use super::*;
     use crate::backend::RobotBackend;
-    pub(super) use crate::panels::tests::raw_sample;
+    use crate::panels::tests::raw_sample;
     use eframe::egui::Color32;
     use ros_z::pubsub::Publisher;
+    use ros_z_debug::query::topic;
     use std::{sync::Arc, time::Duration};
     use tokio::runtime::Handle;
     use types::object_detection::{Object, RobocupObjectLabel};
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
     async fn wait_until(mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(TIMEOUT, async {
@@ -594,11 +428,11 @@ mod tests {
         .unwrap();
     }
 
-    fn observed(panel: &ImagePanel) -> &ObservedImage {
-        panel.observation.as_ref().unwrap().as_ref().unwrap()
+    fn observed_mut(panel: &mut ImagePanel) -> &mut ObservedImage {
+        panel.observation.as_mut().unwrap().as_mut().unwrap()
     }
 
-    async fn image_context(
+    pub(super) async fn image_context(
         value: Option<&Value>,
     ) -> (PanelCreationContext<'_>, Publisher<Nv12Image>) {
         let namespace = format!("/plan_image_{}", uuid::Uuid::new_v4().simple());
@@ -635,7 +469,7 @@ mod tests {
         (context, images)
     }
 
-    fn black_image(frame_identifier: u32) -> Nv12Image {
+    pub(super) fn black_image(frame_identifier: u32) -> Nv12Image {
         Nv12Image {
             width: 2,
             height: 2,
@@ -647,7 +481,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nv12_image_uses_publication_source_time() {
         let (context, images) = image_context(None).await;
-        let panel = ImagePanel::new(context.clone());
+        let mut panel = ImagePanel::new(context.clone());
         assert!(images.wait_for_subscribers(1, TIMEOUT).await);
         let capture_time = Time::from_nanos(10);
         images
@@ -655,12 +489,15 @@ mod tests {
             .await
             .unwrap();
         wait_until(|| {
-            let State::Ready(Some(frame)) = observed(&panel).observation.snapshot().state else {
+            let Ok(Some(frame)) = observed_mut(&mut panel).presentation.update(&context) else {
                 return false;
             };
-            assert_eq!(frame.primary.record.time, capture_time);
+            let Some(sample) = frame.primary() else {
+                return false;
+            };
+            assert_eq!(sample.record.time, capture_time);
             assert_eq!(
-                decode_color_image(&frame.primary).unwrap().pixels,
+                decode_color_image(sample).unwrap().pixels,
                 [Color32::BLACK; 4]
             );
             true
@@ -686,7 +523,7 @@ mod tests {
         let good = sample(1, 1);
         assert!(!cache.is_displayed(&good));
         let payload = Arc::downgrade(&good.record.data);
-        assert!(cache.refresh(&context, &good));
+        assert!(cache.refresh(&context, &good, Cursor::Live));
         assert!(cache.is_displayed(&good));
         drop(good);
         assert!(
@@ -694,11 +531,14 @@ mod tests {
             "texture cache must retain identity, not the wire payload"
         );
         let texture = cache.displayed.as_ref().unwrap().texture.id();
-        assert!(cache.refresh(&context, &sample(1, 1)));
+        assert!(cache.refresh(&context, &sample(1, 1), Cursor::Live));
         assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
+        let mut republished = sample(1, 1);
+        Arc::make_mut(&mut republished.record).publication = Some(([2; 16], 1));
+        assert!(!cache.is_displayed(&republished));
         let bad = sample(2, 0);
         let payload = Arc::downgrade(&bad.record.data);
-        assert!(!cache.refresh(&context, &bad));
+        assert!(!cache.refresh(&context, &bad, Cursor::Live));
         assert!(cache.failed(&bad));
         drop(bad);
         assert!(
@@ -707,22 +547,17 @@ mod tests {
         );
         assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
         assert!(cache.error.is_some());
-        assert!(cache.refresh(&context, &sample(1, 1)));
+        assert!(cache.refresh(&context, &sample(1, 1), Cursor::Live));
         assert!(cache.error.is_none());
-        assert!(cache.refresh(&context, &sample(3, 1)));
+        assert!(cache.refresh(&context, &sample(3, 1), Cursor::Live));
+        assert!(!cache.refresh(&context, &sample(1, 1), Cursor::Live));
         assert!(cache.is_displayed(&sample(3, 1)));
+        assert!(cache.refresh(&context, &sample(1, 1), Cursor::At(Time::from_nanos(1))));
         assert_eq!(cache.displayed.as_ref().unwrap().texture.id(), texture);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_plays_intermediate_images_and_seeks_directly() {
-        fn live(panel: &ImagePanel) -> &LiveImage {
-            let Playback::Live(live) = &observed(panel).playback else {
-                panic!("expected Live playback")
-            };
-            live
-        }
-
+    async fn live_prefers_matching_detections_and_replay_seeks_directly() {
         let saved =
             json!({"overlays":{"object_detection":{"active":true},"horizon":{"active":true}}});
         let (context, images) = image_context(Some(&saved)).await;
@@ -737,46 +572,62 @@ mod tests {
         let mut panel = ImagePanel::new(context.clone());
         assert!(images.wait_for_subscribers(1, TIMEOUT).await);
         assert!(objects.wait_for_subscribers(1, TIMEOUT).await);
-        let first = Time::from_nanos(1_000_000_000);
-        let skipped = first.saturating_add(Duration::from_millis(10));
-        let matched = skipped.saturating_add(Duration::from_millis(10));
+        let mut detections = topic::<Vec<Object<RobocupObjectLabel>>>("detected_objects")
+            .latest()
+            .observe(&context.backend.query_connection(), &namespace)
+            .unwrap();
+        let matched = context.backend.node().clock().now();
+        let first = matched.saturating_sub(Duration::from_millis(20));
         let last = first.saturating_add(Duration::from_millis(100));
-        let now = Instant::now();
-        let before_history = first.saturating_sub(Duration::from_millis(10));
-        objects.publish(before_history, &Vec::new()).await.unwrap();
-        wait_until(|| live(&panel).watermark() == Some(before_history)).await;
-        for (id, time) in [first, skipped, matched, last].into_iter().enumerate() {
+        let detection = Object::from([0.0, 0.0, 2.0, 2.0, 0.95, 0.0]);
+        objects.publish(matched, &vec![detection]).await.unwrap();
+        wait_until(|| detections.snapshot().unwrap().is_some()).await;
+        for (id, time) in [first, matched, last].into_iter().enumerate() {
             images.publish(time, &black_image(id as u32)).await.unwrap();
         }
-        let step = |panel: &mut ImagePanel, ms, expected| {
-            panel.refresh(&context, now + Duration::from_millis(ms), false);
-            assert_eq!(
-                observed(panel)
-                    .render_cache
-                    .displayed
-                    .as_ref()
-                    .unwrap()
-                    .sample
-                    .time(),
-                expected
-            );
+        let displayed = |panel: &mut ImagePanel, time| {
+            panel.refresh(&context, false);
+            observed_mut(panel)
+                .render_cache
+                .displayed
+                .as_ref()
+                .is_some_and(|image| image.sample.time() == time)
         };
-        wait_until(|| live(&panel).latest.snapshot().state == State::Ready(Some(last))).await;
-        step(&mut panel, 0, first);
-        objects.publish(matched, &Vec::new()).await.unwrap();
-        wait_until(|| live(&panel).watermark() == Some(matched)).await;
-        step(&mut panel, 10, skipped);
-        step(&mut panel, 20, matched);
-
-        // The floor is 50 ms: choose 100 ms, not the stale 20 ms or newest 250 ms.
-        let newest = first.saturating_add(Duration::from_millis(250));
-        images.publish(newest, &black_image(4)).await.unwrap();
-        wait_until(|| live(&panel).latest.snapshot().state == State::Ready(Some(newest))).await;
-        step(&mut panel, 25, last);
-        step(&mut panel, 225, newest);
+        let draws_detection = |panel: &ImagePanel| {
+            let output = Context::default().run_ui(Default::default(), |ui| {
+                let (_, painter) = TwixPainter::allocate(
+                    ui,
+                    vector![2.0, 2.0],
+                    point![0.0, 0.0],
+                    Orientation::LeftHanded,
+                );
+                panel.overlays.paint(&painter);
+            });
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(s.shape, eframe::egui::Shape::Text(_)))
+        };
+        wait_until(|| displayed(&mut panel, matched) && draws_detection(&panel)).await;
+        let texture = |panel: &mut ImagePanel| {
+            observed_mut(panel)
+                .render_cache
+                .displayed
+                .as_ref()
+                .map(|image| image.texture.id())
+        };
+        let original = texture(&mut panel);
+        panel.observe(&context, true).unwrap();
+        assert_eq!(texture(&mut panel), original);
+        assert!(draws_detection(&panel));
 
         let cursor = context.backend.query_connection().cursor;
-        cursor.set(Cursor::At(skipped));
-        step(&mut panel, 230, skipped);
+        for time in [first, last] {
+            cursor.set(Cursor::At(time));
+            panel.observe(&context, false).unwrap();
+            assert!(texture(&mut panel).is_none());
+            assert!(!draws_detection(&panel));
+            wait_until(|| displayed(&mut panel, time)).await;
+        }
     }
 }

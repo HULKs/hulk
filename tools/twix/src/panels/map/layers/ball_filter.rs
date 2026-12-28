@@ -1,43 +1,37 @@
-use std::sync::Arc;
-
 use color_eyre::Result;
 use eframe::epaint::{Color32, Stroke};
 
 use ball_filter::{BallFilter as BallFiltering, BallMode};
 use coordinate_systems::Ground;
 use linear_algebra::{Point, vector};
-use ros_z_debug::TopicObservation;
-use types::field_dimensions::FieldDimensions;
+use ros_z_debug::query::{Frame, FrameQuery, topic};
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct BallFilter {
-    filter: TopicObservation<BallFiltering>,
+    filter: Latest<BallFiltering>,
 }
 
-impl Layer<Ground> for BallFilter {
+impl Layer for BallFilter {
+    type Space = Ground;
+    type Dimensions = ();
     const NAME: &'static str = "Ball Filter";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let filter = backend
-            .observer()
-            .observe_typed("ball_filter/ball_filter_state")
-            .expect("failed to construct ball filter state observer")
-            .spawn();
-
-        Self { filter }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            filter: query.include(topic::<BallFiltering>("ball_filter/ball_filter_state").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Ground>,
-        _field_dimensions: &FieldDimensions,
+        _field_dimensions: &(),
     ) -> Result<()> {
         if let Some(ros_z_debug::SampleRecord { value: filter, .. }) =
-            self.filter.latest().as_deref()
+            frame.get(self.filter)?.as_deref()
         {
             for hypothesis in &filter.hypotheses {
                 let stroke = Stroke::new(0.01_f32, Color32::BLACK);

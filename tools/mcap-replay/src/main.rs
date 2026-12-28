@@ -326,7 +326,7 @@ fn dispatch_request(
         .payload()
         .filter(|payload| payload.len() <= 64 * 1024)
         .ok_or_eyre("missing or oversized request")?;
-    let request: Request = serde_json::from_slice(&payload.to_bytes())?;
+    let request = Request::decode(&payload.to_bytes())?;
     let (reply, responses) = mpsc::channel(2);
     match request {
         // Catalog requests must not wait for long-running index builds.

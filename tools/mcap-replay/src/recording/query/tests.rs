@@ -4,8 +4,8 @@ use mcap::{Channel, WriteOptions};
 use ros_z::{Message, context::ContextBuilder, message::WireEncoder, node::Node, time::Time};
 use ros_z_debug::query::{
     plan::{
-        self, Evaluation, Frame, InputSpec, QueryPlan, Sample, Selection, Source, State,
-        TopicSource, Value,
+        self, Evaluation, Frame, InputSpec, QueryPlan, Requirement, Sample, Selection, Source,
+        State, TopicSource, Value,
     },
     remote::{Request, Response, encode, query_key},
     *,
@@ -175,16 +175,16 @@ fn projected(topic: &str) -> TopicSource {
     )
 }
 
-fn image_plan(selection: Selection, matching: Selection) -> QueryPlan {
+fn image_plan(role: Requirement, selection: Selection) -> QueryPlan {
     let input = InputSpec {
         source: projected("detections").into(),
-        selection: matching,
+        selection,
     };
-    Source::from(projected("images"))
-        .select(selection, plan::cursor())
-        .requiring([input.clone()])
-        .attach([input])
-        .plan()
+    plan::frame(
+        vec![projected("images").into()],
+        vec![(role, input)],
+        Duration::from_secs(1),
+    )
 }
 
 /// Collect the actual progressive plan path; never prebuild indexes in tests.
@@ -206,13 +206,6 @@ fn frames(result: &Evaluation) -> &[Frame] {
         panic!("expected frames: {result:?}")
     };
     frames
-}
-
-fn records(result: &Evaluation) -> &[Sample] {
-    let State::Ready(Value::Records(records)) = &result.state else {
-        panic!("expected records: {result:?}")
-    };
-    records
 }
 
 fn input(frame: &Frame, index: usize) -> &[Sample] {
@@ -252,7 +245,7 @@ fn publication_ids_are_scoped_to_recording_instances_and_stable_across_queries()
     let file = fixture(true);
     let mut first = open(file.path());
     let mut second = open(file.path());
-    let plan = image_plan(Selection::latest(), Selection::Exact);
+    let plan = image_plan(Requirement::Require, Selection::Exact);
     let query = |recording: &mut QueryRecording, time| {
         let result = finish(recording, &plan, Time::from_nanos(time));
         let Response::PlanData(result) =
@@ -306,7 +299,7 @@ fn progressive_indexes_preserve_file_order_ties_and_reuse_loaded_chunks() {
             ],
         );
         let mut recording = open(file.path());
-        let plan = image_plan(Selection::latest(), Selection::Exact);
+        let plan = image_plan(Requirement::Require, Selection::Exact);
         let result = finish(&mut recording, &plan, Time::from_nanos(20));
         let frame = &frames(&result)[0];
         assert_eq!(frame.primary.record.source_time, Time::from_nanos(225));
@@ -337,23 +330,19 @@ fn index_budget_evicts_lru_and_pins_active_plan_sources() {
     let raw = TopicSource::new("/replay/images", TimeProjection::SourceTime);
     let images = projected("images");
     let detections = projected("detections");
-    let query = |source: TopicSource| Source::from(source).latest(plan::cursor()).plan();
+    let query = |source: TopicSource| plan::frame(vec![source.into()], vec![], Duration::ZERO);
     let time = Time::from_nanos(1000);
     for optional in [false, true] {
         let mut recording = open(file.path()).with_index_budget(64).unwrap();
         finish(&mut recording, &query(detections.clone()), time);
         let primary = if optional {
-            Source::from(images.clone())
-                .latest(plan::cursor())
-                .attach([InputSpec {
-                    source: detections.clone().into(),
-                    selection: Selection::Exact,
-                }])
-                .plan()
+            image_plan(Requirement::Include, Selection::Exact)
         } else {
-            Source::first_present([images.clone(), detections.clone()])
-                .latest(plan::cursor())
-                .plan()
+            plan::frame(
+                vec![Source::first_present([images.clone(), detections.clone()])],
+                vec![],
+                Duration::ZERO,
+            )
         };
         let result = finish(&mut recording, &primary, time);
         assert!(matches!(result.state, State::Ready(_)));
@@ -374,18 +363,18 @@ fn index_budget_evicts_lru_and_pins_active_plan_sources() {
     assert!(recording.has_index(&detections));
     assert!(recording.index_stats().1 <= 96);
     let mut recording = open(file.path()).with_index_budget(64).unwrap();
-    finish(&mut recording, &query(images.clone()), time);
+    finish(&mut recording, &query(detections.clone()), time);
     let result = finish(
         &mut recording,
-        &image_plan(Selection::latest(), Selection::Exact),
+        &image_plan(Requirement::Require, Selection::Exact),
         time,
     );
     assert!(matches!(result.state,State::Failed(error) if error.contains("--index-cache-mib")));
-    assert!(recording.has_index(&images));
-    assert!(!recording.has_index(&detections));
-    assert_eq!(recording.index_stats(), (1, 48));
+    assert!(recording.has_index(&detections));
+    assert!(!recording.has_index(&images));
+    assert_eq!(recording.index_stats(), (1, 32));
     assert_eq!(
-        records(&finish(&mut recording, &query(images.clone()), time)).len(),
+        frames(&finish(&mut recording, &query(images.clone()), time)).len(),
         1
     );
     let mut recording = recording.with_index_budget(80).unwrap();
@@ -393,11 +382,14 @@ fn index_budget_evicts_lru_and_pins_active_plan_sources() {
         source: detections.into(),
         selection: Selection::Exact,
     };
-    let plan = Source::from(images)
-        .select(Selection::latest(), plan::cursor())
-        .requiring([spec.clone()])
-        .attach([spec.clone(), spec])
-        .plan();
+    let plan = plan::frame(
+        vec![images.into()],
+        vec![
+            (Requirement::Require, spec.clone()),
+            (Requirement::Include, spec),
+        ],
+        Duration::ZERO,
+    );
     assert_eq!(
         frames(&finish(&mut recording, &plan, time))[0].inputs.len(),
         2
@@ -426,10 +418,10 @@ fn parallel_indexes_match_serial_across_chunks_duplicates_and_rejected_times() {
         let mut serial = open(file.path()).with_index_workers(1);
         let mut parallel = open(file.path()).with_index_workers(4);
         let plan = image_plan(
+            Requirement::Require,
             Selection::AtOrBefore {
                 count: NonZeroUsize::new(3).unwrap(),
             },
-            Selection::Exact,
         );
         for time in (0..35).chain((0..35).rev()) {
             let expected = finish(&mut serial, &plan, Time::from_nanos(time));
@@ -479,7 +471,7 @@ fn worker_failure_discards_builders_without_cancelling_the_recording() {
     .unwrap();
     let result = finish(
         &mut recording,
-        &image_plan(Selection::latest(), Selection::Exact),
+        &plan::frame(vec![projected("images").into()], vec![], Duration::ZERO),
         Time::from_nanos(1000),
     );
     let State::Failed(error) = result.state else {
@@ -488,14 +480,14 @@ fn worker_failure_discards_builders_without_cancelling_the_recording() {
     assert!(!error.contains("cancelled"), "originating error: {error}");
     assert!(!cancel.is_cancelled());
     assert_eq!(recording.index_stats(), (0, 0));
-    let plan = Source::from(TopicSource::new(
-        "/replay/detections",
-        TimeProjection::SourceTime,
-    ))
-    .latest(plan::cursor())
-    .plan();
+    let plan = plan::frame(
+        vec![TopicSource::new("/replay/detections", TimeProjection::SourceTime).into()],
+        vec![],
+        Duration::ZERO,
+    );
     assert_eq!(
-        records(&finish(&mut recording, &plan, Time::from_nanos(1000)))[0]
+        frames(&finish(&mut recording, &plan, Time::from_nanos(1000)))[0]
+            .primary
             .record
             .source_time,
         Time::from_nanos(500)
@@ -516,7 +508,7 @@ fn exact_and_before_inputs_ignore_publication_time_and_reuse_indexes() {
         assert_eq!(recording.info.start, Time::from_nanos(210));
         assert_eq!(recording.decoded_chunks(), 0);
         assert_eq!(recording.index_stats(), (0, 0));
-        let plan = image_plan(Selection::latest(), Selection::Exact);
+        let plan = image_plan(Requirement::Require, Selection::Exact);
         let result = finish(&mut recording, &plan, Time::from_nanos(30));
         assert_eq!(frames(&result)[0].primary.record.time, Time::from_nanos(20));
         assert_eq!(
@@ -539,7 +531,7 @@ fn exact_and_before_inputs_ignore_publication_time_and_reuse_indexes() {
         );
         let result = finish(
             &mut recording,
-            &image_plan(Selection::latest(), Selection::latest()),
+            &image_plan(Requirement::Require, Selection::latest()),
             Time::from_nanos(30),
         );
         assert_eq!(frames(&result)[0].primary.record.time, Time::from_nanos(30));
@@ -547,17 +539,90 @@ fn exact_and_before_inputs_ignore_publication_time_and_reuse_indexes() {
             input(&frames(&result)[0], 0)[0].record.time,
             Time::from_nanos(20)
         );
-        let bad = Source::from(TopicSource::new(
-            "/replay/images",
-            TimeProjection::field(".missing", TimeEncoding::RosZTime).unwrap(),
-        ))
-        .latest(plan::cursor())
-        .plan();
+        let bad = plan::frame(
+            vec![
+                TopicSource::new(
+                    "/replay/images",
+                    TimeProjection::field(".missing", TimeEncoding::RosZTime).unwrap(),
+                )
+                .into(),
+            ],
+            vec![],
+            Duration::ZERO,
+        );
         assert!(matches!(
             finish(&mut recording, &bad, Time::from_nanos(20)).state,
             State::Failed(_)
         ));
     }
+}
+
+#[test]
+fn pending_primary_blocks_cached_fallback_until_its_index_is_ready() {
+    let file = fixture_records(true, true, &[(0, 20, 120, 220), (1, 10, 510, 930)]);
+    let mut recording = open(file.path());
+    let fallback = Source::from(projected("detections"));
+    let time = Time::from_nanos(20);
+    finish(
+        &mut recording,
+        &plan::frame(vec![fallback.clone()], vec![], Duration::ZERO),
+        time,
+    );
+    let plan = plan::frame(
+        vec![projected("images").into(), fallback],
+        vec![],
+        Duration::ZERO,
+    );
+    let mut updates = Vec::new();
+    recording
+        .query_plan(&plan, time, |result| {
+            updates.push(result);
+            true
+        })
+        .unwrap();
+    assert_eq!(updates.len(), 2);
+    assert!(matches!(updates[0].state, State::Pending));
+    assert_eq!(frames(&updates[1])[0].primary.record.time, time);
+
+    let earlier = finish(&mut recording, &plan, Time::from_nanos(19));
+    assert_eq!(frames(&earlier)[0].primary.topic.name, "/replay/detections");
+    assert_eq!(earlier.valid_for.end, Some(time));
+}
+
+#[test]
+fn nearest_uses_projected_time_and_loads_only_winning_payloads() {
+    let file = fixture_records(
+        true,
+        true,
+        &[
+            (0, 10, 110, 210),
+            (0, 20, 120, 220),
+            (1, 7, 507, 907),
+            (1, 12, 512, 912),
+        ],
+    );
+    let mut recording = open(file.path());
+    let nearest = |age| {
+        image_plan(
+            Requirement::Require,
+            Selection::Nearest {
+                max_age: Duration::from_nanos(age),
+            },
+        )
+    };
+    let cursor = Time::from_nanos(20);
+    let rejected = finish(&mut recording, &nearest(1), cursor);
+    assert!(frames(&rejected).is_empty());
+    assert_eq!(recording.recording.decoded_chunks, 0);
+
+    let result = finish(&mut recording, &nearest(2), cursor);
+    let frame = &frames(&result)[0];
+    assert_eq!(frame.primary.record.time, Time::from_nanos(10));
+    let detection = &input(frame, 0)[0].record;
+    assert_eq!(detection.time, Time::from_nanos(12));
+    assert_eq!(detection.source_time, Time::from_nanos(512));
+    assert_eq!(detection.log_time, Some(Time::from_nanos(912)));
+    assert_eq!(recording.recording.decoded_chunks, 2);
 }
 
 #[test]
@@ -569,23 +634,36 @@ fn plan_publishes_primary_before_optional_indexes_and_keeps_failures_local() {
         "/replay/detections",
         TimeProjection::field(".missing", TimeEncoding::RosZTime).unwrap(),
     ));
-    let query = Source::from(projected("images"))
-        .latest(plan::cursor())
-        .attach([
-            InputSpec {
-                source: detections.clone(),
-                selection: Selection::Exact,
-            },
-            InputSpec {
-                source: invalid,
-                selection: Selection::Exact,
-            },
-        ])
-        .plan();
+    let query = plan::frame(
+        vec![projected("images").into()],
+        vec![
+            (
+                Requirement::Prefer,
+                InputSpec {
+                    source: detections,
+                    selection: Selection::Exact,
+                },
+            ),
+            (
+                Requirement::Include,
+                InputSpec {
+                    source: invalid,
+                    selection: Selection::Exact,
+                },
+            ),
+        ],
+        Duration::from_secs(1),
+    );
+    let catalog = recording.info.topics.clone();
     let mut partial = false;
     let mut complete = false;
     recording
         .query_plan(&query, Time::from_nanos(15), |result| {
+            let bytes = encode(&Response::PlanData(result)).unwrap();
+            let Response::PlanData(mut result) = remote::decode(&bytes).unwrap() else {
+                panic!("expected plan data")
+            };
+            query.validate_result(&mut result, &catalog).unwrap();
             if let State::Ready(Value::Frames(frames)) = &result.state {
                 assert_eq!(frames[0].primary.record.time, Time::from_nanos(10));
                 partial |= matches!(frames[0].inputs[0], State::Pending);
@@ -596,18 +674,6 @@ fn plan_publishes_primary_before_optional_indexes_and_keeps_failures_local() {
         })
         .unwrap();
     assert!(partial && complete);
-    let chunks = recording.decoded_chunks();
-    let result = finish(
-        &mut recording,
-        &detections.latest(plan::cursor()).effective_time().plan(),
-        Time::from_nanos(25),
-    );
-    assert!(matches!(result.state,State::Ready(Value::Time(Some(t))) if t==Time::from_nanos(20)));
-    assert_eq!(
-        recording.decoded_chunks(),
-        chunks,
-        "timestamp expression only reads indexes"
-    );
 }
 
 async fn ready(observation: &PlanObservation, time: i64) -> Arc<Evaluation> {
@@ -643,17 +709,25 @@ async fn remote_plans_and_independent_cursors_work_without_replay_publishers() {
     let a = remote
         .observe(
             first.clone(),
-            image_plan(Selection::latest(), Selection::Exact),
+            image_plan(Requirement::Require, Selection::Exact),
         )
         .unwrap();
     let b = remote
         .observe(
             CursorHandle::new(Cursor::At(Time::from_nanos(30))),
-            image_plan(Selection::latest(), Selection::Exact),
+            image_plan(Requirement::Require, Selection::Exact),
         )
         .unwrap();
     ready(&a, 10).await;
-    ready(&b, 20).await;
+    let result = ready(&b, 20).await;
+    assert_eq!(
+        result.bounds,
+        Some((Time::from_nanos(10), Time::from_nanos(30)))
+    );
+    assert_eq!(
+        remote.bounds(),
+        (Time::from_nanos(10), Time::from_nanos(930))
+    );
     let old = a.snapshot();
     first.set(Cursor::At(Time::from_nanos(30)));
     assert!(!a.is_current(&old));
@@ -661,7 +735,14 @@ async fn remote_plans_and_independent_cursors_work_without_replay_publishers() {
     first.set(Cursor::At(Time::from_nanos(10)));
     ready(&a, 10).await;
     ready(&b, 20).await;
-    assert_remote_timestamp_and_frame(remote.clone()).await;
+    let preferred = remote
+        .observe(
+            CursorHandle::new(Cursor::At(Time::from_nanos(30))),
+            image_plan(Requirement::Prefer, Selection::Exact),
+        )
+        .unwrap();
+    let result = ready(&preferred, 30).await;
+    assert!(input(&frames(&result)[0], 0).is_empty());
     assert_eq!(node.graph().lock().publishers().count(), 0);
     stop.send(()).unwrap();
     server.await.unwrap();
@@ -721,44 +802,6 @@ async fn connect_remote(node: Arc<Node>) -> Arc<RemoteMcap> {
     .unwrap()
 }
 
-async fn assert_remote_timestamp_and_frame(remote: Arc<RemoteMcap>) {
-    let detections = Source::from(projected("detections"));
-    let time = detections
-        .latest(plan::cursor())
-        .effective_time()
-        .observe(
-            remote.clone(),
-            CursorHandle::new(Cursor::At(Time::from_nanos(30))),
-        )
-        .unwrap();
-    let frame = Source::from(projected("images"))
-        .latest(plan::cursor())
-        .attach([InputSpec {
-            source: detections,
-            selection: Selection::Exact,
-        }])
-        .observe(
-            remote.clone(),
-            CursorHandle::new(Cursor::At(Time::from_nanos(30))),
-        )
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let (State::Ready(Some(time)), State::Ready(Some(frame))) =
-                (time.snapshot().state, frame.snapshot().state)
-            {
-                assert_eq!(time, Time::from_nanos(20));
-                assert_eq!(frame.primary.record.time, Time::from_nanos(30));
-                assert!(input(&frame, 0).is_empty());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_reuses_ranges_and_detects_replacement_while_paused() {
     let file = fixture(true);
@@ -773,7 +816,7 @@ async fn remote_reuses_ranges_and_detects_replacement_while_paused() {
     let observation = remote
         .observe(
             cursor.clone(),
-            image_plan(Selection::latest(), Selection::Exact),
+            image_plan(Requirement::Require, Selection::Exact),
         )
         .unwrap();
     let first = ready(&observation, 10).await;
@@ -798,6 +841,10 @@ async fn remote_reuses_ranges_and_detects_replacement_while_paused() {
     })
     .await
     .unwrap();
+    assert!(matches!(
+        observation.snapshot().evaluation.state,
+        State::Pending
+    ));
     cursor.set(Cursor::At(Time::from_nanos(10)));
     release.send(()).unwrap();
     ready(&observation, 10).await;
@@ -853,8 +900,7 @@ async fn counted_server(mut recording: QueryRecording) -> CountedServer {
     let task = tokio::spawn(async move {
         let mut delayed = Some(delayed);
         while let Ok(incoming) = queryable.recv_async().await {
-            let command: Request =
-                serde_json::from_slice(&incoming.payload().unwrap().to_bytes()).unwrap();
+            let command = Request::decode(&incoming.payload().unwrap().to_bytes()).unwrap();
             let response = match command {
                 Request::Plan { cursor, plan, .. } => {
                     count.send_modify(|count| *count += 1);
@@ -920,19 +966,29 @@ fn oversized_cache_chunk_is_loaded_once_for_multiple_selected_records() {
     writer.finish().unwrap();
     drop(writer);
     let mut recording = open(file.path());
-    let plan = Source::from(TopicSource::new(
+    let source = Source::from(TopicSource::new(
         "/replay/images",
         TimeProjection::SourceTime,
-    ))
-    .select(
-        Selection::AtOrBefore {
-            count: NonZeroUsize::new(2).unwrap(),
-        },
-        plan::cursor(),
-    )
-    .plan();
+    ));
+    let plan = plan::frame(
+        vec![source.clone()],
+        vec![(
+            Requirement::Include,
+            InputSpec {
+                source,
+                selection: Selection::AtOrBefore {
+                    count: NonZeroUsize::new(2).unwrap(),
+                },
+            },
+        )],
+        Duration::ZERO,
+    );
     assert_eq!(
-        records(&finish(&mut recording, &plan, Time::from_nanos(2))).len(),
+        input(
+            &frames(&finish(&mut recording, &plan, Time::from_nanos(2)))[0],
+            0
+        )
+        .len(),
         2
     );
     assert_eq!(

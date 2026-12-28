@@ -1,19 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
-use super::{map_observation::latched_policy, sample::source};
 use camera_lookup::{interpolate_robot_camera, interpolation_fraction};
-use color_eyre::Result;
+use color_eyre::{Result, eyre::OptionExt};
 use coordinate_systems::{Ground, Head, LeftCameraPixel, Robot};
 use kinematics::robot_kinematics::RobotKinematics;
 use linear_algebra::Isometry3;
 use projection::CameraMatrix;
-use ros_z::{Message, time::Time};
+use ros_z::time::Time;
 use ros_z_debug::{
     SampleRecord,
-    query::{
-        TimeProjection, decode_record,
-        plan::{InputSpec, Sample, Selection},
-    },
+    query::{Bracket, Frame, FrameQuery, Input, topic},
 };
 
 pub(super) type HeadCamera = CameraMatrix<Head, LeftCameraPixel>;
@@ -37,56 +33,52 @@ pub(super) fn ground_at(
         .then_some(Isometry3::wrap(transform))
 }
 
-pub(super) fn camera_inputs(max_gap: Duration) -> [InputSpec; 2] {
-    let mut calibration =
-        source::<HeadCamera>("head_to_left_camera_pixel", TimeProjection::SourceTime);
-    calibration.live_policy = latched_policy();
-    [
-        InputSpec {
-            source: calibration.into(),
-            selection: Selection::latest(),
-        },
-        InputSpec {
-            source: source::<RobotKinematics>("robot_kinematics", TimeProjection::SourceTime)
-                .into(),
-            selection: Selection::Bracket { max_gap },
-        },
-    ]
+pub(super) struct CameraInputs {
+    calibration: Input<Option<Arc<SampleRecord<HeadCamera>>>>,
+    kinematics: Input<Option<Bracket<RobotKinematics>>>,
+    max_gap: Duration,
 }
 
-pub(super) fn endpoints<T: Message>(
-    samples: &[Sample],
-) -> Result<Option<[Arc<SampleRecord<T>>; 2]>> {
-    let decode = |s: &Sample| decode_record::<T>(&s.record, &s.topic);
-    Ok(match samples {
-        [one] => {
-            let record = decode(one)?;
-            Some([record.clone(), record])
+impl CameraInputs {
+    pub(super) fn new(query: &mut FrameQuery) -> Self {
+        Self::with_gap(query, Duration::from_millis(200))
+    }
+
+    pub(super) fn with_gap(query: &mut FrameQuery, max_gap: Duration) -> Self {
+        Self {
+            calibration: query.include(
+                topic::<HeadCamera>("head_to_left_camera_pixel")
+                    .latched()
+                    .latest(),
+            ),
+            kinematics: query.prefer(topic::<RobotKinematics>("robot_kinematics").bracket(max_gap)),
+            max_gap,
         }
-        [before, after] => Some([decode(before)?, decode(after)?]),
-        _ => None,
-    })
+    }
+
+    pub(super) fn get(&self, frame: &Frame) -> Result<Option<RobotCamera>> {
+        let (Some(time), Some(camera)) = (frame.time(), frame.get(self.calibration)?) else {
+            return Ok(None);
+        };
+        let Some(poses) = frame.get(self.kinematics)? else {
+            return Ok(None);
+        };
+        camera_at(camera.value, endpoints(&poses), time, self.max_gap).map(Some)
+    }
 }
 
-pub(super) fn robot_camera_at(
-    calibration: &[Sample],
-    kinematics: &[Sample],
+fn camera_at(
+    camera: HeadCamera,
+    poses: [(Time, &RobotKinematics); 2],
     time: Time,
     max_gap: Duration,
-) -> Result<Option<RobotCamera>> {
-    let Some(sample) = calibration.first() else {
-        return Ok(None);
-    };
-    let camera = decode_record::<HeadCamera>(&sample.record, &sample.topic)?;
-    let Some(records) = endpoints::<RobotKinematics>(kinematics)? else {
-        return Ok(None);
-    };
-    Ok(interpolate_robot_camera(
-        camera.value,
-        records.each_ref().map(|r| (r.source_time, &r.value)),
-        time,
-        max_gap,
-    ))
+) -> Result<RobotCamera> {
+    interpolate_robot_camera(camera, poses, time, max_gap)
+        .ok_or_eyre("invalid calibration or kinematics")
+}
+
+pub(super) fn endpoints<T>(bracket: &Bracket<T>) -> [(Time, &T); 2] {
+    [&bracket.before, &bracket.after].map(|r| (r.source_time, &r.value))
 }
 
 #[cfg(test)]
@@ -94,24 +86,22 @@ mod tests {
     use super::*;
     use crate::panels::tests::raw_sample;
     use linear_algebra::{Isometry3, vector};
+    use ros_z_debug::query::decode_record;
 
     #[test]
-    fn camera_interpolation_preserves_endpoints_and_requires_valid_calibration() -> Result<()> {
-        let record = |x: f32, nanos| {
+    fn camera_interpolation_preserves_endpoints_and_requires_valid_calibration() {
+        let pose = |x: f32| {
             let mut pose = RobotKinematics::default();
             pose.head.head_to_robot = Isometry3::from_translation(vector![-x, 0.0, 0.0]);
-            raw_sample("/robot_kinematics", nanos as u64, nanos, nanos, &pose)
+            pose
         };
-        let calibration = |id, camera: HeadCamera| {
-            vec![raw_sample("/head_to_left_camera_pixel", id, 1, 1, &camera)]
-        };
-
         let gap = Duration::from_nanos(20);
-        let valid = calibration(1, HeadCamera::default());
-
-        assert!(robot_camera_at(&valid, &[record(2.0, 10)], Time::from_nanos(10), gap)?.is_some());
-        let bracket = [record(2.0, 10), record(6.0, 30)];
-
+        let valid = HeadCamera::default();
+        let bracket = [
+            (Time::from_nanos(10), &pose(2.0)),
+            (Time::from_nanos(30), &pose(6.0)),
+        ];
+        assert!(camera_at(valid, [bracket[0]; 2], bracket[0].0, gap).is_ok());
         let before = Some(Isometry3::from_translation(vector![0.0, 0.0, -1.0]));
         let after = Some(Isometry3::from_translation(vector![0.0, 0.0, -3.0]));
         let ground = [
@@ -120,29 +110,21 @@ mod tests {
         ];
         for (nanos, expected) in [(10, 2.0), (20, 4.0), (30, 6.0)] {
             let time = Time::from_nanos(nanos);
-            let camera = robot_camera_at(&valid, &bracket, time, gap)?.unwrap()
+            let camera = camera_at(valid, bracket, time, gap).unwrap()
                 * ground_at(ground, time, gap).unwrap();
             assert_eq!(camera.extrinsic.inner.translation.x, expected);
             assert_eq!(camera.extrinsic.inner.translation.z, -expected / 2.0);
         }
         for (nanos, limit) in [(9, gap), (31, gap), (20, Duration::from_nanos(19))] {
             let time = Time::from_nanos(nanos);
-            assert!(robot_camera_at(&valid, &bracket, time, limit)?.is_none());
+            assert!(camera_at(valid, bracket, time, limit).is_err());
             assert!(ground_at(ground, time, limit).is_none());
         }
         let mut invalid = HeadCamera::default();
         invalid.intrinsic.focals.x = 0.0;
 
-        assert!(
-            robot_camera_at(
-                &calibration(2, invalid),
-                &bracket,
-                Time::from_nanos(20),
-                gap
-            )?
-            .is_none()
-        );
-        Ok(())
+        let error = camera_at(invalid, bracket, Time::from_nanos(20), gap).unwrap_err();
+        assert_eq!(error.to_string(), "invalid calibration or kinematics");
     }
 
     #[test]
@@ -150,16 +132,16 @@ mod tests {
         let time = Time::from_nanos(15);
         let gap = Duration::from_nanos(20);
         let interpolate = |before: GroundTransform, after: GroundTransform| -> Result<_> {
-            let samples = endpoints::<GroundTransform>(&[
-                raw_sample("/ground_to_robot", 1, 100, 10, &before),
-                raw_sample("/ground_to_robot", 2, 200, 30, &after),
-            ])?
-            .unwrap();
-            Ok(ground_at(
-                samples.each_ref().map(|r| (r.source_time, &r.value)),
-                time,
-                gap,
-            ))
+            let record = |id, source_time, value: GroundTransform| {
+                let sample =
+                    raw_sample("/ground_to_robot", id, id as i64 * 100, source_time, &value);
+                decode_record(&sample.record, &sample.topic)
+            };
+            let samples = Bracket {
+                before: record(1, 10, before)?,
+                after: record(2, 30, after)?,
+            };
+            Ok(ground_at(endpoints(&samples), time, gap))
         };
         let pose = |z| Some(Isometry3::from_translation(vector![0.0, 0.0, z]));
         assert_eq!(

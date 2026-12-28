@@ -1,29 +1,21 @@
-use super::{
-    inputs::OverlayInput,
-    overlays::{
-        HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay, ProjectedFieldLinesOverlay,
-    },
+use super::overlays::{
+    HorizonOverlay, ObjectDetectionOverlay, PoseDetectionOverlay, ProjectedFieldLinesOverlay,
 };
-use crate::panels::sample::InputIdentity;
-use color_eyre::{Report, Result, eyre::eyre};
+use color_eyre::{Report, Result};
 use coordinate_systems::Pixel;
 use eframe::egui::{
     PopupCloseBehavior, Ui,
     containers::menu::{MenuButton, MenuConfig},
 };
-use ros_z::time::Time;
-use ros_z_debug::{
-    TargetIdentity,
-    query::plan::{Frame, Sample, State},
-};
+use ros_z_debug::query::{Frame, FrameQuery};
 use serde_json::{Value, json};
-use std::ops::Range;
 use twix_visualization::twix_painter::TwixPainter;
 
 pub(super) trait ImageOverlay: Default {
     type Data;
-    fn inputs() -> Result<Vec<OverlayInput>>;
-    fn decode(time: Time, inputs: &[State<Vec<Sample>>]) -> Result<Option<Self::Data>>;
+    type Inputs;
+    fn bind(query: &mut FrameQuery) -> Result<Self::Inputs>;
+    fn decode(inputs: &Self::Inputs, frame: &Frame) -> Result<Option<Self::Data>>;
     fn paint(&self, painter: &TwixPainter<Pixel>, data: &Self::Data);
     fn dropdown_ui(&mut self, _ui: &mut Ui) {}
     fn warning(_data: &Self::Data) -> Option<&Report> {
@@ -31,79 +23,47 @@ pub(super) trait ImageOverlay: Default {
     }
 }
 
-struct Prepared<T> {
-    time: Time,
-    inputs: InputIdentity,
-    data: Result<Option<T>>,
-}
-
 struct Entry<O: ImageOverlay> {
     id: &'static str,
     name: &'static str,
     enabled: bool,
     settings: O,
-    slots: Result<Range<usize>>,
-    prepared: Option<Prepared<O::Data>>,
+    inputs: Option<O::Inputs>,
+    data: Result<Option<O::Data>>,
 }
 
 trait Layer {
-    fn bind(&mut self, target: Option<&TargetIdentity>, inputs: &mut Vec<OverlayInput>);
+    fn bind(&mut self, query: Option<&mut FrameQuery>);
     fn update(&mut self, frame: Option<&Frame>);
-    fn paint(&self, painter: &TwixPainter<Pixel>, time: Time);
+    fn paint(&self, painter: &TwixPainter<Pixel>);
     fn ui(&mut self, ui: &mut Ui) -> bool;
     fn save(&self) -> (String, Value);
 }
 
 impl<O: ImageOverlay> Layer for Entry<O> {
-    fn bind(&mut self, target: Option<&TargetIdentity>, inputs: &mut Vec<OverlayInput>) {
-        let Some(target) = target.filter(|_| self.enabled) else {
-            self.slots = Ok(0..0);
-            self.prepared = None;
-            return;
-        };
-        self.slots = O::inputs().and_then(|mut declared| {
-            for input in &mut declared {
-                input.spec.source.resolve_topics(target)?;
+    fn bind(&mut self, query: Option<&mut FrameQuery>) {
+        self.inputs = None;
+        if let Some(query) = query.filter(|_| self.enabled) {
+            match O::bind(query) {
+                Ok(inputs) => self.inputs = Some(inputs),
+                Err(error) => self.data = Err(error),
             }
-            let start = inputs.len();
-            inputs.extend(declared);
-            Ok(start..inputs.len())
-        });
-        if self.slots.is_err() {
-            self.prepared = None;
+        } else {
+            self.data = Ok(None);
         }
     }
 
     fn update(&mut self, frame: Option<&Frame>) {
-        let (Some(frame), Ok(slots)) = (frame, &self.slots) else {
-            self.prepared = None;
-            return;
-        };
-        if !self.enabled || slots.is_empty() {
-            return;
+        if let Some(inputs) = &self.inputs {
+            self.data = match frame {
+                Some(frame) => O::decode(inputs, frame),
+                None => Ok(None),
+            };
         }
-        let time = frame.primary.record.time;
-        let inputs = frame.inputs.get(slots.clone());
-        if let (Some(p), Some(inputs)) = (&self.prepared, inputs)
-            && p.time == time
-            && p.inputs.matches(inputs)
-        {
-            return;
-        }
-        self.prepared = Some(Prepared {
-            time,
-            inputs: InputIdentity::new(inputs.unwrap_or_default()),
-            data: inputs
-                .ok_or_else(|| eyre!("missing overlay inputs"))
-                .and_then(|inputs| O::decode(time, inputs)),
-        });
     }
 
-    fn paint(&self, painter: &TwixPainter<Pixel>, time: Time) {
-        if let Some(prepared) = &self.prepared
-            && prepared.time == time
-            && let Ok(Some(data)) = &prepared.data
-        {
+    fn paint(&self, painter: &TwixPainter<Pixel>) {
+        if let Ok(Some(data)) = &self.data {
             self.settings.paint(painter, data);
         }
     }
@@ -112,14 +72,14 @@ impl<O: ImageOverlay> Layer for Entry<O> {
         let changed = ui.checkbox(&mut self.enabled, self.name).changed();
         if changed {
             self.settings = O::default();
-            self.prepared = None;
+            self.data = Ok(None);
         }
         if self.enabled {
             ui.indent(self.id, |ui| self.settings.dropdown_ui(ui));
-            let error = match self.prepared.as_ref().map(|p| &p.data) {
-                Some(Err(error)) => Some(error),
-                Some(Ok(Some(data))) => O::warning(data),
-                _ => self.slots.as_ref().err(),
+            let error = match &self.data {
+                Err(error) => Some(error),
+                Ok(Some(data)) => O::warning(data),
+                Ok(None) => None,
             };
             if let Some(error) = error {
                 ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
@@ -145,8 +105,8 @@ fn entry<O: ImageOverlay + 'static>(
             .and_then(|v| v[id]["active"].as_bool())
             .unwrap_or_default(),
         settings: O::default(),
-        slots: Ok(0..0),
-        prepared: None,
+        inputs: None,
+        data: Ok(None),
     })
 }
 
@@ -166,12 +126,10 @@ impl ImageOverlays {
         ])
     }
 
-    pub(super) fn inputs(&mut self, target: Option<&TargetIdentity>) -> Vec<OverlayInput> {
-        let mut inputs = Vec::new();
+    pub(super) fn bind(&mut self, mut query: Option<&mut FrameQuery>) {
         for layer in &mut self.0 {
-            layer.bind(target, &mut inputs);
+            layer.bind(query.as_deref_mut());
         }
-        inputs
     }
 
     pub(super) fn update(&mut self, frame: Option<&Frame>) {
@@ -180,9 +138,9 @@ impl ImageOverlays {
         }
     }
 
-    pub(super) fn paint(&self, painter: &TwixPainter<Pixel>, time: Time) {
+    pub(super) fn paint(&self, painter: &TwixPainter<Pixel>) {
         for layer in &self.0 {
-            layer.paint(painter, time);
+            layer.paint(painter);
         }
     }
 

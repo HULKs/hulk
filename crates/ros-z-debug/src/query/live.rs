@@ -23,10 +23,7 @@ use super::{
     plan::{Evaluation, QueryPlan, SourceState, SourceView, State, TimeIndex, TopicSource},
     query_error,
 };
-use crate::{
-    ObservationPolicy, Result, RetentionPolicy, builder::subscriber_qos,
-    observation::format_error_chain,
-};
+use crate::{ObservationPolicy, Result, builder::subscriber_qos, observation::format_error_chain};
 
 #[derive(Clone, Copy)]
 /// Per-feed retained-payload budgets, keyed by topic and subscription policy.
@@ -373,10 +370,7 @@ impl Live {
 
     // Query plans resolve and validate source topics before acquiring feeds.
     fn feed(&self, source: &TopicSource) -> ProjectionLease {
-        let policy = source
-            .live_policy
-            .with_retention(RetentionPolicy::LatestOnly)
-            .with_update_buffer_capacity(ObservationPolicy::default().update_buffer_capacity());
+        let policy = source.live_policy;
         let key = (source.topic.clone(), policy);
         let mut feeds = self.feeds.lock();
         feeds.retain(|_, feed| feed.strong_count() > 0);
@@ -525,10 +519,11 @@ impl LiveQuery {
                 &retained[source].as_ref().expect("selected source is ready")[slot],
             ))
         };
-        let evaluation = self
-            .plan
-            .evaluate(time, &views, load)
-            .unwrap_or_else(|error| Evaluation::unresolved(time, State::Failed(error.to_string())));
+        let evaluation = match position.cursor {
+            Cursor::Live => self.plan.evaluate_live(time, &views, load),
+            Cursor::At(_) => self.plan.evaluate(time, &views, load),
+        }
+        .unwrap_or_else(|error| Evaluation::unresolved(time, State::Failed(error.to_string())));
         let snapshot = Arc::new(PlanSnapshot {
             revision: position.revision,
             evaluation: Arc::new(evaluation),
@@ -838,6 +833,133 @@ mod tests {
         assert!(!ingest(EndpointGlobalId::new([2; 16])));
         assert!(ingest(EndpointGlobalId::ZERO));
         assert_eq!(state.records.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_frame_tracks_late_preferences_and_publisher_replacement() {
+        use crate::query::plan::{self, InputSpec, Requirement, Selection, Source, Value};
+
+        let context = ros_z::context::ContextBuilder::isolated_for_test()
+            .with_clock(ros_z::time::Clock::logical(Time::from_nanos(10)))
+            .build()
+            .await
+            .unwrap();
+        let node = Arc::new(context.create_node("live_frame").build().await.unwrap());
+        let primary = node.publisher::<u64>("primary").build().await.unwrap();
+        let live = Live::new(node.clone(), LiveRetention::default());
+        let source = |topic| Source::from(TopicSource::new(topic, TimeProjection::SourceTime));
+        let plan = plan::frame(
+            vec![source("/primary")],
+            vec![(
+                Requirement::Prefer,
+                InputSpec {
+                    source: source("/preferred"),
+                    selection: Selection::Exact,
+                },
+            )],
+            Duration::from_secs(60),
+        );
+        let cursor = CursorHandle::new(Cursor::Live);
+        let observation = live.observe(cursor.clone(), plan).unwrap();
+        let selected = || match &observation.snapshot().evaluation.state {
+            State::Ready(Value::Frames(frames)) => {
+                frames.first().map(|frame| frame.primary.record.time)
+            }
+            _ => None,
+        };
+        let timeout = Duration::from_secs(3);
+        let wait_for = async |time| {
+            let mut updates = observation.subscribe_updates();
+            tokio::time::timeout(timeout, async {
+                while selected() != Some(time) {
+                    updates.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        };
+
+        assert!(primary.wait_for_subscribers(1, timeout).await);
+        let older = node.clock().now();
+        primary.publish(older, &1).await.unwrap();
+        wait_for(older).await;
+        let newer = node.clock().advance(Duration::from_secs(1)).unwrap();
+        primary.publish(newer, &2).await.unwrap();
+        wait_for(newer).await;
+
+        let preferred = node.publisher::<u64>("preferred").build().await.unwrap();
+        assert!(preferred.wait_for_subscribers(1, timeout).await);
+        preferred.publish(older, &3).await.unwrap();
+        wait_for(older).await;
+        cursor.set(Cursor::At(newer));
+        assert_eq!(selected(), Some(newer));
+        cursor.set(Cursor::Live);
+        assert_eq!(selected(), Some(older));
+
+        let subscriber = || {
+            node.graph()
+                .lock()
+                .subscriptions_on("/preferred")
+                .next()
+                .map(EndpointGlobalId::from)
+        };
+        let old_subscriber = subscriber().unwrap();
+        drop(preferred);
+        let replacement = node.publisher::<u64>("preferred").build().await.unwrap();
+        assert_eq!(selected(), Some(newer));
+        let mut revisions = node.graph().watch_revisions();
+        tokio::time::timeout(timeout, async {
+            while subscriber().is_none_or(|id| id == old_subscriber) {
+                revisions.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected(), Some(newer));
+        replacement.publish(older, &4).await.unwrap();
+        wait_for(older).await;
+
+        let mut updates = observation.subscribe_updates();
+        updates.borrow_and_update();
+        node.clock().advance(Duration::from_secs(60)).unwrap();
+        tokio::time::timeout(timeout, updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected(), Some(newer), "idle preference expired");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn retained_updates_do_not_keep_the_last_observation_alive() {
+        use crate::query::plan::{self, Source};
+
+        let context = ros_z::context::ContextBuilder::isolated_for_test()
+            .build()
+            .await
+            .unwrap();
+        let node = Arc::new(context.create_node("live_teardown").build().await.unwrap());
+        let publisher = node.publisher::<u64>("topic").build().await.unwrap();
+        let live = Live::new(node.clone(), LiveRetention::default());
+        let source = Source::from(TopicSource::new("/topic", TimeProjection::SourceTime));
+        let observation = live
+            .observe(
+                CursorHandle::new(Cursor::Live),
+                plan::select(source, plan::Selection::latest()),
+            )
+            .unwrap();
+        let mut updates = observation.subscribe_updates();
+        let timeout = Duration::from_secs(3);
+        assert!(publisher.wait_for_subscribers(1, timeout).await);
+        let mut revisions = node.graph().watch_revisions();
+        drop(observation);
+        tokio::time::timeout(timeout, async {
+            while updates.changed().await.is_ok() {}
+            while publisher.subscriber_count() != 0 {
+                revisions.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

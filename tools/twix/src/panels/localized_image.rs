@@ -1,12 +1,12 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use color_eyre::Result;
 use coordinate_systems::{Field, Robot};
 use linear_algebra::Isometry3;
 use ros_z::time::Time;
-use ros_z_debug::query::{
-    decode_record,
-    plan::{InputSpec, Sample, Selection},
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, Input, Topic, topic},
 };
 use types::{
     localization::{LocalizationEstimate, LocalizationState, LocalizationStatus},
@@ -14,33 +14,60 @@ use types::{
     visual_localization::VisualLocalizationFrame,
 };
 
-use super::sample::timed_input;
-
-pub(super) const CAMERA_GAP: Duration = Duration::from_millis(200);
-pub(super) const POSE_WINDOW: Selection = Selection::Window {
-    before: Duration::from_millis(100),
-    after: Duration::from_millis(100),
-};
-
-pub(super) fn associations_input() -> Result<InputSpec> {
-    timed_input::<TimeWrapper<VisualLocalizationFrame>>(
-        "field_mark_association/visual_localization",
-        Selection::Exact,
-    )
+pub(super) fn associations() -> Result<Topic<TimeWrapper<VisualLocalizationFrame>>> {
+    Ok(topic("field_mark_association/visual_localization").timestamp(".time")?)
 }
 
-pub(super) fn localization_at(
-    poses: &[Sample],
+type Status = Arc<SampleRecord<LocalizationStatus>>;
+
+pub(super) struct LocalizationInputs {
+    status: Input<Option<Status>>,
+    estimates: Input<Vec<Arc<SampleRecord<LocalizationEstimate>>>>,
+}
+
+impl LocalizationInputs {
+    pub(super) fn new(query: &mut FrameQuery) -> Result<Self> {
+        let radius = Duration::from_millis(100);
+        Ok(Self {
+            status: query.include(
+                topic::<LocalizationStatus>("localization/status")
+                    .timestamp(".time")?
+                    .latched()
+                    .latest(),
+            ),
+            estimates: query.prefer(
+                topic::<LocalizationEstimate>("localization/estimate")
+                    .timestamp(".time")?
+                    .around(radius, radius),
+            ),
+        })
+    }
+
+    pub(super) fn get_with_status(
+        &self,
+        frame: &Frame,
+    ) -> Result<Option<(Isometry3<Robot, Field>, Status)>> {
+        let (Some(anchor), Some(status)) = (frame.time(), frame.get(self.status)?) else {
+            return Ok(None);
+        };
+        if status.value.state != LocalizationState::Tracking {
+            return Ok(None);
+        }
+        let estimates = frame.get(self.estimates)?;
+        Ok(
+            localization_at(estimates.iter().map(|r| &r.value), anchor, &status.value)
+                .map(|pose| (pose, status)),
+        )
+    }
+}
+
+fn localization_at<'a>(
+    poses: impl IntoIterator<Item = &'a LocalizationEstimate>,
     anchor: Time,
     status: &LocalizationStatus,
-) -> Result<Option<Isometry3<Robot, Field>>> {
-    if status.state != LocalizationState::Tracking {
-        return Ok(None);
-    }
+) -> Option<Isometry3<Robot, Field>> {
     let mut before = None;
-    for sample in poses {
-        let estimate = decode_record::<LocalizationEstimate>(&sample.record, &sample.topic)?;
-        let estimate = &estimate.value;
+    for estimate in poses {
         if estimate.state != LocalizationState::Tracking
             || estimate.epoch != status.epoch
             || estimate.generation != status.generation
@@ -53,20 +80,20 @@ pub(super) fn localization_at(
         let robot_to_field = Isometry3::wrap(pose.pose.inner.cast::<f32>());
         // The window is ordered. Prefer the earliest valid estimate at or after exposure.
         if estimate.time >= anchor {
-            return Ok(Some(robot_to_field));
+            return Some(robot_to_field);
         }
         before = Some(robot_to_field);
     }
-    Ok(before)
+    before
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::tests::{sample, tracking_estimate, tracking_status};
+    use crate::panels::tests::{tracking_estimate, tracking_status};
 
     #[test]
-    fn exposure_prefers_a_matching_pose_at_or_after_the_image() -> Result<()> {
+    fn exposure_prefers_a_matching_pose_at_or_after_the_image() {
         let pose = |time| tracking_estimate(time, time as f64);
         let mut wrong_generation = pose(30);
         wrong_generation.generation += 1;
@@ -77,21 +104,15 @@ mod tests {
 
         let anchor = Time::from_nanos(20);
         let status = tracking_status(0);
-        let record = |estimate: LocalizationEstimate| {
-            let time = estimate.time.as_nanos();
-            sample("/localization/estimate", time as u64, time, &estimate)
-        };
-        let tracked = |time| record(pose(time));
         for (poses, expected) in [
-            (vec![tracked(10), tracked(30)], Some(30.0)),
-            (vec![tracked(20), tracked(30)], Some(20.0)),
-            (vec![tracked(10), record(wrong_generation)], Some(10.0)),
-            (vec![record(wrong_epoch)], None),
-            (vec![record(missing)], None),
+            (vec![pose(10), pose(30)], Some(30.0)),
+            (vec![pose(20), pose(30)], Some(20.0)),
+            (vec![pose(10), wrong_generation], Some(10.0)),
+            (vec![wrong_epoch], None),
+            (vec![missing], None),
         ] {
-            let selected = localization_at(&poses, anchor, &status)?;
+            let selected = localization_at(&poses, anchor, &status);
             assert_eq!(selected.map(|pose| pose.inner.translation.x), expected);
         }
-        Ok(())
     }
 }

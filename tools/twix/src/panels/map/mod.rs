@@ -1,4 +1,4 @@
-use color_eyre::eyre::eyre;
+use color_eyre::Result;
 use coordinate_systems::{Field, Ground, Robot};
 use eframe::egui::{ComboBox, Popup, PopupCloseBehavior, Ui};
 use linear_algebra::{Isometry2, Isometry3, point, vector};
@@ -9,9 +9,10 @@ use types::localization::{
     project_ground_to_field,
 };
 
-use self::observation::MapData;
-use super::map_observation::MapObservation;
+use self::observation::{MapData, MapInputs};
+use super::presentation::Presentation;
 use crate::panel::{Panel, PanelCreationContext, PanelUiContext};
+use crate::repaint::ObservationContext;
 use twix_visualization::{
     twix_painter::{Orientation, TwixPainter},
     zoom_and_pan::ZoomAndPanTransform,
@@ -32,22 +33,64 @@ enum PlotType {
 pub struct MapPanel {
     current_plot_type: PlotType,
 
-    observations: Result<MapObservation, String>,
-    data: MapData,
+    presentation: Option<(Presentation, MapInputs)>,
+    layers_changed: bool,
+    data: Option<MapData>,
     zoom_and_pan: ZoomAndPanTransform,
 
-    field: EnabledLayer<layers::Field, Field>,
-    ball_search_heatmap: EnabledLayer<layers::BallSearchHeatmap, Field>,
-    path_obstacles: EnabledLayer<layers::PathObstacles, Ground>,
-    obstacles: EnabledLayer<layers::Obstacles, Ground>,
-    path: EnabledLayer<layers::Path, Ground>,
-    robot_pose: EnabledLayer<layers::RobotPose, Ground>,
-    odometry: EnabledLayer<layers::Odometry, Field>,
-    ball_percepts: EnabledLayer<layers::BallPercepts, Ground>,
-    ball_position: EnabledLayer<layers::BallPosition, Field>,
-    ball_filter: EnabledLayer<layers::BallFilter, Ground>,
-    obstacle_filter: EnabledLayer<layers::ObstacleFilter, Ground>,
-    voronoi_cells: EnabledLayer<layers::VoronoiCell, Field>,
+    field: EnabledLayer<layers::Field>,
+    ball_search_heatmap: EnabledLayer<layers::BallSearchHeatmap>,
+    path_obstacles: EnabledLayer<layers::PathObstacles>,
+    obstacles: EnabledLayer<layers::Obstacles>,
+    path: EnabledLayer<layers::Path>,
+    robot_pose: EnabledLayer<layers::RobotPose>,
+    odometry: EnabledLayer<layers::Odometry>,
+    ball_percepts: EnabledLayer<layers::BallPercepts>,
+    ball_position: EnabledLayer<layers::BallPosition>,
+    ball_filter: EnabledLayer<layers::BallFilter>,
+    obstacle_filter: EnabledLayer<layers::ObstacleFilter>,
+    voronoi_cells: EnabledLayer<layers::VoronoiCell>,
+}
+
+impl MapPanel {
+    fn update(&mut self, context: &impl ObservationContext) -> Result<()> {
+        if self.layers_changed
+            || self
+                .presentation
+                .as_ref()
+                .is_some_and(|(presentation, _)| !presentation.is_bound(context))
+        {
+            self.data = None;
+            let (mut query, inputs) = MapInputs::query()?;
+            let active = [
+                self.field.declare(&mut query)?,
+                self.ball_search_heatmap.declare(&mut query)?,
+                self.path_obstacles.declare(&mut query)?,
+                self.obstacles.declare(&mut query)?,
+                self.path.declare(&mut query)?,
+                self.robot_pose.declare(&mut query)?,
+                self.ball_percepts.declare(&mut query)?,
+                self.ball_position.declare(&mut query)?,
+                self.ball_filter.declare(&mut query)?,
+                self.obstacle_filter.declare(&mut query)?,
+                self.voronoi_cells.declare(&mut query)?,
+                self.odometry.declare(&mut query)?,
+            ];
+            // Acquire the new query's live feeds before releasing the previous leases.
+            self.presentation = if active.contains(&true) {
+                Some((Presentation::new(context, query)?, inputs))
+            } else {
+                None
+            };
+            self.layers_changed = false;
+        }
+        if let Some((presentation, inputs)) = &mut self.presentation
+            && let Some(frame) = presentation.update(context)?
+        {
+            self.data = Some(inputs.read(frame));
+        }
+        Ok(())
+    }
 }
 
 impl Panel for MapPanel {
@@ -56,20 +99,18 @@ impl Panel for MapPanel {
     const ICON: &'static str = egui_material_icons::icons::ICON_MAP.codepoint;
 
     fn new(context: PanelCreationContext) -> Self {
-        let field = EnabledLayer::new(context.backend.clone(), context.value, true);
-        let ball_search_heatmap = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let path_obstacles = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let obstacles = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let path = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let robot_pose = EnabledLayer::new(context.backend.clone(), context.value, true);
-        let odometry = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let ball_percepts = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let ball_position = EnabledLayer::new(context.backend.clone(), context.value, true);
-        let ball_filter = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let obstacle_filter = EnabledLayer::new(context.backend.clone(), context.value, false);
-        let voronoi_cells = EnabledLayer::new(context.backend.clone(), context.value, false);
-
-        let observations = MapData::observe(&context).map_err(|error| error.to_string());
+        let field = EnabledLayer::new(context.value, true);
+        let ball_search_heatmap = EnabledLayer::new(context.value, false);
+        let path_obstacles = EnabledLayer::new(context.value, false);
+        let obstacles = EnabledLayer::new(context.value, false);
+        let path = EnabledLayer::new(context.value, false);
+        let robot_pose = EnabledLayer::new(context.value, true);
+        let odometry = EnabledLayer::new(context.value, false);
+        let ball_percepts = EnabledLayer::new(context.value, false);
+        let ball_position = EnabledLayer::new(context.value, true);
+        let ball_filter = EnabledLayer::new(context.value, false);
+        let obstacle_filter = EnabledLayer::new(context.value, false);
+        let voronoi_cells = EnabledLayer::new(context.value, false);
 
         let current_plot_type = context
             .value
@@ -84,8 +125,9 @@ impl Panel for MapPanel {
 
         Self {
             current_plot_type,
-            observations,
-            data: MapData::default(),
+            presentation: None,
+            layers_changed: true,
+            data: None,
             zoom_and_pan,
             field,
             ball_search_heatmap,
@@ -126,18 +168,21 @@ impl Panel for MapPanel {
         Popup::menu(&ui.button("Overlays"))
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                self.field.checkbox(ui);
-                self.ball_search_heatmap.checkbox(ui);
-                self.path_obstacles.checkbox(ui);
-                self.obstacles.checkbox(ui);
-                self.path.checkbox(ui);
-                self.robot_pose.checkbox(ui);
-                self.odometry.checkbox(ui);
-                self.ball_percepts.checkbox(ui);
-                self.ball_position.checkbox(ui);
-                self.ball_filter.checkbox(ui);
-                self.obstacle_filter.checkbox(ui);
-                self.voronoi_cells.checkbox(ui);
+                let changed = [
+                    self.field.checkbox(ui),
+                    self.ball_search_heatmap.checkbox(ui),
+                    self.path_obstacles.checkbox(ui),
+                    self.obstacles.checkbox(ui),
+                    self.path.checkbox(ui),
+                    self.robot_pose.checkbox(ui),
+                    self.odometry.checkbox(ui),
+                    self.ball_percepts.checkbox(ui),
+                    self.ball_position.checkbox(ui),
+                    self.ball_filter.checkbox(ui),
+                    self.obstacle_filter.checkbox(ui),
+                    self.voronoi_cells.checkbox(ui),
+                ];
+                self.layers_changed |= changed.contains(&true);
             });
         ComboBox::from_id_salt("plot_type_selector")
             .selected_text(format!("{:?}", self.current_plot_type))
@@ -148,43 +193,37 @@ impl Panel for MapPanel {
     }
 
     fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
-        let binding_changed = self
-            .observations
-            .as_ref()
-            .is_ok_and(|observation| !observation.is_bound(&context));
-        if binding_changed {
-            self.data = MapData::default();
+        if let Err(error) = self.update(&context) {
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
         }
-        if binding_changed || self.observations.is_err() {
-            self.observations = MapData::observe(&context).map_err(|error| error.to_string());
+        if self.presentation.is_none() {
+            return;
         }
-        let result = match &mut self.observations {
-            Ok(observation) => observation.update(false, MapData::from_frame),
-            Err(error) => Err(eyre!("{error}")),
+        let Some(data) = &self.data else {
+            ui.label("no response for map");
+            return;
         };
-        match result {
-            Ok(Some(data)) => self.data = data,
-            Ok(None) => {}
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-            }
+        let frame = &data.frame;
+        for diagnostic in &data.diagnostics {
+            ui.colored_label(ui.visuals().error_fg_color, diagnostic);
         }
-        let field_dimensions = match self.data.field_dimensions {
-            Some(dimensions) => dimensions,
-            None => {
-                ui.label("no response for field dimensions");
-                return;
-            }
-        };
-
+        if frame.primary().is_none() {
+            ui.label("no response for map");
+            return;
+        }
+        let field_dimensions = data.field_dimensions.as_ref();
         let field_visible =
-            self.current_plot_type == PlotType::Field || self.data.ground_to_field.is_some();
+            self.current_plot_type == PlotType::Field || data.ground_to_field.is_some();
         let ground_visible =
-            self.current_plot_type == PlotType::Ground || self.data.ground_to_field.is_some();
+            self.current_plot_type == PlotType::Ground || data.ground_to_field.is_some();
         // Without localization we can draw the origin in Ground but not the field pose.
-        let ground_to_field = self.data.ground_to_field.unwrap_or_default();
+        let ground_to_field = data.ground_to_field.unwrap_or_default();
         let (response, mut field_painter) = match self.current_plot_type {
             PlotType::Field => {
+                let Some(field_dimensions) = field_dimensions else {
+                    ui.label("no response for field dimensions");
+                    return;
+                };
                 let width = field_dimensions.width;
                 let length = field_dimensions.length;
                 let border = field_dimensions.border_strip_width;
@@ -211,37 +250,24 @@ impl Panel for MapPanel {
         };
         self.zoom_and_pan.apply(ui, &mut field_painter, &response);
         let ground_painter = field_painter.transform_painter(ground_to_field.inverse());
+        let field_painter = field_visible
+            .then_some(&field_painter)
+            .zip(field_dimensions);
+        let ground_painter = ground_visible.then_some((&ground_painter, &()));
 
         // draw largest layers first so they don't obscure smaller ones
-        if field_visible {
-            self.field.paint(&field_painter, &field_dimensions);
-            self.ball_search_heatmap
-                .paint(&field_painter, &field_dimensions);
-        }
-        if ground_visible {
-            self.path_obstacles
-                .paint(&ground_painter, &field_dimensions);
-            self.obstacles.paint(&ground_painter, &field_dimensions);
-            self.path.paint(&ground_painter, &field_dimensions);
-            self.robot_pose.paint(&ground_painter, &field_dimensions);
-        }
-        if field_visible {
-            self.odometry.paint(&field_painter, &field_dimensions);
-        }
-        if ground_visible {
-            self.ball_percepts.paint(&ground_painter, &field_dimensions);
-        }
-        if field_visible {
-            self.ball_position.paint(&field_painter, &field_dimensions);
-        }
-        if ground_visible {
-            self.ball_filter.paint(&ground_painter, &field_dimensions);
-            self.obstacle_filter
-                .paint(&ground_painter, &field_dimensions);
-        }
-        if field_visible {
-            self.voronoi_cells.paint(&field_painter, &field_dimensions);
-        }
+        self.field.paint(frame, field_painter);
+        self.ball_search_heatmap.paint(frame, field_painter);
+        self.path_obstacles.paint(frame, ground_painter);
+        self.obstacles.paint(frame, ground_painter);
+        self.path.paint(frame, ground_painter);
+        self.robot_pose.paint(frame, ground_painter);
+        self.odometry.paint(frame, field_painter);
+        self.ball_percepts.paint(frame, ground_painter);
+        self.ball_position.paint(frame, field_painter);
+        self.ball_filter.paint(frame, ground_painter);
+        self.obstacle_filter.paint(frame, ground_painter);
+        self.voronoi_cells.paint(frame, field_painter);
     }
 }
 
@@ -271,7 +297,7 @@ mod tests {
     use ros_z::time::Time;
 
     #[test]
-    fn replay_pose_uses_recorded_ground_transform_and_checks_freshness() {
+    fn pose_uses_ground_transform_and_checks_freshness() {
         let time = 1_000_000_000;
         let mut estimate = tracking_estimate(time, 3.0);
         let mut status = tracking_status(time);
@@ -293,5 +319,96 @@ mod tests {
         ground = Some(Isometry3::identity());
         estimate.robot_to_field = None;
         assert!(ground_to_field_at(&estimate, &status, ground_time, ground).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ground_fallback_then_localization_uses_nearest_ground_at_payload_time() -> Result<()> {
+        use crate::backend::RobotBackend;
+        use ros_z::qos::{QosDurability, QosProfile};
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let backend =
+            RobotBackend::isolated_for_test(tokio::runtime::Handle::current(), "/map".into())
+                .await?;
+        let (query, inputs) = MapInputs::query()?;
+        let mut observation = query.observe(&backend.query_connection(), &backend.namespace())?;
+        let mut updates = observation.raw().subscribe_updates();
+        let node = backend.node();
+        let grounds = node
+            .publisher::<Option<Isometry3<Ground, Robot>>>("/map/ground_to_robot")
+            .build()
+            .await?;
+        let estimates = node.publisher("/map/localization/estimate").build().await?;
+        let statuses = node
+            .publisher("/map/localization/status")
+            .qos(QosProfile {
+                durability: QosDurability::TransientLocal,
+                ..Default::default()
+            })
+            .build()
+            .await?;
+        assert!(grounds.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(estimates.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(statuses.wait_for_subscribers(1, TIMEOUT).await);
+
+        let time = node.clock().now() - Duration::from_millis(10);
+        let offset = Duration::from_millis(1);
+        let translated = Isometry3::wrap(nalgebra::Isometry3::translation(0.2, 2.0, -0.5));
+        for (stamp, ground) in [
+            (time - offset, translated),
+            (time + offset, Isometry3::identity()),
+        ] {
+            grounds.publish(stamp, &Some(ground)).await?;
+            timeout(TIMEOUT, async {
+                loop {
+                    if let Some(frame) = observation.snapshot()?
+                        && frame.time() == Some(stamp)
+                    {
+                        let data = inputs.read(frame);
+                        assert!(data.field_dimensions.is_none() && data.ground_to_field.is_none());
+                        return Ok::<_, color_eyre::Report>(());
+                    }
+                    updates.changed().await?;
+                }
+            })
+            .await??;
+        }
+        let dimensions = node
+            .publisher::<u64>("/map/field_dimensions")
+            .qos(QosProfile {
+                durability: QosDurability::TransientLocal,
+                ..Default::default()
+            })
+            .build()
+            .await?;
+        assert!(dimensions.wait_for_subscribers(1, TIMEOUT).await);
+        dimensions.publish(time, &1).await?;
+        statuses
+            .publish(time, &tracking_status(time.as_nanos()))
+            .await?;
+        estimates
+            .publish(time + offset, &tracking_estimate(time.as_nanos(), 3.0))
+            .await?;
+        timeout(TIMEOUT, async {
+            loop {
+                if let Some(data) = observation.snapshot()?.map(|frame| inputs.read(frame))
+                    && data.frame.time() == Some(time)
+                    && data
+                        .diagnostics
+                        .iter()
+                        .any(|message| message.contains("field_dimensions"))
+                    && let Some(pose) = data.ground_to_field
+                {
+                    assert!(data.field_dimensions.is_none());
+                    assert!((pose.translation().x() - 3.2).abs() < 1e-6);
+                    return Ok::<_, color_eyre::Report>(());
+                }
+                updates.changed().await?;
+            }
+        })
+        .await??;
+        Ok(())
     }
 }

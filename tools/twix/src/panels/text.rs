@@ -1,32 +1,20 @@
 use std::sync::Arc;
 
-use color_eyre::{Report, eyre::Context as _};
 use eframe::egui::{ScrollArea, TextEdit, Ui};
 use ros_z::dynamic::{DynamicPayload, SelectionError, ValuePath};
-use ros_z_debug::{DynamicTopicObservation, SampleRecord};
+use ros_z_debug::SampleRecord;
 use serde_json::{Value, json};
 
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
-    repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates},
+    repaint::LatestTopic,
     topic_source::TopicSourceEditor,
 };
 
 pub struct TextPanel {
     source: TopicSourceEditor,
     pretty: bool,
-    observation: ObservationState,
-}
-
-enum ObservationState {
-    Idle,
-    Observing(Box<ObservedTopic>),
-    Error(String),
-}
-
-struct ObservedTopic {
-    observation: DynamicTopicObservation,
-    _repaint: ObservationRepaint,
+    observation: LatestTopic,
     render_cache: RenderedRecordCache,
 }
 
@@ -67,9 +55,10 @@ impl Panel for TextPanel {
         let mut panel = Self {
             source: TopicSourceEditor::new(topic, field_path),
             pretty,
-            observation: ObservationState::Idle,
+            observation: Default::default(),
+            render_cache: Default::default(),
         };
-        panel.recreate_observation(&context);
+        panel.observation.bind(&context, panel.source.topic());
         panel
     }
 
@@ -78,29 +67,32 @@ impl Panel for TextPanel {
     }
 
     fn header_ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
-        let sample = match &self.observation {
-            ObservationState::Observing(observed) => observed.observation.latest(),
-            _ => None,
-        };
+        if self.observation.bind(&context, self.source.topic()) {
+            self.render_cache = RenderedRecordCache::default();
+        }
         ui.vertical(|ui| {
             ui.spacing_mut().text_edit_width = ui
                 .spacing()
                 .text_edit_width
                 .min((ui.available_width() - 55.0).max(0.0));
             ui.horizontal_wrapped(|ui| {
-                if self.source.ui(
+                self.source.ui(
                     ui,
                     context.backend,
-                    sample.as_ref().map(|sample| &sample.value),
-                ) {
-                    self.recreate_observation(&context);
-                }
+                    self.render_cache
+                        .sample
+                        .as_ref()
+                        .map(|sample| &sample.value),
+                );
                 ui.checkbox(&mut self.pretty, "Pretty");
             });
         });
     }
 
-    fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
+    fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
+        if self.observation.bind(&context, self.source.topic()) {
+            self.render_cache = RenderedRecordCache::default();
+        }
         if self.source.topic().is_empty() {
             ui.label("Enter a topic.");
             return;
@@ -109,39 +101,35 @@ impl Panel for TextPanel {
         ScrollArea::both()
             .id_salt("text-panel-content")
             .auto_shrink([false; 2])
-            .show(ui, |ui| match &mut self.observation {
-                ObservationState::Idle => {
-                    ui.label("No observation.");
+            .show(ui, |ui| {
+                let sample = match self.observation.latest(ui) {
+                    Ok(sample) => sample,
+                    Err(error) => {
+                        self.render_cache = RenderedRecordCache::default();
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        return;
+                    }
+                };
+                self.render_cache.refresh(sample, self.source.field_path());
+                if let Some(error) = &self.render_cache.selection_error {
+                    let color = if error.is_unavailable() {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        ui.visuals().error_fg_color
+                    };
+                    ui.colored_label(color, error.to_string());
                 }
-                ObservationState::Error(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+
+                if self.render_cache.sample.is_none() {
+                    ui.label("no data yet");
                 }
-                ObservationState::Observing(observed) => {
-                    observed
-                        .render_cache
-                        .refresh(observed.observation.latest(), self.source.field_path());
-
-                    if let Some(error) = &observed.render_cache.selection_error {
-                        let color = if error.is_unavailable() {
-                            ui.visuals().warn_fg_color
-                        } else {
-                            ui.visuals().error_fg_color
-                        };
-                        ui.colored_label(color, error.to_string());
-                    }
-
-                    if observed.render_cache.sample.is_none() {
-                        ui.label("no data yet");
-                    }
-                    if let Some(rendered) = observed.render_cache.rendered_json_buffer(self.pretty)
-                    {
-                        ui.add(
-                            TextEdit::multiline(rendered)
-                                .font(eframe::egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .interactive(false),
-                        );
-                    }
+                if let Some(rendered) = self.render_cache.rendered_json_buffer(self.pretty) {
+                    ui.add(
+                        TextEdit::multiline(rendered)
+                            .font(eframe::egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
                 }
             });
     }
@@ -152,32 +140,6 @@ impl Panel for TextPanel {
             "field_path": self.source.field_path(),
             "pretty": self.pretty,
         })
-    }
-}
-
-impl TextPanel {
-    fn recreate_observation<C>(&mut self, context: &C)
-    where
-        C: ObservationContext,
-    {
-        self.observation = ObservationState::Idle;
-
-        if self.source.topic().is_empty() {
-            return;
-        }
-
-        match create_observation(context, self.source.topic()) {
-            Ok((observation, repaint)) => {
-                self.observation = ObservationState::Observing(Box::new(ObservedTopic {
-                    observation,
-                    _repaint: repaint,
-                    render_cache: RenderedRecordCache::default(),
-                }));
-            }
-            Err(error) => {
-                self.observation = ObservationState::Error(format!("{error:#}"));
-            }
-        }
     }
 }
 
@@ -250,23 +212,6 @@ fn render_json(value: &Value, pretty: bool) -> String {
     rendered.unwrap_or_else(|error| format!("failed to render JSON: {error}"))
 }
 
-fn create_observation(
-    context: &impl ObservationContext,
-    topic: &str,
-) -> Result<(DynamicTopicObservation, ObservationRepaint), Report> {
-    let runtime_handle = context.backend().runtime_handle().clone();
-    // ros_z_debug spawns observation tasks internally and needs a current runtime.
-    let _runtime_context = runtime_handle.enter();
-    let observation = context
-        .backend()
-        .observer()
-        .observe_dynamic(topic)
-        .wrap_err("failed to create dynamic topic observation")?
-        .spawn();
-    let repaint = observation.repaint_on_updates(context);
-    Ok((observation, repaint))
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -276,7 +221,7 @@ mod tests {
 
     use crate::{backend::RobotBackend, panel::PanelCreationContext};
 
-    use super::{ObservationState, Panel, RenderedRecordCache, TextPanel};
+    use super::{Panel, RenderedRecordCache, TextPanel};
 
     #[test]
     fn render_cache_reuses_serialized_json_for_unchanged_sample_and_format() {
@@ -313,7 +258,8 @@ mod tests {
                 ".pose.x".to_owned(),
             ),
             pretty: false,
-            observation: ObservationState::Idle,
+            observation: Default::default(),
+            render_cache: Default::default(),
         };
 
         assert_eq!(

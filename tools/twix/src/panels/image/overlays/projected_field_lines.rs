@@ -9,25 +9,20 @@ use coordinate_systems::{Camera, Field, Pixel};
 use eframe::egui::{Color32, Pos2, Stroke};
 use linear_algebra::{Isometry3, Point2, Point3};
 use projection::Pinhole;
-use ros_z::time::Time;
 use ros_z_debug::{
     SampleRecord,
-    query::plan::{Sample, State},
+    query::{Frame, FrameQuery, Input, topic},
 };
 use types::{
-    field_dimensions::FieldDimensions, localization::LocalizationStatus, time_wrapper::TimeWrapper,
+    field_dimensions::FieldDimensions, time_wrapper::TimeWrapper,
     visual_localization::VisualLocalizationFrame,
 };
 
-use super::super::{
-    image_overlay::ImageOverlay,
-    inputs::{OverlayInput, samples, single, tracked, untracked},
-};
+use super::super::image_overlay::ImageOverlay;
 use crate::panels::{
-    camera::{camera_inputs, robot_camera_at},
+    camera::CameraInputs,
     field_markings,
-    localized_image::{CAMERA_GAP, POSE_WINDOW, associations_input, localization_at},
-    map_observation::localization_inputs,
+    localized_image::{LocalizationInputs, associations},
 };
 use twix_visualization::twix_painter::TwixPainter;
 
@@ -42,58 +37,60 @@ pub(in crate::panels::image) struct ProjectedFieldLinesOverlay {
     renderer: gpu::FieldRenderer,
 }
 
+type Associations = Arc<SampleRecord<TimeWrapper<VisualLocalizationFrame>>>;
+
+pub(in crate::panels::image) struct FieldInputs {
+    camera: CameraInputs,
+    localization: LocalizationInputs,
+    dimensions: Input<Option<Arc<SampleRecord<FieldDimensions>>>>,
+    associations: Input<Option<Associations>>,
+}
+
 impl ImageOverlay for ProjectedFieldLinesOverlay {
     type Data = FieldSample;
+    type Inputs = FieldInputs;
 
-    fn inputs() -> Result<Vec<OverlayInput>, Report> {
-        let [dimensions, status, estimate] = localization_inputs(POSE_WINDOW)?;
-        let [calibration, kinematics] = camera_inputs(CAMERA_GAP);
-        Ok(vec![
-            untracked(calibration),
-            tracked(kinematics),
-            tracked(estimate),
-            untracked(status),
-            untracked(dimensions),
-            untracked(associations_input()?),
-        ])
+    fn bind(query: &mut FrameQuery) -> Result<FieldInputs, Report> {
+        Ok(FieldInputs {
+            camera: CameraInputs::new(query),
+            localization: LocalizationInputs::new(query)?,
+            dimensions: query.include(
+                topic::<FieldDimensions>("field_dimensions")
+                    .latched()
+                    .latest(),
+            ),
+            associations: query.include(associations()?.exact()),
+        })
     }
 
-    fn decode(time: Time, inputs: &[State<Vec<Sample>>]) -> Result<Option<FieldSample>, Report> {
-        let [
-            calibration,
-            kinematics,
-            estimates,
-            status,
-            dimensions,
-            associations,
-        ] = inputs
-        else {
-            color_eyre::eyre::bail!("expected six projected field inputs");
-        };
-        let Some(status) = single::<LocalizationStatus>(status)? else {
+    fn decode(inputs: &FieldInputs, frame: &Frame) -> Result<Option<FieldSample>, Report> {
+        let Some(camera) = inputs.camera.get(frame)? else {
             return Ok(None);
         };
-        let status = &status.value;
-        let Some(projection) = FieldProjection::at(
-            samples(calibration)?,
-            samples(kinematics)?,
-            samples(estimates)?,
-            status,
-            time,
-        )?
-        else {
+        let Some((robot_to_field, status)) = inputs.localization.get_with_status(frame)? else {
             return Ok(None);
         };
+        let field_to_camera = camera.extrinsic * robot_to_field.inverse();
+        if !field_to_camera
+            .inner
+            .to_homogeneous()
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Ok(None);
+        }
         // Keep the projection drawable even when optional data fails to decode.
-        let (dimensions, dimensions_error) = optional(single::<FieldDimensions>(dimensions));
-        let (associations, associations_error) =
-            optional(single::<TimeWrapper<VisualLocalizationFrame>>(associations));
+        let (dimensions, dimensions_error) = optional(frame.get(inputs.dimensions));
+        let (associations, associations_error) = optional(frame.get(inputs.associations));
         Ok(Some(FieldSample {
-            projection,
+            projection: FieldProjection {
+                field_to_camera,
+                intrinsics: camera.intrinsic,
+            },
             dimensions: dimensions.map(|record| record.value),
             associations: associations.filter(|record| {
-                let frame = &record.value.inner;
-                frame.epoch == status.epoch && frame.generation == status.generation
+                let marks = &record.value.inner;
+                marks.epoch == status.value.epoch && marks.generation == status.value.generation
             }),
             warning: dimensions_error.or(associations_error),
         }))
@@ -122,17 +119,17 @@ impl ImageOverlay for ProjectedFieldLinesOverlay {
     }
 }
 
-fn optional<T>(result: Result<Option<T>, Report>) -> (Option<T>, Option<Report>) {
+fn optional<T>(result: ros_z_debug::Result<Option<T>>) -> (Option<T>, Option<Report>) {
     match result {
         Ok(value) => (value, None),
-        Err(error) => (None, Some(error)),
+        Err(error) => (None, Some(error.into())),
     }
 }
 
 pub(in crate::panels::image) struct FieldSample {
     projection: FieldProjection,
     dimensions: Option<FieldDimensions>,
-    associations: Option<Arc<SampleRecord<TimeWrapper<VisualLocalizationFrame>>>>,
+    associations: Option<Associations>,
     warning: Option<Report>,
 }
 
@@ -142,34 +139,6 @@ struct FieldProjection {
 }
 
 impl FieldProjection {
-    fn at(
-        calibration: &[Sample],
-        kinematics: &[Sample],
-        estimates: &[Sample],
-        status: &LocalizationStatus,
-        time: Time,
-    ) -> Result<Option<Self>, Report> {
-        let Some(camera) = robot_camera_at(calibration, kinematics, time, CAMERA_GAP)? else {
-            return Ok(None);
-        };
-        let Some(robot_to_field) = localization_at(estimates, time, status)? else {
-            return Ok(None);
-        };
-        let field_to_camera = camera.extrinsic * robot_to_field.inverse();
-        if !field_to_camera
-            .inner
-            .to_homogeneous()
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            field_to_camera,
-            intrinsics: camera.intrinsic,
-        }))
-    }
-
     fn draw_residuals(&self, painter: &TwixPainter<Pixel>, frame: &VisualLocalizationFrame) {
         for association in &frame.associations {
             if !association.detection.inner.iter().all(|v| v.is_finite()) {
@@ -252,13 +221,7 @@ mod tests {
     use std::f32::consts::FRAC_PI_2;
 
     use super::*;
-    use crate::panels::camera::HeadCamera;
-    use crate::panels::image::image_overlay::ImageOverlays;
-    use crate::panels::tests::{sample, tracking_estimate, tracking_status};
-    use kinematics::robot_kinematics::RobotKinematics;
     use linear_algebra::{point, vector};
-    use ros_z_debug::{TargetIdentity, query::plan::Frame};
-    use serde_json::json;
 
     fn renders_field_lines(paint: impl Fn(&TwixPainter<Pixel>)) -> bool {
         use eframe::egui::{Context, Shape};
@@ -279,61 +242,92 @@ mod tests {
             .any(|shape| matches!(shape.shape, Shape::Callback(_)))
     }
 
-    #[test]
-    fn field_lines_render_without_associations() -> Result<(), Report> {
-        let time = Time::from_nanos(20);
-        let camera = sample(
-            "/robot/head_to_left_camera_pixel",
-            1,
-            20,
-            &HeadCamera::new(
-                Isometry3::from_translation(vector![0.0, 0.0, 10.0]),
-                Pinhole::new(nalgebra::vector![100.0, 100.0], point![100.0, 100.0]),
-            ),
-        );
-        let estimate = sample(
-            "/robot/localization/estimate",
-            1,
-            20,
-            &tracking_estimate(20, 0.0),
-        );
-        let status = sample("/robot/localization/status", 1, 20, &tracking_status(20));
-        let mut frame = Frame {
-            primary: sample("/robot/inputs/left_image", 1, 20, &7u64),
-            inputs: vec![
-                State::Pending,
-                State::Ready(vec![sample(
-                    "/robot/robot_kinematics",
-                    1,
-                    20,
-                    &RobotKinematics::default(),
-                )]),
-                State::Ready(vec![estimate]),
-                State::Ready(vec![status]),
-                State::Ready(vec![]),
-                State::Ready(vec![]),
-            ],
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn field_lines_render_without_associations() -> Result<(), Report> {
+        use crate::panels::{
+            camera::HeadCamera,
+            image::{
+                DEFAULT_IMAGE_TOPIC,
+                tests::{TIMEOUT, black_image, image_context},
+            },
+            tests::{tracking_estimate, tracking_status},
         };
-        let mut overlays =
-            ImageOverlays::new(Some(&json!({"projected_field_lines":{"active":true}})));
-        assert_eq!(
-            overlays.inputs(Some(&TargetIdentity::new("/robot")?)).len(),
-            6
-        );
-        let mut renders = |frame: &Frame| {
-            overlays.update(Some(frame));
-            renders_field_lines(|painter| overlays.paint(painter, time))
+        use kinematics::robot_kinematics::RobotKinematics;
+        use ros_z::qos::{QosDurability, QosProfile};
+        use ros_z_debug::query::frame;
+        use types::nv12_image::Nv12Image;
+
+        let (context, images) = image_context(None).await;
+        let node = context.backend.node();
+        let ns = context.backend.namespace();
+        let latched = QosProfile {
+            durability: QosDurability::TransientLocal,
+            ..Default::default()
         };
-        assert!(!renders(&frame));
-        frame.inputs[0] = State::Ready(vec![camera]);
-        assert!(renders(&frame));
-        frame.inputs[5] = State::Failed("associations failed".into());
-        let data = ProjectedFieldLinesOverlay::decode(time, &frame.inputs)?.unwrap();
+        let poses = node
+            .publisher(&format!("{ns}/robot_kinematics"))
+            .build()
+            .await?;
+        let calibration = node
+            .publisher(&format!("{ns}/head_to_left_camera_pixel"))
+            .qos(latched)
+            .build()
+            .await?;
+        let statuses = node
+            .publisher(&format!("{ns}/localization/status"))
+            .qos(latched)
+            .build()
+            .await?;
+        let estimates = node
+            .publisher(&format!("{ns}/localization/estimate"))
+            .build()
+            .await?;
+        let source = topic::<Nv12Image>(DEFAULT_IMAGE_TOPIC).source();
+        let mut query = frame(source.clone());
+        let mut inputs = ProjectedFieldLinesOverlay::bind(&mut query)?;
+        let mut observation = query.observe(&context.backend.query_connection(), &ns)?;
+        assert!(images.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(poses.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(calibration.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(statuses.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(estimates.wait_for_subscribers(1, TIMEOUT).await);
+        let time = node.clock().now();
+        images.publish(time, &black_image(1)).await?;
+        poses.publish(time, &RobotKinematics::default()).await?;
+        statuses
+            .publish(time, &tracking_status(time.as_nanos()))
+            .await?;
+        estimates
+            .publish(time, &tracking_estimate(time.as_nanos(), 0.0))
+            .await?;
+        let camera = HeadCamera::new(
+            Isometry3::from_translation(vector![0.0, 0.0, 10.0]),
+            Pinhole::new(nalgebra::vector![100.0, 100.0], point![100.0, 100.0]),
+        );
+        calibration.publish(time, &camera).await?;
+        let (selected, data) = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(selected) = observation.snapshot()?
+                    && let Some(data) = ProjectedFieldLinesOverlay::decode(&inputs, &selected)?
+                {
+                    return Ok::<_, Report>((selected, data));
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        let overlay = ProjectedFieldLinesOverlay::default();
+        let renders =
+            |data: &FieldSample| renders_field_lines(|painter| overlay.paint(painter, data));
+        assert!(renders(&data));
+        // A handle from another query forces a read error even without a publisher.
+        let mut other = frame(source);
+        inputs.associations = other.include(associations()?.exact());
+        let data = ProjectedFieldLinesOverlay::decode(&inputs, &selected)?.unwrap();
         assert!(ProjectedFieldLinesOverlay::warning(&data).is_some());
-        assert!(renders(&frame));
-        frame.inputs[0] = State::Failed("camera failed".into());
-        assert!(ProjectedFieldLinesOverlay::decode(time, &frame.inputs).is_err());
-        assert!(!renders(&frame));
+        assert!(renders(&data));
+        inputs.camera = CameraInputs::new(&mut other);
+        assert!(ProjectedFieldLinesOverlay::decode(&inputs, &selected).is_err());
         Ok(())
     }
 

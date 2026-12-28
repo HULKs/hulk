@@ -1,10 +1,12 @@
 //! Backend-independent plans over timestamped records.
+mod dynamic;
+mod frame;
 mod live;
 pub mod plan;
 mod plan_observation;
 mod projection;
 pub mod remote;
-pub(crate) mod typed;
+mod typed;
 
 use crate::{Error, Result};
 use plan::QueryPlan;
@@ -13,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::{fmt::Display, sync::Arc};
 use tokio::sync::watch;
 
+pub use dynamic::{DynamicObservation, DynamicQuery, DynamicTopic, dynamic};
+pub use frame::*;
 pub use live::{Live, LiveRetention};
-pub use plan_observation::{
-    PlanObservation, PlanSnapshot, PlanStatus, PlanValue, TypedPlanObservation, TypedPlanSnapshot,
-};
+pub use plan_observation::{PlanObservation, PlanSnapshot, PlanStatus};
 pub use projection::{ProjectionError, TimeEncoding, TimeProjection};
 pub use remote::RemoteMcap;
 pub use typed::{Connection, decode_record};
@@ -132,23 +134,6 @@ pub struct RawRecord {
     pub source_time: Time,
     pub log_time: Option<Time>,
     pub data: Arc<[u8]>,
-}
-
-/// Cardinality-preserving accessor for temporal selections used by interpolation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TemporalMatch<T> {
-    Exact(T),
-    Before(T),
-    Bracket { before: T, after: T },
-}
-
-impl<T> TemporalMatch<T> {
-    pub fn last(&self) -> &T {
-        match self {
-            Self::Exact(value) | Self::Before(value) => value,
-            Self::Bracket { after, .. } => after,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

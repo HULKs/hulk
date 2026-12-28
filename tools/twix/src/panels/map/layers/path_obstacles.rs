@@ -1,41 +1,39 @@
-use std::sync::Arc;
-
 use behavior_node::node::Blackboard;
 use color_eyre::Result;
 use eframe::epaint::{Color32, Stroke};
 
 use coordinate_systems::Ground;
-use ros_z_debug::{SampleRecord, TopicObservation};
-use types::{field_dimensions::FieldDimensions, path_obstacles::PathObstacleShape};
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, topic},
+};
+use types::path_obstacles::PathObstacleShape;
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct PathObstacles {
-    blackboard: TopicObservation<Blackboard>,
+    blackboard: Latest<Blackboard>,
 }
 
-impl Layer<Ground> for PathObstacles {
+impl Layer for PathObstacles {
+    type Space = Ground;
+    type Dimensions = ();
     const NAME: &'static str = "Path Obstacles";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let blackboard = backend
-            .observer()
-            .observe_typed("behavior/blackboard")
-            .expect("failed to construct blackboard observer")
-            .spawn();
-
-        Self { blackboard }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            blackboard: query.include(topic::<Blackboard>("behavior/blackboard").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Ground>,
-        _field_dimensions: &FieldDimensions,
+        _field_dimensions: &(),
     ) -> Result<()> {
-        let latest_blackboard_sample = self.blackboard.latest();
+        let latest_blackboard_sample = frame.get(self.blackboard)?;
 
         let Some(SampleRecord {
             value: blackboard, ..

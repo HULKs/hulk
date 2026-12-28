@@ -1,22 +1,24 @@
-use std::sync::Arc;
-
 use color_eyre::Result;
 use types::field_dimensions::FieldDimensions;
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::Layer;
+use ros_z_debug::query::{Frame, FrameQuery};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct Field {}
 
-impl Layer<coordinate_systems::Field> for Field {
+impl Layer for Field {
+    type Space = coordinate_systems::Field;
+    type Dimensions = FieldDimensions;
     const NAME: &'static str = "Field";
 
-    fn new(_backend: Arc<RobotBackend>) -> Self {
-        Self {}
+    fn new(_query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {})
     }
 
     fn paint(
         &self,
+        _frame: &Frame,
         painter: &TwixPainter<coordinate_systems::Field>,
         field_dimensions: &FieldDimensions,
     ) -> Result<()> {

@@ -3,23 +3,14 @@ use std::sync::Arc;
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::Ui;
-use ros_z::time::Time;
 use ros_z_debug::{
     SampleRecord,
-    query::{
-        TimeProjection,
-        plan::{InputSpec, Sample, Selection, State},
-    },
+    query::{Frame, FrameQuery, Input, topic},
 };
 use twix_visualization::twix_painter::TwixPainter;
 use types::object_detection::{Object, RobocupObjectLabel};
 
-use super::super::{
-    image_overlay::ImageOverlay,
-    inputs::{OverlayInput, single, tracked},
-};
-use crate::panels::sample::source;
-
+use super::super::image_overlay::ImageOverlay;
 use super::{confidence_ui, prediction_colors};
 
 pub(in crate::panels::image) struct ObjectDetectionOverlay {
@@ -38,16 +29,14 @@ type Detections = Vec<Object<RobocupObjectLabel>>;
 
 impl ImageOverlay for ObjectDetectionOverlay {
     type Data = Arc<SampleRecord<Detections>>;
+    type Inputs = Input<Option<Self::Data>>;
 
-    fn inputs() -> Result<Vec<OverlayInput>, Report> {
-        Ok(vec![tracked(InputSpec {
-            source: source::<Detections>("detected_objects", TimeProjection::SourceTime).into(),
-            selection: Selection::Exact,
-        })])
+    fn bind(query: &mut FrameQuery) -> Result<Self::Inputs, Report> {
+        Ok(query.prefer(topic::<Detections>("detected_objects").exact()))
     }
 
-    fn decode(_time: Time, inputs: &[State<Vec<Sample>>]) -> Result<Option<Self::Data>, Report> {
-        single(&inputs[0])
+    fn decode(input: &Self::Inputs, frame: &Frame) -> Result<Option<Self::Data>, Report> {
+        Ok(frame.get(*input)?)
     }
 
     fn dropdown_ui(&mut self, ui: &mut Ui) {

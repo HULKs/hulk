@@ -1,5 +1,8 @@
 use super::{MapGizmos, Settings, ViewerData, convert_point};
 use bevy::prelude::*;
+use coordinate_systems::{Field, Robot};
+use linear_algebra::Isometry3;
+use types::visual_localization::VisualLocalizationFrame;
 
 const COLOR: Color = Color::srgb(1.0, 0.1, 0.72);
 
@@ -11,17 +14,25 @@ pub(super) fn update(
     if !settings.associations {
         return;
     }
-    let (Some(frame), Some(camera), Some(robot_to_field)) = (
-        &data.field_mark_associations,
-        &data.camera_geometry,
-        data.localization,
-    ) else {
-        return;
-    };
-    let camera_to_field = robot_to_field * camera.extrinsic.inverse();
+    for &(start, end) in &data.field_mark_associations {
+        gizmos.line(start, end, COLOR);
+        for (center, size) in [(start, 0.07), (end, 0.1)] {
+            for offset in [Vec3::X * size, Vec3::Z * size] {
+                gizmos.line(center - offset, center + offset, COLOR);
+            }
+        }
+    }
+}
+
+pub(super) fn project(
+    frame: &VisualLocalizationFrame,
+    robot_to_field: Isometry3<Robot, Field>,
+) -> Vec<(Vec3, Vec3)> {
+    let camera_to_field = robot_to_field * frame.robot_to_camera.inverse();
     let origin = camera_to_field.translation();
-    for association in &frame.value.inner.associations {
-        let ray = camera_to_field * camera.intrinsic.bearing(association.detection);
+    let mut segments = Vec::with_capacity(frame.associations.len());
+    for association in &frame.associations {
+        let ray = camera_to_field * frame.camera_intrinsic.bearing(association.detection);
         let depth = -origin.z() / ray.z();
         if !depth.is_finite() || depth <= 0.0 {
             continue;
@@ -33,11 +44,7 @@ pub(super) fn update(
         if !start.is_finite() || !end.is_finite() {
             continue;
         }
-        gizmos.line(start, end, COLOR);
-        for (center, size) in [(start, 0.07), (end, 0.1)] {
-            for offset in [Vec3::X * size, Vec3::Z * size] {
-                gizmos.line(center - offset, center + offset, COLOR);
-            }
-        }
+        segments.push((start, end));
     }
+    segments
 }

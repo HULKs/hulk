@@ -10,7 +10,7 @@ use crate::replay::ReplaySession;
 use color_eyre::{Result, eyre::Context as _};
 use ros_z::{context::ContextBuilder, graph::Graph, node::Node, prelude::*};
 use ros_z_debug::{
-    TopicObserver, TopicObserverOptions,
+    TargetIdentity,
     query::{Connection, Cursor, CursorHandle, Live, LiveRetention, RemoteMcap, TopicList},
 };
 use tokio::runtime::Handle;
@@ -20,8 +20,7 @@ pub struct RobotBackend {
     runtime_handle: Handle,
     context: Arc<Context>,
     node: Arc<Node>,
-    observer: TopicObserver,
-    namespace: Mutex<String>,
+    namespace: Mutex<TargetIdentity>,
     connection_generation: AtomicU64,
     replay: Mutex<ReplaySession>,
     connection: Mutex<Connection>,
@@ -58,21 +57,18 @@ impl RobotBackend {
                 .await
                 .wrap_err("failed to create Twix ROS-Z node")?,
         );
-        let options = TopicObserverOptions::with_namespace(namespace.clone())
+        let namespace = TargetIdentity::new(namespace)
             .wrap_err("failed to configure initial Twix namespace")?;
-        let observer = TopicObserver::new(Arc::clone(&node), options);
         let live = Arc::new(Live::new(Arc::clone(&node), LiveRetention::default()));
         let connection = Connection {
             backend: live.clone(),
             cursor: CursorHandle::new(Cursor::Live),
         };
-        observer.set_backend(connection.clone());
 
         Ok(Self {
             runtime_handle,
             context,
             node,
-            observer,
             namespace: Mutex::new(namespace),
             connection_generation: AtomicU64::new(0),
             replay: Mutex::new(Default::default()),
@@ -91,10 +87,6 @@ impl RobotBackend {
 
     pub fn graph(&self) -> &Graph {
         self.context.graph().as_ref()
-    }
-
-    pub fn observer(&self) -> &TopicObserver {
-        &self.observer
     }
 
     pub fn query_connection(&self) -> Connection {
@@ -124,7 +116,6 @@ impl RobotBackend {
     }
 
     fn set_connection(&self, connection: Connection) {
-        self.observer.set_backend(connection.clone());
         let mut current = self.connection.lock().expect("connection mutex");
         *current = connection;
         self.connection_generation.fetch_add(1, Ordering::Relaxed);
@@ -134,7 +125,8 @@ impl RobotBackend {
         self.namespace
             .lock()
             .expect("namespace mutex should not be poisoned")
-            .clone()
+            .namespace()
+            .to_owned()
     }
 
     pub fn namespaces(&self) -> Vec<String> {
@@ -150,13 +142,11 @@ impl RobotBackend {
     }
 
     pub fn set_namespace(&self, namespace: String) -> Result<()> {
-        self.observer
-            .set_namespace(namespace.clone())
-            .wrap_err("failed to set Twix target namespace")?;
-        *self
-            .namespace
+        self.namespace
             .lock()
-            .expect("namespace mutex should not be poisoned") = namespace;
+            .expect("namespace mutex should not be poisoned")
+            .set_namespace(namespace)
+            .wrap_err("failed to set Twix target namespace")?;
         Ok(())
     }
 
@@ -224,6 +214,11 @@ mod tests {
                 .unwrap();
             assert_eq!(backend.node().namespace(), "/_twix");
             assert_eq!(backend.namespace(), "/target");
+            assert!(backend.set_namespace("/invalid/*".into()).is_err());
+            assert_eq!(backend.namespace(), "/target");
+            backend.set_namespace("/other".into()).unwrap();
+            assert_eq!(backend.namespace(), "/other");
+            assert_eq!(backend.node().namespace(), "/_twix");
             return;
         }
 

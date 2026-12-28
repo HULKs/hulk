@@ -1,5 +1,4 @@
 mod history;
-mod status;
 
 use std::time::Duration;
 
@@ -202,7 +201,7 @@ impl Panel for PlotPanel {
                     .suffix(" s"),
             )
             .on_hover_text(
-                "Changing history starts a new buffer. All samples in the selected time window are retained.",
+                "Changing history starts a new query. The backend may limit the number of samples.",
             );
             if ui
                 .add_enabled(!self.paused, Button::new("Add item"))
@@ -222,8 +221,7 @@ impl Panel for PlotPanel {
     }
 
     fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
-        // The backend changes relative-topic namespaces globally. Drop the old
-        // snapshots, including paused data, before displaying the new target.
+        // A seek or target change invalidates even a paused snapshot.
         self.reconcile(&context);
         if !self.paused {
             self.history.refresh();
@@ -252,8 +250,17 @@ impl Panel for PlotPanel {
                                 {
                                     remove = Some(line.id);
                                 }
-                                let info =
-                                    ui.button(egui_material_icons::icons::ICON_INFO.codepoint);
+                                let (status, warning) = self.history.status(line.source.topic());
+                                let info = if warning || line.data.gaps > 0 {
+                                    ui.button(
+                                        RichText::new(
+                                            egui_material_icons::icons::ICON_WARNING.codepoint,
+                                        )
+                                        .color(ui.visuals().warn_fg_color),
+                                    )
+                                } else {
+                                    ui.button(egui_material_icons::icons::ICON_INFO.codepoint)
+                                };
                                 // Drawing style only affects display, so it remains
                                 // editable while paused, like colors.
                                 if ui
@@ -279,14 +286,13 @@ impl Panel for PlotPanel {
                                     line.source.field_path(),
                                     &mut line.data,
                                 );
-                                let status = self.history.status(line.source.topic());
                                 let max_info_width = (ui.ctx().content_rect().width()
                                     - Frame::popup(ui.style()).total_margin().sum().x)
                                     .max(0.0);
                                 let show_info = |ui: &mut Ui| {
                                     ui.set_max_width(max_info_width);
-                                    ui.add(Label::new(&status).wrap());
                                     ui.label(format!("{} gaps", line.data.gaps));
+                                    ui.add(Label::new(&status).wrap());
                                     if let Some(issue) = &line.data.issue {
                                         ui.add(
                                             Label::new(
@@ -434,9 +440,58 @@ fn valid_history_seconds(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use eframe::egui::Context;
+    use ros_z::time::Time;
+    use ros_z_debug::query::Cursor;
     use serde_json::json;
 
-    use super::{DrawStyle, SavedLine};
+    use crate::{
+        backend::RobotBackend,
+        panel::{Panel, PanelCreationContext, PanelUiContext},
+    };
+
+    use super::{DrawStyle, PlotPanel, SavedLine};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn pause_survives_playback_but_not_seek_or_target_changes() {
+        let backend = Arc::new(
+            RobotBackend::isolated_for_test(tokio::runtime::Handle::current(), "/robot".into())
+                .await
+                .unwrap(),
+        );
+        let egui = Context::default();
+        let cursor = backend.query_connection().cursor;
+        cursor.set(Cursor::At(Time::from_nanos(1)));
+        let mut panel = PlotPanel::new(PanelCreationContext {
+            backend: backend.clone(),
+            value: Some(&json!({"lines": [{"topic": "count"}]})),
+            egui_context: egui.clone(),
+        });
+        let context = PanelUiContext {
+            backend: &backend,
+            egui_context: &egui,
+        };
+        panel.toggle_pause();
+        cursor.advance(Time::from_nanos(2));
+        panel.reconcile(&context);
+        assert!(panel.paused);
+
+        cursor.set(Cursor::At(Time::from_nanos(3)));
+        panel.reconcile(&context);
+        assert!(!panel.paused);
+
+        panel.toggle_pause();
+        backend.set_namespace("/other".into()).unwrap();
+        panel.reconcile(&context);
+        assert!(!panel.paused);
+
+        panel.toggle_pause();
+        backend.use_live();
+        panel.reconcile(&context);
+        assert!(!panel.paused);
+    }
 
     #[test]
     fn layouts_without_a_style_draw_lines() {

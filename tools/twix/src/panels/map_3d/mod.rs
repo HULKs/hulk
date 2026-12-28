@@ -1,4 +1,4 @@
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use bevy::{camera_controller::pan_orbit_camera::prelude::PanOrbitCamera, prelude::*};
 use color_eyre::Result;
@@ -9,25 +9,22 @@ use egui_material_icons::icons::ICON_MAP;
 use kinematics::robot_kinematics::RobotKinematics;
 use linear_algebra::Isometry3;
 use ros_z_debug::{
-    SampleRecord,
-    query::{
-        Cursor, TimeEncoding, TimeProjection, decode_record,
-        plan::{self, Expr, Frame, InputSpec, Sample, Selection, Source},
-    },
+    SampleRecord, TargetIdentity, TopicReference,
+    query::{FrameQuery, Input, frame, plan::Sample, topic},
 };
-use ros2::sensor_msgs::image::Image as RosImage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use types::{
-    field_dimensions::FieldDimensions, localization::LocalizationStatus, time_wrapper::TimeWrapper,
-    visual_localization::VisualLocalizationFrame as FieldMarkAssociations, world_state::BallState,
+    field_dimensions::FieldDimensions, localization::LocalizationEstimate,
+    time_wrapper::TimeWrapper, visual_localization::VisualLocalizationFrame,
+    world_state::BallState,
 };
 
 use super::{
-    camera::{RobotCamera, camera_inputs, robot_camera_at},
-    localized_image::{CAMERA_GAP, POSE_WINDOW, associations_input, localization_at},
-    map_observation::{DIMENSIONS, ESTIMATE, MapObservation, STATUS, base_inputs, input, samples},
-    sample::source,
+    camera::{CameraInputs, RobotCamera},
+    image::{DEFAULT_IMAGE_TOPIC, image_source, is_nv12},
+    localized_image::{LocalizationInputs, associations},
+    presentation::Presentation,
 };
 use crate::{
     panel::{Panel, PanelCreationContext, PanelUiContext},
@@ -66,6 +63,16 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    fn needs_pose(&self) -> bool {
+        self.robot || self.camera || self.associations
+    }
+
+    fn has_dynamic_layers(&self) -> bool {
+        self.needs_pose() || self.ball
+    }
+}
+
 #[derive(Default, Resource)]
 struct ViewerData {
     field_dimensions: Option<Arc<SampleRecord<FieldDimensions>>>,
@@ -73,176 +80,148 @@ struct ViewerData {
     robot_kinematics: Option<Arc<SampleRecord<RobotKinematics>>>,
     camera_geometry: Option<RobotCamera>,
     camera_frame: Option<Sample>,
-    field_mark_associations: Option<Arc<SampleRecord<TimeWrapper<FieldMarkAssociations>>>>,
+    field_mark_associations: Vec<(Vec3, Vec3)>,
     ball: Option<BallState>,
+    errors: Vec<String>,
 }
 
-struct Slots {
-    kinematics: [usize; 2],
-    geometry: Option<[usize; 2]>,
-    associations: Option<usize>,
-    ball: Option<usize>,
-}
-
-fn push(inputs: &mut Vec<InputSpec>, input: InputSpec) -> usize {
-    let slot = inputs.len();
-    inputs.push(input);
-    slot
-}
-
-fn camera_anchor(
-    live: bool,
-    required: &[InputSpec],
-    fallback: Expr<Option<Sample>>,
-) -> Result<Expr<Option<Sample>>> {
-    let images = Source::from(source::<RosImage>(
-        "inputs/left_image",
-        TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?,
-    ));
-    let image = if live {
-        let candidate = images.latest_within(plan::cursor(), Duration::from_millis(500), required);
-        // Turn pending or failed inputs into a missing time so or_else can use the pose.
-        images.exact(plan::available([candidate.effective_time()]).min())
-    } else {
-        images.latest(plan::cursor())
-    };
-    Ok(image.or_else(fallback))
-}
+type SingleInput<T> = Input<Option<Arc<SampleRecord<T>>>>;
 
 struct Observations {
-    camera: bool,
-    slots: Slots,
-    live: bool,
-    frame: MapObservation,
+    image: Option<(String, bool)>,
+    presentation: Presentation,
+    dimensions: SingleInput<FieldDimensions>,
+    localization: Option<LocalizationInputs>,
+    kinematics: Option<SingleInput<RobotKinematics>>,
+    camera: Option<CameraInputs>,
+    associations: Option<SingleInput<TimeWrapper<VisualLocalizationFrame>>>,
+    ball: Option<SingleInput<Option<BallState>>>,
 }
 
 impl Observations {
-    fn live(context: &impl ObservationContext) -> bool {
-        context
-            .backend()
-            .query_connection()
-            .cursor
-            .position()
-            .cursor
-            == Cursor::Live
+    fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
+        let image = if settings.camera {
+            let target = TargetIdentity::new(context.backend().namespace())?;
+            let name = TopicReference::new(DEFAULT_IMAGE_TOPIC)?.resolve(&target)?;
+            let nv12 = is_nv12(context, &name);
+            Some((name, nv12))
+        } else {
+            None
+        };
+        let marks = settings.associations.then(associations).transpose()?;
+        let dimensions = topic::<FieldDimensions>("field_dimensions").latched();
+        let mut query = if settings.needs_pose() {
+            let estimates = topic::<LocalizationEstimate>("localization/estimate")
+                .timestamp(".time")?
+                .source();
+            let images = image
+                .as_ref()
+                .map(|(name, nv12)| image_source(name, *nv12))
+                .transpose()?;
+            match (images, marks.as_ref()) {
+                (Some(images), Some(marks)) => {
+                    frame(images).fallback(marks.source()).fallback(estimates)
+                }
+                (Some(images), None) => frame(images).fallback(estimates),
+                (None, Some(marks)) => frame(marks.source()).fallback(estimates),
+                (None, None) => frame(estimates),
+            }
+            .fallback_to_inputs()
+            .max_lag(Duration::from_millis(500))
+        } else {
+            FrameQuery::from_inputs()
+        };
+        let localization = settings
+            .needs_pose()
+            .then(|| LocalizationInputs::new(&mut query))
+            .transpose()?;
+        let camera = settings.camera.then(|| CameraInputs::new(&mut query));
+        let associations = marks.map(|marks| query.prefer(marks.exact()));
+        let dimensions = query.include(dimensions.latest());
+        let kinematics = settings.robot.then(|| {
+            query.include(topic::<RobotKinematics>("robot_kinematics").nearest(Duration::MAX))
+        });
+        let ball = settings
+            .ball
+            .then(|| query.include(topic::<Option<BallState>>("ball_state").latest()));
+        Ok(Self {
+            image,
+            presentation: Presentation::new(context, query)?,
+            dimensions,
+            localization,
+            kinematics,
+            camera,
+            associations,
+            ball,
+        })
     }
 
-    fn new(context: &impl ObservationContext, settings: &Settings) -> Result<Self> {
-        let (mut primary, mut inputs) = base_inputs(POSE_WINDOW)?;
-        let live = Self::live(context);
-        let before = InputSpec {
-            source: source::<RobotKinematics>("robot_kinematics", TimeProjection::SourceTime)
-                .into(),
-            selection: Selection::latest(),
+    fn is_bound(&self, context: &impl ObservationContext) -> bool {
+        self.presentation.is_bound(context)
+            && self
+                .image
+                .as_ref()
+                .is_none_or(|(topic, nv12)| is_nv12(context, topic) == *nv12)
+    }
+
+    fn update(&mut self, context: &impl ObservationContext) -> Result<Option<ViewerData>> {
+        let Some(frame) = self.presentation.update(context)? else {
+            return Ok(None);
         };
-        let after = InputSpec {
-            source: before.source.clone(),
-            selection: Selection::After {
-                count: NonZeroUsize::MIN,
-            },
+        let mut data = ViewerData {
+            errors: frame.diagnostics().to_vec(),
+            ..default()
         };
-        let kinematics = [before, after].map(|input| push(&mut inputs, input));
-        let geometry = if settings.camera || settings.associations {
-            let [calibration, kinematics] = camera_inputs(CAMERA_GAP);
-            if settings.camera {
-                primary = camera_anchor(
-                    live,
-                    &[
-                        inputs[ESTIMATE].clone(),
-                        calibration.clone(),
-                        kinematics.clone(),
-                    ],
-                    primary,
-                )?;
-            }
-            Some([calibration, kinematics].map(|input| push(&mut inputs, input)))
-        } else {
-            None
+        let Some(primary) = frame.primary() else {
+            return Ok(Some(data));
         };
-        let associations = if settings.associations {
-            Some(push(&mut inputs, associations_input()?))
-        } else {
-            None
-        };
-        let ball = if settings.ball {
-            let source = source::<Option<BallState>>("ball_state", TimeProjection::SourceTime);
-            Some(push(
-                &mut inputs,
-                InputSpec {
-                    source: source.into(),
-                    selection: Selection::latest(),
-                },
-            ))
-        } else {
-            None
-        };
-        Ok(Self {
-            live,
-            slots: Slots {
-                kinematics,
-                geometry,
-                associations,
-                ball,
-            },
-            camera: settings.camera,
-            frame: MapObservation::new(context, primary.attach(inputs))?,
-        })
+        let localization = self
+            .localization
+            .as_ref()
+            .and_then(|inputs| data.optional("Localization", inputs.get_with_status(&frame)));
+        data.localization = localization.as_ref().map(|(pose, _)| *pose);
+        data.field_dimensions = data.optional("Field dimensions", frame.get(self.dimensions));
+        if let Some(input) = self.kinematics {
+            data.robot_kinematics = data.optional("Robot kinematics", frame.get(input));
+        }
+        if let Some(camera) = &self.camera
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|(topic, _)| *topic == primary.topic.name)
+        {
+            data.camera_frame = Some(primary.clone());
+            data.camera_geometry = data.optional("Camera", camera.get(&frame));
+        }
+        if let (Some(input), Some((pose, status))) = (self.associations, localization)
+            && let Some(marks) = data.optional("Associations", frame.get(input))
+            && marks.value.inner.epoch == status.value.epoch
+            && marks.value.inner.generation == status.value.generation
+        {
+            data.field_mark_associations = associations::project(&marks.value.inner, pose);
+        }
+        if let Some(input) = self.ball {
+            data.ball = data
+                .optional("Ball", frame.get(input))
+                .and_then(|record| record.value);
+        }
+        Ok(Some(data))
     }
 }
 
 impl ViewerData {
-    fn from_frame(frame: &Frame, slots: &Slots) -> Result<Self> {
-        let time = frame.primary.record.time;
-        let status = input::<LocalizationStatus>(frame, STATUS)?;
-        let status = status.as_ref().map(|record| &record.value);
-        let poses = samples(frame, ESTIMATE)?;
-        let localization = match status {
-            Some(status) => localization_at(poses, time, status)?,
-            None => None,
-        };
-        let mut candidates = slots
-            .kinematics
-            .map(|slot| samples(frame, slot).ok()?.first());
-        // Stable ordering favors the preceding sample on ties.
-        candidates.sort_by_key(|sample| sample.map(|sample| sample.record.time.abs_diff(time)));
-        let robot_kinematics = candidates
-            .into_iter()
-            .flatten()
-            .find_map(|sample| decode_record(&sample.record, &sample.topic).ok());
-        let camera_geometry = slots.geometry.and_then(|[calibration, kinematics]| {
-            robot_camera_at(
-                samples(frame, calibration).ok()?,
-                samples(frame, kinematics).ok()?,
-                time,
-                CAMERA_GAP,
-            )
-            .ok()?
-        });
-        let field_mark_associations = slots.associations.and_then(|slot| {
-            let status = status?;
-            input::<TimeWrapper<FieldMarkAssociations>>(frame, slot)
-                .ok()?
-                .filter(|record| {
-                    record.value.inner.epoch == status.epoch
-                        && record.value.inner.generation == status.generation
-                })
-        });
-        let ball = slots
-            .ball
-            .and_then(|slot| input::<Option<BallState>>(frame, slot).unwrap_or_default())
-            .and_then(|record| record.value);
-        let camera_frame = (frame.primary.topic.type_info
-            == <RosImage as ros_z::Message>::type_info())
-        .then(|| frame.primary.clone());
-        Ok(Self {
-            field_dimensions: input(frame, DIMENSIONS).unwrap_or_default(),
-            localization,
-            robot_kinematics,
-            camera_geometry,
-            camera_frame,
-            field_mark_associations,
-            ball,
-        })
+    fn optional<T>(
+        &mut self,
+        label: &str,
+        result: Result<Option<T>, impl std::fmt::Display>,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.errors.push(format!("{label}: {error}"));
+                None
+            }
+        }
     }
 }
 
@@ -259,6 +238,46 @@ pub struct Map3DPanel {
     settings: Settings,
     widget: Option<BevyWidget>,
     observations: Option<Observations>,
+}
+
+fn sync_observations(
+    world: &mut World,
+    observations: &mut Option<Observations>,
+    settings: &Settings,
+    context: &impl ObservationContext,
+) -> Result<()> {
+    let mut current = world.resource_mut::<Settings>();
+    // Field visibility alone doesn't change the sources of a running scene.
+    if current.field != settings.field && settings.has_dynamic_layers() {
+        current.field = settings.field;
+    }
+    let changed = current.set_if_neq(settings.clone());
+    if !settings.field && !settings.has_dynamic_layers() {
+        if observations.take().is_some() || changed {
+            world.insert_resource(ViewerData::default());
+        }
+        return Ok(());
+    }
+    let rebound = observations
+        .as_ref()
+        .is_some_and(|obs| !obs.is_bound(context));
+    if rebound {
+        world.insert_resource(ViewerData::default());
+    } else if changed {
+        world.resource_mut::<ViewerData>().errors.clear();
+    }
+    if observations.is_none() || rebound || changed {
+        // Acquire shared feeds before releasing the previous observation.
+        *observations = Some(Observations::new(context, settings).inspect_err(|_| {
+            *observations = None;
+        })?);
+    }
+    if let Some(obs) = observations
+        && let Some(data) = obs.update(context)?
+    {
+        world.insert_resource(data);
+    }
+    Ok(())
 }
 
 impl Panel for Map3DPanel {
@@ -330,47 +349,15 @@ impl Panel for Map3DPanel {
             ));
             return;
         };
-        let binding_changed = self
-            .observations
-            .as_ref()
-            .is_some_and(|observations| !observations.frame.is_bound(&context));
-        if binding_changed {
-            widget
-                .bevy_app
-                .world_mut()
-                .insert_resource(ViewerData::default());
+        let world = widget.bevy_app.world_mut();
+        if let Err(error) =
+            sync_observations(world, &mut self.observations, &self.settings, &context)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
         }
-        if self.observations.as_ref().is_none_or(|observations| {
-            binding_changed
-                || observations.camera != self.settings.camera
-                || observations.slots.associations.is_some() != self.settings.associations
-                || observations.slots.ball.is_some() != self.settings.ball
-                || observations.live != Observations::live(&context)
-        }) {
-            self.observations = match Observations::new(&context, &self.settings) {
-                Ok(observations) => Some(observations),
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                    None
-                }
-            };
+        for error in &world.resource::<ViewerData>().errors {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if let Some(observations) = &mut self.observations {
-            match observations.frame.update(observations.live, |frame| {
-                ViewerData::from_frame(frame, &observations.slots)
-            }) {
-                Ok(Some(data)) => widget.bevy_app.world_mut().insert_resource(data),
-                Ok(None) => {}
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                }
-            }
-        }
-        widget
-            .bevy_app
-            .world_mut()
-            .resource_mut::<Settings>()
-            .set_if_neq(self.settings.clone());
         let response = ui.add(&mut *widget);
         if let Some(error) = camera::image_error(widget.bevy_app.world_mut()) {
             ui.new_child(UiBuilder::new().max_rect(response.rect))
@@ -385,108 +372,5 @@ fn position_camera_once(
     for (mut transform, mut camera) in &mut cameras {
         *transform = Transform::from_xyz(4.0, 6.0, 7.0).looking_at(Vec3::ZERO, Vec3::Y);
         camera.last_anchor_depth = -(transform.translation.length() as f64);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::panels::{
-        map_observation::DisplayedFrame,
-        tests::{sample, tracking_estimate, tracking_status},
-    };
-    use linear_algebra::{Isometry2, point};
-    use ros_z::time::Time;
-    use ros_z_debug::query::plan::{State, Value as PlanValue};
-
-    fn frame(time: i64, x: f64) -> Frame {
-        let estimate = tracking_estimate(time, x);
-        let status = tracking_status(time);
-        let ball = Some(BallState {
-            ball_in_field: point![x as f32, 1.0],
-            ..BallState::new_at_center(Isometry2::identity())
-        });
-        Frame {
-            primary: sample("/image", time as u64, time, &RosImage::default()),
-            inputs: vec![
-                State::Ready(vec![]),
-                State::Ready(vec![sample("/status", 2, time, &status)]),
-                State::Ready(vec![sample("/estimate", 3, time, &estimate)]),
-                State::Ready(vec![]),
-                State::Ready(vec![]),
-                State::Ready(vec![sample("/ball", 4, time, &ball)]),
-            ],
-        }
-    }
-
-    #[test]
-    fn seeks_replace_the_scene_only_with_a_resolved_frame() -> Result<()> {
-        let slots = Slots {
-            kinematics: [3, 4],
-            geometry: None,
-            associations: None,
-            ball: Some(5),
-        };
-        let mut cached = DisplayedFrame::default();
-        let mut apply =
-            |state| cached.update(&state, |frame| ViewerData::from_frame(frame, &slots));
-        let ready = |frame| State::Ready(PlanValue::Frames(vec![frame]));
-        let t = 1_000_000_000;
-        let first = frame(t, 3.0);
-        let at = |time| {
-            let value = RobotKinematics::default();
-            vec![sample("/robot_kinematics", time as u64, time, &value)]
-        };
-        let mut corrupt = at(t);
-        Arc::get_mut(&mut corrupt[0].record).unwrap().data = Default::default();
-        for (before, after, expected) in [
-            (at(0), vec![], Some(0)),
-            (vec![], at(t + 1), Some(t + 1)),
-            (at(t - 1), at(t + 2), Some(t - 1)),
-            (at(t - 2), at(t + 1), Some(t + 1)),
-            (at(t - 1), at(t + 1), Some(t - 1)),
-            (corrupt, at(t + 1), Some(t + 1)),
-            (vec![], vec![], None),
-        ] {
-            let mut candidate = first.clone();
-            candidate.inputs[3] = State::Ready(before);
-            candidate.inputs[4] = State::Ready(after);
-            let data = apply(ready(candidate))?.unwrap();
-            let selected = data
-                .robot_kinematics
-                .as_ref()
-                .map(|record| record.source_time);
-            assert_eq!(selected, expected.map(Time::from_nanos));
-        }
-        assert!(apply(ready(first.clone()))?.is_none());
-        assert!(apply(State::Pending)?.is_none());
-        assert!(apply(State::Failed("query failed".into())).is_err());
-        let next = frame(10, 1.0);
-        let mut incomplete = next.clone();
-        incomplete.inputs[ESTIMATE] = State::Pending;
-        assert!(apply(ready(incomplete)).is_err());
-        let mut malformed = next.clone();
-        let mut status = samples(&next, STATUS)?[0].clone();
-        Arc::make_mut(&mut status.record).data = Default::default();
-        malformed.inputs[STATUS] = State::Ready(vec![status]);
-        assert!(apply(ready(malformed)).is_err());
-        assert!(apply(ready(first))?.is_none());
-        let data = apply(ready(next.clone()))?.unwrap();
-        assert!(data.robot_kinematics.is_none());
-        assert_eq!(data.localization.unwrap().inner.translation.x, 1.0);
-        assert_eq!(data.ball.unwrap().ball_in_field.x(), 1.0);
-        assert!(Arc::ptr_eq(
-            &data.camera_frame.unwrap().record,
-            &next.primary.record
-        ));
-        let mut without_pose = frame(20, 2.0);
-        without_pose.inputs[ESTIMATE] = State::Ready(vec![]);
-        let data = apply(ready(without_pose))?.unwrap();
-        assert!(data.localization.is_none());
-
-        let empty = State::Ready(PlanValue::Frames(vec![]));
-        assert!(apply(empty.clone())?.unwrap().camera_frame.is_none());
-        assert!(apply(empty)?.is_none());
-        Ok(())
     }
 }

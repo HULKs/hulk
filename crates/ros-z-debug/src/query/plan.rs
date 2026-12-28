@@ -1,29 +1,7 @@
-//! Serializable, bounded expressions over timestamped sources. Storage and payload
+//! Serializable, bounded queries over timestamped sources. Storage and payload
 //! decoding are deliberately outside the evaluator.
-//!
-//! ```rust,no_run
-//! use std::sync::Arc;
-//! use ros_z_debug::query::{Backend, CursorHandle, TimeEncoding, TimeProjection};
-//! use ros_z_debug::query::plan::{self, InputSpec, Selection, Source, State, TopicSource};
-//! # fn example(backend: Arc<dyn Backend>, cursor: CursorHandle) -> ros_z_debug::Result<()> {
-//! let images = Source::from(TopicSource::new("/robot/image",
-//!     TimeProjection::field(".header.stamp", TimeEncoding::RosTime)?));
-//! let objects = Source::from(TopicSource::new("/robot/objects",
-//!     TimeProjection::field(".time", TimeEncoding::RosZTime)?));
-//! let time = plan::available([objects.latest(plan::cursor()).effective_time()]).min();
-//! let observation = images.exact(time).or_else(images.latest(plan::cursor()))
-//!     .attach([InputSpec { source: objects, selection: Selection::Exact }])
-//!     .observe(backend, cursor)?;
-//! if let State::Ready(Some(frame)) = observation.snapshot().state {
-//!     // Payloads are still raw/shared. Decode only the selected image and inputs.
-//!     println!("image time: {:?}", frame.primary.record.time);
-//! }
-//! # Ok(()) }
-//! ```
 use std::{
-    cell::Cell,
     collections::{BTreeSet, HashMap},
-    marker::PhantomData,
     num::NonZeroUsize,
     sync::Arc,
     time::Duration,
@@ -93,11 +71,23 @@ pub enum Selection {
     Bracket { max_gap: Duration },
     /// All records in the inclusive interval `[at - before, at + after]`.
     Window { before: Duration, after: Duration },
-    /// Select the newest eligible record in the lookback window, including both endpoints.
-    LatestWithin { age: Duration },
+    /// Closest record within `max_age`; ties favor the earlier timestamp.
+    Nearest { max_age: Duration },
+    /// Latest record strictly before the timestamp, within `max_age`.
+    BeforeWithin { max_age: Duration },
+    /// Earliest record strictly after the timestamp, within `max_age`.
+    AfterWithin { max_age: Duration },
 }
 
 impl Selection {
+    fn is_history(&self) -> bool {
+        match self {
+            Self::Window { .. } => true,
+            Self::AtOrBefore { count } | Self::After { count } => count.get() > 1,
+            _ => false,
+        }
+    }
+
     pub fn latest() -> Self {
         Self::AtOrBefore {
             count: NonZeroUsize::MIN,
@@ -111,75 +101,62 @@ pub struct InputSpec {
     pub selection: Selection,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-enum Node {
-    Cursor,
-    Select {
-        source: Source,
-        at: Box<Node>,
-        selection: Selection,
-        required: Vec<InputSpec>,
-    },
-    Time(Box<Node>),
-    Available(Vec<Node>),
-    Min(Box<Node>),
-    OrElse(Box<Node>, Box<Node>),
-    Attach {
-        primary: Box<Node>,
-        inputs: Vec<InputSpec>,
-    },
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Requirement {
+    /// Reject primaries without a match.
+    Require,
+    /// Favor live primaries matching more distinct preferred inputs.
+    Prefer,
+    /// Attach matches without affecting primary selection.
+    Include,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Time,
-    Times,
-    Records,
-    Frames,
+/// Choose one frame from ordered primary sources. Replay takes the newest
+/// eligible record at or before the cursor. Live scores within `max_lag`,
+/// breaking ties by newest timestamp and ID.
+pub fn frame(
+    primaries: Vec<Source>,
+    inputs: Vec<(Requirement, InputSpec)>,
+    max_lag: Duration,
+) -> QueryPlan {
+    QueryPlan::new(Query::Frame {
+        primaries,
+        inputs,
+        max_lag,
+        fallback_to_inputs: false,
+    })
+}
+
+/// Select records relative to the cursor.
+pub fn select(source: Source, selection: Selection) -> QueryPlan {
+    QueryPlan::new(Query::Select(InputSpec { source, selection }))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum Query {
+    Select(InputSpec),
+    Frame {
+        primaries: Vec<Source>,
+        inputs: Vec<(Requirement, InputSpec)>,
+        max_lag: Duration,
+        fallback_to_inputs: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueryPlan {
-    root: Node,
+    query: Query,
     max_rows: NonZeroUsize,
 }
 
-#[derive(Clone)]
-pub struct Expr<T> {
-    node: Node,
-    marker: PhantomData<fn() -> T>,
-}
-
-/// A record selection whose required inputs filter candidates before counting.
-#[derive(Clone)]
-pub struct SelectionExpr {
-    source: Source,
-    at: Expr<Option<Time>>,
-    selection: Selection,
-    required: Vec<InputSpec>,
-}
-
-impl<T> Expr<T> {
-    fn new(node: Node) -> Self {
-        Self {
-            node,
-            marker: PhantomData,
-        }
-    }
-
-    pub fn plan(self) -> QueryPlan {
-        QueryPlan {
-            root: self.node,
-            max_rows: NonZeroUsize::new(MAX_ROWS).expect("nonzero response limit"),
-        }
-    }
-}
-
-pub fn cursor() -> Expr<Option<Time>> {
-    Expr::new(Node::Cursor)
-}
-
 impl Source {
+    fn matches_catalog(&self, topic: &TopicInfo, catalog: &[TopicInfo]) -> bool {
+        self.0
+            .iter()
+            .find(|source| catalog.iter().any(|entry| entry.name == source.topic))
+            .is_some_and(|source| source.accepts(topic))
+    }
+
     pub fn first_present(sources: impl IntoIterator<Item = TopicSource>) -> Self {
         Self(sources.into_iter().collect())
     }
@@ -203,99 +180,10 @@ impl Source {
         }
         Ok(())
     }
-
-    pub fn select(&self, selection: Selection, at: Expr<Option<Time>>) -> SelectionExpr {
-        SelectionExpr {
-            source: self.clone(),
-            at,
-            selection,
-            required: vec![],
-        }
-    }
-
-    pub fn latest(&self, at: Expr<Option<Time>>) -> Expr<Option<Sample>> {
-        Expr::new(self.select(Selection::latest(), at).into_expr().node)
-    }
-
-    pub fn exact(&self, at: Expr<Option<Time>>) -> Expr<Option<Sample>> {
-        Expr::new(self.select(Selection::Exact, at).into_expr().node)
-    }
-
-    pub fn latest_within(
-        &self,
-        at: Expr<Option<Time>>,
-        age: Duration,
-        required: &[InputSpec],
-    ) -> Expr<Option<Sample>> {
-        Expr::new(
-            self.select(Selection::LatestWithin { age }, at)
-                .requiring(required.iter().cloned())
-                .into_expr()
-                .node,
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests;
-
-impl Expr<Option<Sample>> {
-    pub fn effective_time(self) -> Expr<Option<Time>> {
-        Expr::new(Node::Time(Box::new(self.node)))
-    }
-
-    pub fn or_else(self, fallback: Self) -> Self {
-        Self::new(Node::OrElse(Box::new(self.node), Box::new(fallback.node)))
-    }
-
-    pub fn attach(self, inputs: impl IntoIterator<Item = InputSpec>) -> Expr<Option<Frame>> {
-        Expr::new(Node::Attach {
-            primary: Box::new(self.node),
-            inputs: inputs.into_iter().collect(),
-        })
-    }
-}
-
-pub fn available(values: impl IntoIterator<Item = Expr<Option<Time>>>) -> Expr<Vec<Time>> {
-    Expr::new(Node::Available(
-        values.into_iter().map(|value| value.node).collect(),
-    ))
-}
-
-impl Expr<Vec<Time>> {
-    pub fn min(self) -> Expr<Option<Time>> {
-        Expr::new(Node::Min(Box::new(self.node)))
-    }
-}
-
-impl SelectionExpr {
-    pub(super) fn into_expr(self) -> Expr<Vec<Sample>> {
-        Expr::new(Node::Select {
-            source: self.source,
-            at: Box::new(self.at.node),
-            selection: self.selection,
-            required: self.required,
-        })
-    }
-
-    pub fn plan(self) -> QueryPlan {
-        self.into_expr().plan()
-    }
-
-    /// Constrain candidate eligibility before selection/counting. Unlike attached
-    /// inputs, a required input with no match rejects that primary candidate.
-    pub fn requiring(mut self, inputs: impl IntoIterator<Item = InputSpec>) -> Self {
-        self.required.extend(inputs);
-        self
-    }
-
-    pub fn attach(self, inputs: impl IntoIterator<Item = InputSpec>) -> Expr<Vec<Frame>> {
-        Expr::new(Node::Attach {
-            primary: Box::new(self.into_expr().node),
-            inputs: inputs.into_iter().collect(),
-        })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State<T> {
@@ -318,8 +206,6 @@ pub struct Frame<R = Sample> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Value<R = Sample> {
-    Time(Option<Time>),
-    Times(Vec<Time>),
     Records(Vec<R>),
     Frames(Vec<Frame<R>>),
 }
@@ -440,6 +326,57 @@ struct Reference {
 pub type LoadedRecord = std::result::Result<Arc<RawRecord>, String>;
 
 impl QueryPlan {
+    fn new(query: Query) -> Self {
+        Self {
+            query,
+            max_rows: NonZeroUsize::new(MAX_ROWS).expect("nonzero response limit"),
+        }
+    }
+
+    fn primaries(&self) -> &[Source] {
+        match &self.query {
+            Query::Select(spec) => std::slice::from_ref(&spec.source),
+            Query::Frame { primaries, .. } => primaries,
+        }
+    }
+
+    fn inputs(&self) -> &[(Requirement, InputSpec)] {
+        match &self.query {
+            Query::Select(_) => &[],
+            Query::Frame { inputs, .. } => inputs,
+        }
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &Source> {
+        self.primaries()
+            .iter()
+            .chain(self.inputs().iter().map(|(_, input)| &input.source))
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = &Source> {
+        let fallback = matches!(
+            self.query,
+            Query::Frame {
+                fallback_to_inputs: true,
+                ..
+            }
+        );
+        let extra = if fallback { self.inputs().len() } else { 0 };
+        self.groups().take(self.primaries().len() + extra)
+    }
+
+    /// With no usable primary (or only stalled live primaries), also consider
+    /// the newest eligible timestamp from any attached source.
+    pub fn fallback_to_inputs(mut self) -> Self {
+        if let Query::Frame {
+            fallback_to_inputs, ..
+        } = &mut self.query
+        {
+            *fallback_to_inputs = true;
+        }
+        self
+    }
+
     /// Limit selected rows before loading payloads, within the backend response limit.
     pub fn with_max_rows(mut self, max_rows: NonZeroUsize) -> Self {
         self.max_rows = max_rows;
@@ -451,7 +388,7 @@ impl QueryPlan {
     pub fn active_sources(&self, catalog: &TopicSnapshot) -> Result<Vec<bool>> {
         let sources = self.sources()?;
         let mut active = vec![false; sources.len()];
-        visit_source_groups(&self.root, &mut |group| {
+        for group in self.groups() {
             if let Some(source) = group.0.iter().find(|source| {
                 catalog
                     .topics
@@ -464,31 +401,49 @@ impl QueryPlan {
                     .expect("collected source");
                 active[index] = true;
             }
-        });
+        }
         Ok(active)
     }
 
     /// Validate remote shape, source identity and independently attached selections.
     /// Index completeness cannot be proven by a client without the recording.
     pub fn validate_result(&self, result: &mut Evaluation, catalog: &[TopicInfo]) -> Result<()> {
-        self.validate()?;
         if !result.valid_for.contains(result.cursor) {
             return Err(query_error("invalid plan validity range"));
         }
         let sources = self.sources()?;
         if result.dependencies.len() > sources.len()
-            || result
-                .dependencies
-                .iter()
-                .any(|d| !sources.contains(&d.source))
+            || result.dependencies.iter().enumerate().any(|(i, d)| {
+                !sources.contains(&d.source)
+                    || result.dependencies[..i]
+                        .iter()
+                        .any(|other| other.source == d.source)
+            })
         {
-            return Err(query_error("unknown plan dependency"));
+            return Err(query_error("unknown or duplicate plan dependency"));
+        }
+        if let Some(missing) = &result.missing
+            && (missing.time > result.cursor
+                || missing.inputs.is_empty()
+                || missing.inputs.len() > self.inputs().len()
+                || missing.inputs.windows(2).any(|pair| pair[0] >= pair[1])
+                || missing
+                    .inputs
+                    .iter()
+                    .any(|&i| !matches!(self.inputs().get(i), Some((Requirement::Require, _)))))
+        {
+            return Err(query_error("invalid missing input diagnostics"));
         }
         let mut count = 0;
+        let mut bytes = 0u64;
         let mut sample = |sample: &mut Sample| -> Result<()> {
             count += 1;
             if count > self.max_rows.get() {
                 return Err(query_error("plan response exceeds record limit"));
+            }
+            bytes = bytes.saturating_add(sample.record.data.len() as u64);
+            if bytes > MAX_PAYLOAD_BYTES {
+                return Err(query_error("plan payload exceeds 32 MiB"));
             }
             let known = catalog
                 .iter()
@@ -505,97 +460,87 @@ impl QueryPlan {
         let State::Ready(value) = &mut result.state else {
             return Ok(());
         };
-        let mut remaining = MAX_NODES;
-        let kind = validate_node(&self.root, &mut remaining)?;
-        fn primary_matches(node: &Node, record: &Sample, catalog: &[TopicInfo]) -> bool {
-            match node {
-                Node::Select { source, .. } => source
-                    .0
-                    .iter()
-                    .find(|source| catalog.iter().any(|topic| topic.name == source.topic))
-                    .is_some_and(|source| source.accepts(&record.topic)),
-                Node::OrElse(a, b) => {
-                    primary_matches(a, record, catalog) || primary_matches(b, record, catalog)
-                }
-                Node::Attach { primary, .. } => primary_matches(primary, record, catalog),
-                _ => false,
+        let mut validate_records = |spec: &InputSpec, records: &mut [Sample], time| -> Result<()> {
+            if !valid_selection(records, time, &spec.selection) {
+                return Err(query_error("invalid temporal selection"));
             }
-        }
-        match (kind, value) {
-            (Kind::Time, Value::Time(_)) => {}
-            (Kind::Times, Value::Times(times)) if times.len() <= MAX_NODES => {}
-            (Kind::Records, Value::Records(records)) => {
-                if single(&self.root) && records.len() > 1 {
-                    return Err(query_error("scalar plan returned multiple records"));
+            for record in records {
+                if !spec.source.matches_catalog(&record.topic, catalog) {
+                    return Err(query_error("plan record source mismatch"));
                 }
-                for record in records {
-                    if !primary_matches(&self.root, record, catalog) {
-                        return Err(query_error("invalid primary source"));
-                    }
-                    sample(record)?;
-                }
+                sample(record)?;
             }
-            (Kind::Frames, Value::Frames(frames)) => {
-                if single(&self.root) && frames.len() > 1 {
-                    return Err(query_error("scalar plan returned multiple frames"));
-                }
-                let Node::Attach { inputs, .. } = &self.root else {
-                    return Err(query_error("invalid frame root"));
+            Ok(())
+        };
+        match (&self.query, value) {
+            (Query::Select(spec), Value::Records(records)) => {
+                validate_records(spec, records, result.cursor)
+            }
+            (Query::Frame { inputs, .. }, Value::Frames(frames)) => {
+                let frame = match frames.as_mut_slice() {
+                    [] => return Ok(()),
+                    [frame] => frame,
+                    _ => return Err(query_error("plan returned multiple frames")),
                 };
-                for frame in frames {
-                    if !primary_matches(&self.root, &frame.primary, catalog) {
-                        return Err(query_error("invalid primary source"));
+                let time = frame.primary.record.time;
+                if time > result.cursor
+                    || !self
+                        .candidates()
+                        .any(|source| source.matches_catalog(&frame.primary.topic, catalog))
+                {
+                    return Err(query_error("invalid frame primary"));
+                }
+                if frame.inputs.len() != inputs.len() {
+                    return Err(query_error("plan input count mismatch"));
+                }
+                for (state, (role, spec)) in frame.inputs.iter_mut().zip(inputs) {
+                    if *role == Requirement::Require
+                        && !matches!(state, State::Ready(records) if !records.is_empty())
+                    {
+                        return Err(query_error("missing required frame input"));
                     }
-                    sample(&mut frame.primary)?;
-                    if frame.inputs.len() != inputs.len() {
-                        return Err(query_error("plan input count mismatch"));
-                    }
-                    for (state, spec) in frame.inputs.iter_mut().zip(inputs) {
-                        if let State::Ready(records) = state {
-                            for record in records.iter_mut() {
-                                sample(record)?;
-                                if !spec
-                                    .source
-                                    .0
-                                    .iter()
-                                    .find(|source| {
-                                        catalog.iter().any(|topic| topic.name == source.topic)
-                                    })
-                                    .is_some_and(|source| source.accepts(&record.topic))
-                                {
-                                    return Err(query_error("plan input source mismatch"));
-                                }
-                            }
-                            if !valid_selection(records, frame.primary.record.time, &spec.selection)
-                            {
-                                return Err(query_error("invalid attached selection"));
-                            }
-                        }
+                    if let State::Ready(records) = state {
+                        validate_records(spec, records, time)?;
                     }
                 }
+                sample(&mut frame.primary)
             }
-            _ => return Err(query_error("plan result type mismatch")),
+            _ => Err(query_error("plan result type mismatch")),
         }
-        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.max_rows.get() > MAX_ROWS {
             return Err(query_error("plan row limit exceeds response limit"));
         }
-        let mut remaining = MAX_NODES;
-        validate_node(&self.root, &mut remaining)?;
+        if self.primaries().len() > 32
+            || self.inputs().len() > 32
+            || self.candidates().next().is_none()
+        {
+            return Err(query_error("invalid frame primary or input count"));
+        }
+        let mut nodes = 1;
+        for group in self.groups() {
+            let alternatives = group.alternatives()?;
+            nodes += alternatives.len();
+            if nodes > MAX_NODES {
+                return Err(query_error("query plan exceeds 128 nodes"));
+            }
+            for source in alternatives {
+                TopicReference::new(&source.topic)?;
+            }
+        }
         Ok(())
     }
 
     pub fn sources(&self) -> Result<Vec<TopicSource>> {
         self.validate()?;
         let mut sources = Vec::new();
-        visit_sources(&self.root, &mut |source| {
+        for source in self.groups().flat_map(|group| &group.0) {
             if !sources.contains(source) {
                 sources.push(source.clone());
             }
-        });
+        }
         if sources.len() > 64 {
             return Err(query_error("query plan exceeds 64 sources"));
         }
@@ -604,7 +549,21 @@ impl QueryPlan {
 
     pub fn resolve_topics(&mut self, namespace: &str) -> Result<()> {
         self.validate()?;
-        resolve_node_topics(&mut self.root, &TargetIdentity::new(namespace)?)
+        let target = TargetIdentity::new(namespace)?;
+        match &mut self.query {
+            Query::Select(spec) => spec.source.resolve_topics(&target),
+            Query::Frame {
+                primaries, inputs, ..
+            } => {
+                for source in primaries {
+                    source.resolve_topics(&target)?;
+                }
+                for (_, input) in inputs {
+                    input.source.resolve_topics(&target)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Evaluate with bounded output and at most 65,536 candidate eligibility checks,
@@ -613,9 +572,29 @@ impl QueryPlan {
         &self,
         cursor: Time,
         views: &[SourceState],
+        load: impl FnMut(usize, usize) -> Result<Arc<RawRecord>>,
+    ) -> Result<Evaluation> {
+        self.evaluate_at(cursor, views, false, load)
+    }
+
+    /// Evaluate live frame preferences and freshness against the current clock.
+    pub fn evaluate_live(
+        &self,
+        now: Time,
+        views: &[SourceState],
+        load: impl FnMut(usize, usize) -> Result<Arc<RawRecord>>,
+    ) -> Result<Evaluation> {
+        self.evaluate_at(now, views, true, load)
+    }
+
+    fn evaluate_at(
+        &self,
+        cursor: Time,
+        views: &[SourceState],
+        live: bool,
         mut load: impl FnMut(usize, usize) -> Result<Arc<RawRecord>>,
     ) -> Result<Evaluation> {
-        self.evaluate_batched(cursor, views, |locations| {
+        self.run(cursor, views, live, |locations| {
             locations
                 .iter()
                 .map(|&(source, slot)| load(source, slot).map_err(|error| error.to_string()))
@@ -631,6 +610,16 @@ impl QueryPlan {
         views: &[SourceState],
         load: impl FnOnce(&[(usize, usize)]) -> Vec<LoadedRecord>,
     ) -> Result<Evaluation> {
+        self.run(cursor, views, false, load)
+    }
+
+    fn run(
+        &self,
+        cursor: Time,
+        views: &[SourceState],
+        live: bool,
+        load: impl FnOnce(&[(usize, usize)]) -> Vec<LoadedRecord>,
+    ) -> Result<Evaluation> {
         let sources = self.sources()?;
         if sources.len() != views.len() {
             return Err(query_error("plan source count mismatch"));
@@ -639,16 +628,97 @@ impl QueryPlan {
             sources: &sources,
             views,
             cursor,
+            live,
             used: vec![false; sources.len()],
             truncated: vec![false; sources.len()],
             remaining: self.max_rows.get(),
-            work: Cell::new(MAX_CANDIDATES),
+            work: MAX_CANDIDATES,
             missing: None,
         };
-        let state = evaluator.eval(&self.root);
-        let mut locations = BTreeSet::new();
+        // Spend both row and payload budgets in priority order, then restore handle order.
+        let inputs = self.inputs();
+        let mut order: Vec<_> = (0..inputs.len()).collect();
+        let state = match &self.query {
+            Query::Select(spec) => match evaluator.select(spec, cursor, self.max_rows.get()) {
+                State::Ready(records) => State::Ready(Value::Records(records)),
+                State::Failed(error) => State::Failed(error),
+                State::Pending => State::Pending,
+            },
+            Query::Frame { max_lag, .. } => evaluator.frame(self, *max_lag, &mut order),
+        };
+        let mut state = Self::load_selected(state, views, load)?;
+        if let State::Ready(Value::Frames(frames)) = &mut state
+            && let Some(frame) = frames.first_mut()
+        {
+            if !order.is_sorted() {
+                let ordered =
+                    std::mem::replace(&mut frame.inputs, vec![State::Pending; inputs.len()]);
+                for (i, input) in order.into_iter().zip(ordered) {
+                    frame.inputs[i] = input;
+                }
+            }
+            for ((role, _), input) in inputs.iter().zip(&frame.inputs) {
+                if *role == Requirement::Require
+                    && let State::Failed(error) = input
+                {
+                    state = State::Failed(error.clone());
+                    break;
+                }
+            }
+        }
+        let dependencies = evaluator.dependencies();
+        let selection = match &self.query {
+            Query::Select(spec) => &spec.selection,
+            Query::Frame { max_lag, .. } if live => &Selection::Window {
+                before: *max_lag,
+                after: Duration::ZERO,
+            },
+            Query::Frame { .. } => &Selection::latest(),
+        };
+        let mut valid_for = CursorRange {
+            start: Time::zero(),
+            end: None,
+        };
+        let mut bounds: Option<(Time, Time)> = None;
+        for index in self
+            .candidates()
+            .filter_map(|group| group_index(group, &sources, views))
+        {
+            if index.is_empty() {
+                continue;
+            }
+            let range = selection_range(index, cursor, selection);
+            valid_for.start = valid_for.start.max(range.start);
+            valid_for.end = match (valid_for.end, range.end) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let first = index.time(0);
+            let last = index.time(index.len() - 1);
+            bounds = Some(bounds.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
+        }
+        Ok(Evaluation {
+            cursor,
+            valid_for,
+            bounds,
+            missing: evaluator.missing,
+            state,
+            dependencies,
+        })
+    }
+
+    fn load_selected(
+        state: State<Value<Reference>>,
+        views: &[SourceState],
+        load: impl FnOnce(&[(usize, usize)]) -> Vec<LoadedRecord>,
+    ) -> Result<State<Value>> {
+        let mut seen = BTreeSet::new();
+        let mut locations = Vec::new();
         let mut remember = |reference: &Reference| {
-            locations.insert((reference.source, reference.slot));
+            let location = (reference.source, reference.slot);
+            if seen.insert(location) {
+                locations.push(location);
+            }
         };
         match &state {
             State::Ready(Value::Records(records)) => records.iter().for_each(&mut remember),
@@ -664,18 +734,13 @@ impl QueryPlan {
             }
             _ => {}
         }
-        let locations: Vec<_> = locations.into_iter().collect();
         let records = load(&locations);
         if records.len() != locations.len() {
             return Err(query_error("payload loader returned invalid record count"));
         }
         let records: HashMap<_, _> = locations.into_iter().zip(records).collect();
         let mut bytes = 0usize;
-        let mut loaded = HashMap::new();
         let state = map_state(state, &mut |reference: Reference| {
-            if let Some(sample) = loaded.get(&(reference.source, reference.slot)) {
-                return Ok(Clone::clone(sample));
-            }
             let SourceState::Ready(view) = &views[reference.source] else {
                 return Err(query_error("selected source is not ready"));
             };
@@ -686,127 +751,34 @@ impl QueryPlan {
             if record.time != reference.time {
                 return Err(query_error("payload timestamp differs from selected index"));
             }
-            bytes = bytes.saturating_add(record.data.len());
-            if bytes as u64 > MAX_PAYLOAD_BYTES {
+            let total = bytes.saturating_add(record.data.len());
+            if total as u64 > MAX_PAYLOAD_BYTES {
                 return Err(query_error("plan payload exceeds 32 MiB"));
             }
-            let sample = Sample {
+            bytes = total;
+            Ok(Sample {
                 topic: view.topic.clone(),
                 record,
-            };
-            loaded.insert((reference.source, reference.slot), sample.clone());
-            Ok(sample)
-        });
-        let dependencies = sources
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| evaluator.used[*i])
-            .map(|(i, source)| {
-                let (resolution, coverage, diagnostics) = match &views[i] {
-                    SourceState::Absent => (State::Ready(()), None, vec![]),
-                    SourceState::Pending => (State::Pending, None, vec![]),
-                    SourceState::Failed(error) => (State::Failed(error.clone()), None, vec![]),
-                    SourceState::Ready(view) => {
-                        let mut coverage = view.coverage;
-                        coverage.truncated |= evaluator.truncated[i];
-                        (State::Ready(()), Some(coverage), view.diagnostics.clone())
-                    }
-                };
-                Dependency {
-                    source: source.clone(),
-                    resolution,
-                    coverage,
-                    diagnostics,
-                }
             })
-            .collect();
-        let valid_for = plan_range(&self.root, &sources, views, cursor);
-        let mut bounds = None;
-        let primary = match &self.root {
-            Node::Attach { primary, .. } => primary.as_ref(),
-            other => other,
-        };
-        if let Node::Select { source, .. } = primary {
-            let view = source.0.iter().find_map(|source| {
-                let i = sources.iter().position(|known| known == source)?;
-                match &views[i] {
-                    SourceState::Absent => None,
-                    other => Some(other),
-                }
-            });
-            if let Some(SourceState::Ready(view)) = view
-                && !view.index.is_empty()
-            {
-                bounds = Some((view.index.time(0), view.index.time(view.index.len() - 1)));
-            }
-        }
-        Ok(Evaluation {
-            cursor,
-            valid_for,
-            bounds,
-            missing: evaluator.missing,
-            state,
-            dependencies,
-        })
+        });
+        Ok(state)
     }
 }
 
-fn plan_range(
-    node: &Node,
+fn group_index<'a>(
+    group: &Source,
     sources: &[TopicSource],
-    views: &[SourceState],
-    cursor: Time,
-) -> CursorRange {
-    let all = CursorRange {
-        start: Time::zero(),
-        end: None,
-    };
-    let point = CursorRange {
-        start: cursor,
-        end: Some(cursor.saturating_add(Duration::from_nanos(1))).filter(|end| *end > cursor),
-    };
-    let intersect = |a: CursorRange, b: CursorRange| CursorRange {
-        start: a.start.max(b.start),
-        end: match (a.end, b.end) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        },
-    };
-    match node {
-        Node::Cursor => point,
-        Node::Select {
-            source,
-            at,
-            selection,
-            ..
-        } if matches!(at.as_ref(), Node::Cursor) => {
-            for source in &source.0 {
-                let i = sources
-                    .iter()
-                    .position(|known| known == source)
-                    .expect("collected source");
-                match &views[i] {
-                    SourceState::Absent => continue,
-                    SourceState::Ready(view) => {
-                        return selection_range(view.index.as_ref(), cursor, selection);
-                    }
-                    _ => return all,
-                }
-            }
-            all
+    views: &'a [SourceState],
+) -> Option<&'a dyn TimeIndex> {
+    for source in &group.0 {
+        let i = sources.iter().position(|known| known == source)?;
+        match &views[i] {
+            SourceState::Absent => continue,
+            SourceState::Ready(view) => return Some(view.index.as_ref()),
+            _ => return None,
         }
-        Node::Select { at, .. } | Node::Time(at) | Node::Min(at) => {
-            plan_range(at, sources, views, cursor)
-        }
-        Node::Available(values) => values.iter().fold(all, |range, node| {
-            intersect(range, plan_range(node, sources, views, cursor))
-        }),
-        Node::OrElse(a, b) => intersect(
-            plan_range(a, sources, views, cursor),
-            plan_range(b, sources, views, cursor),
-        ),
-        Node::Attach { primary, .. } => plan_range(primary, sources, views, cursor),
     }
+    None
 }
 
 fn selection_range(index: &dyn TimeIndex, cursor: Time, selection: &Selection) -> CursorRange {
@@ -832,9 +804,12 @@ fn selection_range(index: &dyn TimeIndex, cursor: Time, selection: &Selection) -
             constrain(&Some);
             return range;
         }
-        Selection::LatestWithin { age } => (age, Duration::ZERO),
         Selection::Window { before, after } => (before, after),
-        Selection::Exact | Selection::Bracket { .. } => {
+        Selection::Exact
+        | Selection::Bracket { .. }
+        | Selection::Nearest { .. }
+        | Selection::BeforeWithin { .. }
+        | Selection::AfterWithin { .. } => {
             return CursorRange {
                 start: cursor,
                 end: Some(cursor.saturating_add(Duration::from_nanos(1)))
@@ -856,14 +831,49 @@ struct Evaluator<'a> {
     sources: &'a [TopicSource],
     views: &'a [SourceState],
     cursor: Time,
+    live: bool,
     used: Vec<bool>,
     truncated: Vec<bool>,
     remaining: usize,
-    work: Cell<usize>,
+    work: usize,
     missing: Option<MissingMatches>,
 }
 
 impl<'a> Evaluator<'a> {
+    fn dependencies(&self) -> Vec<Dependency> {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.used[*i])
+            .map(|(i, source)| {
+                let (resolution, coverage, diagnostics) = match &self.views[i] {
+                    SourceState::Absent => (State::Ready(()), None, vec![]),
+                    SourceState::Pending => (State::Pending, None, vec![]),
+                    SourceState::Failed(error) => (State::Failed(error.clone()), None, vec![]),
+                    SourceState::Ready(view) if !source.accepts(&view.topic) => (
+                        State::Failed(format!(
+                            "{}: source schema does not match expected type",
+                            source.topic
+                        )),
+                        Some(view.coverage),
+                        view.diagnostics.clone(),
+                    ),
+                    SourceState::Ready(view) => {
+                        let mut coverage = view.coverage;
+                        coverage.truncated |= self.truncated[i];
+                        (State::Ready(()), Some(coverage), view.diagnostics.clone())
+                    }
+                };
+                Dependency {
+                    source: source.clone(),
+                    resolution,
+                    coverage,
+                    diagnostics,
+                }
+            })
+            .collect()
+    }
+
     fn source(&mut self, source: &Source) -> State<Option<(usize, &'a SourceView)>> {
         for candidate in &source.0 {
             let index = self
@@ -890,153 +900,221 @@ impl<'a> Evaluator<'a> {
         State::Ready(None)
     }
 
-    fn select(
-        &mut self,
-        source: &Source,
-        at: Time,
-        selection: &Selection,
-        required: &[InputSpec],
-    ) -> State<Vec<Reference>> {
-        let (index, view) = match self.source(source) {
+    fn select(&mut self, spec: &InputSpec, at: Time, limit: usize) -> State<Vec<Reference>> {
+        let (index, view) = match self.source(&spec.source) {
             State::Ready(Some(resolved)) => resolved,
             State::Ready(None) => return State::Ready(vec![]),
             State::Pending => return State::Pending,
             State::Failed(error) => return State::Failed(error),
         };
-        let mut constraints = Vec::new();
-        for input in required {
-            match self.source(&input.source) {
-                State::Ready(Some((_, view))) => constraints.push((view, &input.selection)),
-                State::Ready(None) => return State::Ready(vec![]),
-                State::Pending => return State::Pending,
-                State::Failed(error) => return State::Failed(error),
-            }
-        }
-        let mut missing = None;
-        let eligible = |slot| {
-            candidate_eligible(
-                view.index.time(slot),
-                &constraints,
-                &mut missing,
-                &self.work,
-            )
-        };
-        let (slots, truncated) =
-            match select_indices(view.index.as_ref(), at, selection, self.remaining, eligible) {
-                Ok(selected) => selected,
-                Err(error) => return State::Failed(error.to_string()),
-            };
-        if self.missing.is_none() {
-            self.missing = missing;
-        }
+        let (slots, truncated) = select_indices(view.index.as_ref(), at, &spec.selection, limit);
+        let records: Vec<_> = slots
+            .map(|slot| Reference {
+                source: index,
+                slot,
+                time: view.index.time(slot),
+            })
+            .collect();
         self.truncated[index] |= truncated;
-        if slots.len() > self.remaining || (truncated && slots.is_empty()) {
+        if records.len() > self.remaining || (truncated && records.is_empty()) {
             self.truncated[index] = true;
             return State::Failed("plan exceeds record limit".into());
         }
-        self.remaining -= slots.len();
-        State::Ready(
-            slots
-                .into_iter()
-                .map(|slot| Reference {
-                    source: index,
-                    slot,
-                    time: view.index.time(slot),
-                })
-                .collect(),
-        )
+        self.remaining -= records.len();
+        State::Ready(records)
     }
 
-    fn eval(&mut self, node: &Node) -> State<Value<Reference>> {
-        match node {
-            Node::Cursor => State::Ready(Value::Time(Some(self.cursor))),
-            Node::Select {
-                source,
-                at,
-                selection,
-                required,
-            } => match self.eval(at) {
-                State::Ready(Value::Time(Some(at))) => {
-                    match self.select(source, at, selection, required) {
-                        State::Ready(records) => State::Ready(Value::Records(records)),
-                        State::Pending => State::Pending,
-                        State::Failed(error) => State::Failed(error),
+    fn frame(
+        &mut self,
+        plan: &QueryPlan,
+        max_lag: Duration,
+        order: &mut [usize],
+    ) -> State<Value<Reference>> {
+        let inputs = plan.inputs();
+        let empty = State::Ready(Value::Frames(vec![]));
+        let mut required = vec![];
+        let mut preferred = vec![];
+        for (i, (role, input)) in inputs.iter().enumerate() {
+            match role {
+                Requirement::Require => match self.source(&input.source) {
+                    State::Ready(Some((_, view))) => required.push((i, view, &input.selection)),
+                    State::Ready(None) => return empty,
+                    State::Pending => return State::Pending,
+                    State::Failed(error) => return State::Failed(error),
+                },
+                Requirement::Prefer if self.live => {
+                    if let State::Ready(Some((source, view))) = self.source(&input.source)
+                        && !view.index.is_empty()
+                        && !preferred
+                            .iter()
+                            .any(|&(s, _, selection)| s == source && selection == &input.selection)
+                    {
+                        preferred.push((source, view, &input.selection));
                     }
                 }
-                State::Ready(Value::Time(None)) => State::Ready(Value::Records(vec![])),
-                State::Pending => State::Pending,
-                State::Failed(error) => State::Failed(error),
-                _ => unreachable!("validated time expression"),
-            },
-            Node::Time(value) => match self.eval(value) {
-                State::Ready(Value::Records(records)) if records.len() <= 1 => {
-                    State::Ready(Value::Time(records.first().map(|record| record.time)))
-                }
-                State::Ready(_) => {
-                    State::Failed("timestamp extraction requires at most one record".into())
-                }
-                other => other,
-            },
-            Node::Available(values) => {
-                let mut times = Vec::new();
-                for value in values {
-                    if let State::Ready(Value::Time(Some(time))) = self.eval(value) {
-                        times.push(time);
-                    }
-                }
-                State::Ready(Value::Times(times))
+                _ => {}
             }
-            Node::Min(value) => match self.eval(value) {
-                State::Ready(Value::Times(times)) => {
-                    State::Ready(Value::Time(times.into_iter().min()))
-                }
-                other => other,
-            },
-            Node::OrElse(first, fallback) => match self.eval(first) {
-                State::Ready(Value::Records(records)) if records.is_empty() => self.eval(fallback),
-                other => other,
-            },
-            Node::Attach { primary, inputs } => match self.eval(primary) {
-                State::Ready(Value::Records(records)) => State::Ready(Value::Frames(
-                    records
-                        .into_iter()
-                        .map(|primary| {
-                            let inputs = inputs
-                                .iter()
-                                .map(|input| {
-                                    self.select(&input.source, primary.time, &input.selection, &[])
-                                })
-                                .collect();
-                            Frame { primary, inputs }
-                        })
-                        .collect(),
-                )),
-                other => other,
-            },
         }
+
+        let mut unavailable = empty;
+        let mut winner: Option<Reference> = None;
+        for (i, primary) in plan.candidates().enumerate() {
+            let fallback = i >= plan.primaries().len();
+            let (source, view) = match self.source(primary) {
+                State::Ready(Some(resolved)) => resolved,
+                State::Ready(None) => continue,
+                State::Pending if !self.live && !fallback => return State::Pending,
+                State::Pending => {
+                    unavailable = State::Pending;
+                    continue;
+                }
+                State::Failed(error) => {
+                    if !matches!(unavailable, State::Pending) {
+                        unavailable = State::Failed(error);
+                    }
+                    continue;
+                }
+            };
+            let candidate = match self.best_frame(
+                source,
+                view.index.as_ref(),
+                (self.live && !fallback).then_some(max_lag),
+                winner.map(|record| record.time),
+                &required,
+                if fallback { &[] } else { &preferred },
+            ) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => continue,
+                Err(error) => return State::Failed(error.to_string()),
+            };
+            winner = Some(candidate);
+            if !fallback && (!self.live || candidate.time >= self.cursor.saturating_sub(max_lag)) {
+                break;
+            }
+        }
+        let Some(primary) = winner else {
+            return unavailable;
+        };
+        self.remaining -= 1;
+        let inputs = self.attach(inputs, order, primary.time);
+        State::Ready(Value::Frames(vec![Frame { primary, inputs }]))
     }
+
+    fn attach(
+        &mut self,
+        inputs: &[(Requirement, InputSpec)],
+        order: &mut [usize],
+        at: Time,
+    ) -> Vec<State<Vec<Reference>>> {
+        order.sort_by_cached_key(|&i| {
+            let (role, spec) = &inputs[i];
+            let history = spec.selection.is_history();
+            let count = if history {
+                group_index(&spec.source, self.sources, self.views).map_or(0, |index| {
+                    select_indices(index, at, &spec.selection, self.remaining)
+                        .0
+                        .size_hint()
+                        .0
+                })
+            } else {
+                0
+            };
+            (*role != Requirement::Require, history, count)
+        });
+        let mut selected = Vec::with_capacity(order.len());
+        for (position, &i) in order.iter().enumerate() {
+            let (role, spec) = &inputs[i];
+            let limit = if spec.selection.is_history() {
+                let peers = order[position..]
+                    .iter()
+                    .take_while(|&&j| {
+                        (inputs[j].0 == Requirement::Require) == (*role == Requirement::Require)
+                    })
+                    .count();
+                self.remaining.div_ceil(peers)
+            } else {
+                self.remaining
+            };
+            selected.push(self.select(spec, at, limit));
+        }
+        selected
+    }
+
+    fn best_frame(
+        &mut self,
+        source: usize,
+        index: &dyn TimeIndex,
+        max_lag: Option<Duration>,
+        newer_than: Option<Time>,
+        required: &[(usize, &SourceView, &Selection)],
+        preferred: &[(usize, &SourceView, &Selection)],
+    ) -> Result<Option<Reference>> {
+        let end = index.partition_point(&|time| time <= self.cursor);
+        if end == 0 {
+            return Ok(None);
+        }
+        let latest = index.time(end - 1);
+        // A stalled stream retains only its newest record, never an old scored match.
+        let cutoff = max_lag.map(|lag| self.cursor.saturating_sub(lag).min(latest));
+        // Check the newest candidate for diagnostics even if no match is possible.
+        if required.iter().any(|(_, view, _)| view.index.is_empty()) {
+            candidate_eligible(latest, required, &mut self.missing, &mut self.work)?;
+            return Ok(None);
+        }
+        let mut best = None;
+        let mut best_score = 0;
+        for slot in (0..end).rev() {
+            let time = index.time(slot);
+            if cutoff.is_some_and(|cutoff| time < cutoff)
+                || newer_than.is_some_and(|winner| time <= winner)
+            {
+                break;
+            }
+            if !candidate_eligible(time, required, &mut self.missing, &mut self.work)? {
+                continue;
+            }
+            let mut score = 0;
+            for &(_, view, selection) in preferred {
+                score += usize::from(has_match(view, time, selection, &mut self.work)?);
+            }
+            if best.is_none() || score > best_score {
+                best = Some(Reference { source, slot, time });
+                best_score = score;
+                if score == preferred.len() {
+                    break;
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn has_match(
+    view: &SourceView,
+    time: Time,
+    selection: &Selection,
+    work: &mut usize,
+) -> Result<bool> {
+    charge_candidate(work)?;
+    let (mut slots, _) = select_indices(view.index.as_ref(), time, selection, 1);
+    Ok(slots.next().is_some())
 }
 
 fn candidate_eligible(
     time: Time,
-    constraints: &[(&SourceView, &Selection)],
+    constraints: &[(usize, &SourceView, &Selection)],
     missing: &mut Option<MissingMatches>,
-    work: &Cell<usize>,
+    work: &mut usize,
 ) -> Result<bool> {
     charge_candidate(work)?;
     let mut absent = Vec::new();
-    for (i, (view, selection)) in constraints.iter().enumerate() {
-        if select_indices(view.index.as_ref(), time, selection, 1, |_| {
-            charge_candidate(work)
-        })?
-        .0
-        .is_empty()
-        {
-            absent.push(i);
+    for &(i, view, selection) in constraints {
+        if !has_match(view, time, selection, work)? {
             // Only the first rejected candidate needs complete diagnostics.
             if missing.is_some() {
                 return Ok(false);
             }
+            absent.push(i);
         }
     }
     if absent.is_empty() {
@@ -1049,238 +1127,123 @@ fn candidate_eligible(
     Ok(false)
 }
 
-fn charge_candidate(work: &Cell<usize>) -> Result<bool> {
-    work.set(
-        work.get()
-            .checked_sub(1)
-            .ok_or_else(|| query_error("plan exceeds candidate work limit"))?,
-    );
-    Ok(true)
+fn charge_candidate(work: &mut usize) -> Result<()> {
+    *work = work
+        .checked_sub(1)
+        .ok_or_else(|| query_error("plan exceeds candidate work limit"))?;
+    Ok(())
 }
 
-fn find_eligible(
-    slots: impl Iterator<Item = usize>,
-    eligible: &mut impl FnMut(usize) -> Result<bool>,
-) -> Result<Option<usize>> {
-    for slot in slots {
-        if eligible(slot)? {
-            return Ok(Some(slot));
-        }
-    }
-    Ok(None)
-}
-
-/// Index-only selection shared by memory and disk adapters. Required constraints
-/// are evaluated lazily while scanning candidates, before count/bracket selection.
+/// Index-only selection. Scalar matches use the last ID at a timestamp.
 fn select_indices(
     index: &dyn TimeIndex,
     at: Time,
     selection: &Selection,
     limit: usize,
-    mut eligible: impl FnMut(usize) -> Result<bool>,
-) -> Result<(Vec<usize>, bool)> {
-    let upper = index.partition_point(&|time| time <= at);
-    if matches!(selection, Selection::Exact) {
-        let start = index.partition_point(&|time| time < at);
-        return Ok((
-            find_eligible((start..upper).rev(), &mut eligible)?
-                .into_iter()
-                .collect(),
-            false,
-        ));
-    }
-    if let Selection::Bracket { max_gap } = selection {
-        let before = find_eligible((0..upper).rev(), &mut eligible)?;
-        if let Some(before) = before {
-            if index.time(before) == at {
-                return Ok((vec![before], false));
-            }
-            if let Some(after) = find_eligible(upper..index.len(), &mut eligible)?
-                && index.time(after).duration_since(index.time(before)) <= *max_gap
-            {
-                let end = index.partition_point(&|time| time <= index.time(after));
-                let after =
-                    find_eligible((after..end).rev(), &mut eligible)?.expect("eligible endpoint");
-                return Ok((vec![before, after], false));
-            }
-        }
-        return Ok((vec![], false));
-    }
-    let (start, end, reverse, count) = match selection {
-        Selection::AtOrBefore { count } => (0, upper, true, count.get()),
-        Selection::LatestWithin { age } => (
-            index.partition_point(&|time| time < at.saturating_sub(*age)),
-            upper,
-            true,
-            1,
-        ),
-        Selection::After { count } => (upper, index.len(), false, count.get()),
-        Selection::Window { before, after } => (
-            index.partition_point(&|t| t < at.saturating_sub(*before)),
-            index.partition_point(&|t| t <= at.saturating_add(*after)),
-            true,
-            usize::MAX,
-        ),
-        _ => unreachable!(),
+) -> (impl Iterator<Item = usize>, bool) {
+    // A bracket can skip duplicate IDs between its endpoints.
+    let slots = |range: std::ops::Range<usize>, extra: Option<usize>, truncated| {
+        (range.chain(extra), truncated)
     };
-    let mut selected = Vec::new();
-    let mut truncated = false;
-    for offset in 0..end - start {
-        let slot = if reverse {
-            end - 1 - offset
-        } else {
-            start + offset
-        };
-        if !eligible(slot)? {
-            continue;
+    let upper = index.partition_point(&|time| time <= at);
+    let before = upper.checked_sub(1);
+    let after = || {
+        if upper == index.len() {
+            return None;
         }
-        if selected.len() == limit {
-            truncated = true;
-            break;
+        let time = index.time(upper);
+        Some(index.partition_point(&|t| t <= time) - 1)
+    };
+    let latest = |start: usize, end: usize| {
+        let kept = start.max(end.saturating_sub(limit));
+        slots(kept..end, None, kept > start)
+    };
+    let slot = match *selection {
+        Selection::AtOrBefore { count } => return latest(upper.saturating_sub(count.get()), upper),
+        Selection::After { count } => {
+            let available = (index.len() - upper).min(count.get());
+            return slots(upper..upper + available.min(limit), None, available > limit);
         }
-        selected.push(slot);
-        if selected.len() == count {
-            break;
+        Selection::Window { before, after } => {
+            return latest(
+                index.partition_point(&|time| time < at.saturating_sub(before)),
+                index.partition_point(&|time| time <= at.saturating_add(after)),
+            );
         }
-    }
-    if reverse {
-        selected.reverse();
-    }
-    Ok((selected, truncated))
+        Selection::Exact => before.filter(|&i| index.time(i) == at),
+        Selection::BeforeWithin { max_age } => index
+            .partition_point(&|time| time < at)
+            .checked_sub(1)
+            .filter(|&i| at.duration_since(index.time(i)) <= max_age),
+        Selection::AfterWithin { max_age } => {
+            after().filter(|&i| index.time(i).duration_since(at) <= max_age)
+        }
+        Selection::Nearest { max_age } => {
+            let distance = |&i: &usize| {
+                let time = index.time(i);
+                time.max(at).duration_since(time.min(at))
+            };
+            before
+                .into_iter()
+                .chain(after())
+                .min_by_key(distance)
+                .filter(|i| distance(i) <= max_age)
+        }
+        Selection::Bracket { max_gap } => {
+            let Some(left) = before else {
+                return slots(0..0, None, false);
+            };
+            if index.time(left) == at {
+                Some(left)
+            } else if let Some(right) = after()
+                && index.time(right).duration_since(index.time(left)) <= max_gap
+            {
+                return slots(left..left + 1, Some(right), false);
+            } else {
+                None
+            }
+        }
+    };
+    slots(0..0, slot, false)
 }
 
 fn map_state<R, T>(
     state: State<Value<R>>,
     load: &mut impl FnMut(R) -> Result<T>,
 ) -> State<Value<T>> {
-    let value = match state {
-        State::Ready(value) => value,
-        State::Pending => return State::Pending,
-        State::Failed(e) => return State::Failed(e),
-    };
-    let result: Result<Value<T>> = (|| {
-        Ok(match value {
-            Value::Time(time) => Value::Time(time),
-            Value::Times(times) => Value::Times(times),
-            Value::Records(records) => {
-                Value::Records(records.into_iter().map(&mut *load).collect::<Result<_>>()?)
+    match state {
+        State::Pending => State::Pending,
+        State::Failed(error) => State::Failed(error),
+        State::Ready(Value::Records(records)) => {
+            match records.into_iter().map(load).collect::<Result<_>>() {
+                Ok(records) => State::Ready(Value::Records(records)),
+                Err(error) => State::Failed(error.to_string()),
             }
-            Value::Frames(frames) => Value::Frames(
-                frames
+        }
+        State::Ready(Value::Frames(frames)) => {
+            let mut mapped = Vec::with_capacity(frames.len());
+            for frame in frames {
+                let primary = match load(frame.primary) {
+                    Ok(primary) => primary,
+                    Err(error) => return State::Failed(error.to_string()),
+                };
+                let inputs = frame
+                    .inputs
                     .into_iter()
-                    .map(|frame| {
-                        let primary = load(frame.primary)?;
-                        let inputs = frame
-                            .inputs
-                            .into_iter()
-                            .map(|input| match input {
-                                State::Pending => State::Pending,
-                                State::Failed(e) => State::Failed(e),
-                                State::Ready(records) => {
-                                    match records.into_iter().map(&mut *load).collect::<Result<_>>()
-                                    {
-                                        Ok(records) => State::Ready(records),
-                                        Err(e) => State::Failed(e.to_string()),
-                                    }
-                                }
-                            })
-                            .collect();
-                        Ok(Frame { primary, inputs })
+                    .map(|input| match input {
+                        State::Pending => State::Pending,
+                        State::Failed(error) => State::Failed(error),
+                        State::Ready(records) => {
+                            match records.into_iter().map(&mut *load).collect::<Result<_>>() {
+                                Ok(records) => State::Ready(records),
+                                Err(error) => State::Failed(error.to_string()),
+                            }
+                        }
                     })
-                    .collect::<Result<_>>()?,
-            ),
-        })
-    })();
-    match result {
-        Ok(value) => State::Ready(value),
-        Err(error) => State::Failed(error.to_string()),
-    }
-}
-
-fn single(node: &Node) -> bool {
-    match node {
-        Node::Select {
-            selection: Selection::Exact | Selection::LatestWithin { .. },
-            ..
-        } => true,
-        Node::Select {
-            selection: Selection::AtOrBefore { count } | Selection::After { count },
-            ..
-        } => count.get() == 1,
-        Node::OrElse(a, b) => single(a) && single(b),
-        Node::Attach { primary, .. } => single(primary),
-        _ => false,
-    }
-}
-
-fn validate_node(node: &Node, remaining: &mut usize) -> Result<Kind> {
-    *remaining = remaining
-        .checked_sub(1)
-        .ok_or_else(|| query_error("query plan exceeds 128 nodes"))?;
-    let require = |actual, expected| {
-        if actual == expected {
-            Ok(())
-        } else {
-            Err(query_error("query plan type mismatch"))
-        }
-    };
-    let source = |source: &Source| -> Result<()> {
-        for source in source.alternatives()? {
-            TopicReference::new(&source.topic)?;
-        }
-        Ok(())
-    };
-    match node {
-        Node::Cursor => Ok(Kind::Time),
-        Node::Select {
-            source: input,
-            at,
-            required,
-            ..
-        } => {
-            source(input)?;
-            if required.len() > 32 {
-                return Err(query_error("too many required inputs"));
+                    .collect();
+                mapped.push(Frame { primary, inputs });
             }
-            for input in required {
-                source(&input.source)?;
-            }
-            require(validate_node(at, remaining)?, Kind::Time)?;
-            Ok(Kind::Records)
-        }
-        Node::Time(value) => {
-            require(validate_node(value, remaining)?, Kind::Records)?;
-            if !single(value) {
-                return Err(query_error(
-                    "timestamp extraction requires a scalar selection",
-                ));
-            }
-            Ok(Kind::Time)
-        }
-        Node::Available(values) => {
-            for value in values {
-                require(validate_node(value, remaining)?, Kind::Time)?;
-            }
-            Ok(Kind::Times)
-        }
-        Node::Min(value) => {
-            require(validate_node(value, remaining)?, Kind::Times)?;
-            Ok(Kind::Time)
-        }
-        Node::OrElse(a, b) => {
-            require(validate_node(a, remaining)?, Kind::Records)?;
-            require(validate_node(b, remaining)?, Kind::Records)?;
-            Ok(Kind::Records)
-        }
-        Node::Attach { primary, inputs } => {
-            require(validate_node(primary, remaining)?, Kind::Records)?;
-            if inputs.len() > 32 {
-                return Err(query_error("too many attached inputs"));
-            }
-            for input in inputs {
-                source(&input.source)?;
-            }
-            Ok(Kind::Frames)
+            State::Ready(Value::Frames(mapped))
         }
     }
 }
@@ -1299,11 +1262,16 @@ fn valid_selection(records: &[Sample], at: Time, selection: &Selection) -> bool 
             records.len() <= count.get() && records.iter().all(|r| r.record.time > at)
         }
         Selection::Exact => records.len() <= 1 && records.iter().all(|r| r.record.time == at),
-        Selection::LatestWithin { age } => {
+        Selection::Nearest { max_age }
+        | Selection::BeforeWithin { max_age }
+        | Selection::AfterWithin { max_age } => {
             records.len() <= 1
-                && records
-                    .iter()
-                    .all(|r| (at.saturating_sub(*age)..=at).contains(&r.record.time))
+                && records.iter().all(|r| {
+                    let time = r.record.time;
+                    (at.saturating_sub(*max_age)..=at.saturating_add(*max_age)).contains(&time)
+                        && (!matches!(selection, Selection::BeforeWithin { .. }) || time < at)
+                        && (!matches!(selection, Selection::AfterWithin { .. }) || time > at)
+                })
         }
         Selection::Window { before, after } => records.iter().all(|r| {
             r.record.time >= at.saturating_sub(*before)
@@ -1320,81 +1288,4 @@ fn valid_selection(records: &[Sample], at: Time, selection: &Selection) -> bool 
             _ => false,
         },
     }
-}
-
-fn visit_sources(node: &Node, f: &mut impl FnMut(&TopicSource)) {
-    visit_source_groups(node, &mut |group| {
-        for source in &group.0 {
-            f(source);
-        }
-    });
-}
-
-fn visit_source_groups(node: &Node, f: &mut impl FnMut(&Source)) {
-    match node {
-        Node::Cursor => {}
-        Node::Select {
-            source,
-            at,
-            required,
-            ..
-        } => {
-            f(source);
-            visit_source_groups(at, f);
-            for input in required {
-                f(&input.source);
-            }
-        }
-        Node::Time(node) | Node::Min(node) => visit_source_groups(node, f),
-        Node::Available(nodes) => {
-            for node in nodes {
-                visit_source_groups(node, f);
-            }
-        }
-        Node::OrElse(a, b) => {
-            visit_source_groups(a, f);
-            visit_source_groups(b, f);
-        }
-        Node::Attach { primary, inputs } => {
-            visit_source_groups(primary, f);
-            for input in inputs {
-                f(&input.source);
-            }
-        }
-    }
-}
-
-fn resolve_node_topics(node: &mut Node, target: &TargetIdentity) -> Result<()> {
-    match node {
-        Node::Cursor => {}
-        Node::Select {
-            source,
-            at,
-            required,
-            ..
-        } => {
-            source.resolve_topics(target)?;
-            resolve_node_topics(at, target)?;
-            for input in required {
-                input.source.resolve_topics(target)?;
-            }
-        }
-        Node::Time(node) | Node::Min(node) => resolve_node_topics(node, target)?,
-        Node::Available(nodes) => {
-            for node in nodes {
-                resolve_node_topics(node, target)?;
-            }
-        }
-        Node::OrElse(a, b) => {
-            resolve_node_topics(a, target)?;
-            resolve_node_topics(b, target)?;
-        }
-        Node::Attach { primary, inputs } => {
-            resolve_node_topics(primary, target)?;
-            for input in inputs {
-                input.source.resolve_topics(target)?;
-            }
-        }
-    }
-    Ok(())
 }

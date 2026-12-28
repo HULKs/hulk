@@ -7,7 +7,6 @@ license.workspace = true
 homepage.workspace = true
 
 [dependencies]
-arc-swap = { workspace = true }
 bincode = { workspace = true }
 futures-util = { workspace = true }
 parking_lot = { workspace = true }
@@ -22,5 +21,4 @@ tokio-util = { workspace = true }
 zenoh = { workspace = true }
 
 [dev-dependencies]
-serde = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

@@ -2,40 +2,37 @@ use color_eyre::{Result, eyre::ensure};
 use coordinate_systems::Field;
 use eframe::epaint::Color32;
 use linear_algebra::point;
-use ros_z_debug::{SampleRecord, TopicObservation};
-use std::sync::Arc;
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, topic},
+};
 use types::{field_dimensions::FieldDimensions, heatmap::Heatmap};
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct BallSearchHeatmap {
-    ball_search_heatmap: TopicObservation<Heatmap>,
+    ball_search_heatmap: Latest<Heatmap>,
 }
 
-impl Layer<Field> for BallSearchHeatmap {
+impl Layer for BallSearchHeatmap {
+    type Space = Field;
+    type Dimensions = FieldDimensions;
     const NAME: &'static str = "Ball Search Heatmap";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let ball_search_heatmap = backend
-            .observer()
-            .observe_typed("ball_search_heatmap")
-            .expect("failed to construct ball search heatmap observer")
-            .spawn();
-
-        Self {
-            ball_search_heatmap,
-        }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            ball_search_heatmap: query.include(topic::<Heatmap>("ball_search_heatmap").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Field>,
         field_dimensions: &FieldDimensions,
     ) -> Result<()> {
-        let latest_sample = self.ball_search_heatmap.latest();
+        let latest_sample = frame.get(self.ball_search_heatmap)?;
 
         let Some(SampleRecord { value: heatmap, .. }) = latest_sample.as_deref() else {
             return Ok(());
@@ -82,26 +79,55 @@ impl Layer<Field> for BallSearchHeatmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::RobotBackend;
+    use crate::{
+        panel::{Panel, PanelCreationContext},
+        panels::map::{EnabledLayer, MapPanel},
+    };
     use eframe::egui::{self, Rect, pos2};
+    use ros_z::qos::{QosDurability, QosProfile};
     use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shared_heatmap_message_reaches_map_and_preserves_cell_coordinates() {
-        let backend = Arc::new(
-            RobotBackend::isolated_for_test(
-                tokio::runtime::Handle::current(),
-                "/heatmap_test".into(),
-            )
-            .await
-            .unwrap(),
-        );
-        let layer = BallSearchHeatmap::new(backend.clone());
+    async fn field_only_heatmap_advances_past_dimensions_and_survives_layer_toggle() -> Result<()> {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let backend = RobotBackend::isolated_for_test(
+            tokio::runtime::Handle::current(),
+            "/heatmap_test".into(),
+        )
+        .await?;
         let node = backend.node();
+        let settings = serde_json::json!({
+            "field": {"active": false},
+            "robot_pose": {"active": false},
+            "ball_position": {"active": false},
+        });
+        let context = PanelCreationContext {
+            backend: backend.into(),
+            value: Some(&settings),
+            egui_context: Default::default(),
+        };
+        let mut panel = MapPanel::new(context.clone());
+        panel.update(&context)?;
+        assert!(panel.presentation.is_none());
+        panel.ball_search_heatmap = EnabledLayer::new(None, true);
+        panel.layers_changed = true;
+        panel.update(&context)?;
+        assert!(panel.presentation.is_some());
         let publisher = node
             .publisher::<Heatmap>("/heatmap_test/ball_search_heatmap")
             .build()
-            .await
-            .unwrap();
+            .await?;
+        let dimensions = node
+            .publisher("/heatmap_test/field_dimensions")
+            .qos(QosProfile {
+                durability: QosDurability::TransientLocal,
+                ..Default::default()
+            })
+            .build()
+            .await?;
+        assert!(publisher.wait_for_subscribers(1, TIMEOUT).await);
+        assert!(dimensions.wait_for_subscribers(1, TIMEOUT).await);
         // The producer stores x as the outer dimension and y as the inner one.
         // Rectangular cells must cover the complete field in x-then-y order.
         let heatmap = Heatmap {
@@ -109,37 +135,75 @@ mod tests {
             width: 2,
             values: vec![0.01, 0.05, 0.1, 0.15, 0.2, 1.0],
         };
-        let received = tokio::time::timeout(Duration::from_secs(5), async {
-            while layer.ball_search_heatmap.latest().is_none() {
-                publisher
-                    .publish(node.clock().now(), &heatmap)
-                    .await
-                    .unwrap();
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let time = node.clock().now();
+        dimensions
+            .publish(
+                time - Duration::from_secs(1),
+                &FieldDimensions {
+                    length: 2.25,
+                    width: 1.0,
+                    ..FieldDimensions::SPL_2025
+                },
+            )
+            .await?;
+        publisher.publish(time, &heatmap).await?;
+        // The heatmap is volatile. Enabling another layer must keep its only sample.
+        for toggle in [false, true] {
+            if toggle {
+                panel.obstacles = EnabledLayer::new(None, true);
+                panel.layers_changed = true;
+            }
+            tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    panel.update(&context)?;
+                    if let Some(data) = &panel.data
+                        && data.frame.time() == Some(time)
+                        && data.field_dimensions.is_some()
+                    {
+                        return Ok::<_, color_eyre::Report>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await??;
+        }
+        let invalid_ground = node
+            .publisher::<u64>("/heatmap_test/ground_to_robot")
+            .build()
+            .await?;
+        assert!(invalid_ground.wait_for_subscribers(1, TIMEOUT).await);
+        invalid_ground.publish(time, &1).await?;
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                panel.update(&context)?;
+                if let Some(data) = &panel.data
+                    && data
+                        .diagnostics
+                        .iter()
+                        .any(|message| message.contains("ground_to_robot"))
+                {
+                    return Ok::<_, color_eyre::Report>(());
+                }
+                tokio::task::yield_now().await;
             }
         })
-        .await;
-        assert!(
-            received.is_ok(),
-            "heatmap observer: {:?}",
-            layer.ball_search_heatmap.status()
-        );
+        .await??;
+        let data = panel.data.as_ref().unwrap();
+        assert_eq!(data.frame.time(), Some(time));
+        assert!(data.ground_to_field.is_none());
+        let field_dimensions = data.field_dimensions.unwrap();
 
-        let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
-            let painter =
-                TwixPainter::paint_at(ui, Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)));
-            layer
-                .paint(
-                    &painter,
-                    &FieldDimensions {
-                        length: 2.25,
-                        width: 1.0,
-                        ..FieldDimensions::SPL_2025
-                    },
-                )
-                .unwrap();
-        });
+        let output = context
+            .egui_context
+            .run_ui(egui::RawInput::default(), |ui| {
+                let painter = TwixPainter::paint_at(
+                    ui,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)),
+                );
+                panel
+                    .ball_search_heatmap
+                    .paint(&data.frame, Some((&painter, &field_dimensions)));
+            });
         let cells: Vec<_> = output
             .shapes
             .iter()
@@ -171,5 +235,12 @@ mod tests {
                 .all(|pair| pair[0].fill.a() < pair[1].fill.a())
         );
         assert_eq!(cells[5].fill, Color32::BLUE);
+        panel.ball_search_heatmap = EnabledLayer::new(None, false);
+        panel.obstacles = EnabledLayer::new(None, false);
+        panel.layers_changed = true;
+        panel.update(&context)?;
+        panel.update(&context)?;
+        assert!(panel.presentation.is_none() && panel.data.is_none());
+        Ok(())
     }
 }
