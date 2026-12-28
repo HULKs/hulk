@@ -275,7 +275,7 @@ impl Panel for Map3DPanel {
             let mut widget = BevyWidget::new(render_state);
             widget
                 .bevy_app
-                .add_plugins(setup_map_gizmos)
+                .add_plugins((setup_map_gizmos, field::plugin))
                 .insert_resource(ViewerData::default())
                 .insert_resource(settings.clone())
                 .insert_resource(GlobalAmbientLight {
@@ -283,15 +283,12 @@ impl Panel for Map3DPanel {
                     brightness: 600.0,
                     ..default()
                 })
-                .add_systems(
-                    Startup,
-                    (field::setup, robot::setup, camera::setup, ball::setup),
-                )
+                .add_systems(Startup, (robot::setup, camera::setup, ball::setup))
                 .add_systems(
                     Update,
                     (
                         position_camera_once,
-                        (field::update, robot::update, ball::update).run_if(
+                        (robot::update, ball::update).run_if(
                             |data: Res<ViewerData>, settings: Res<Settings>| {
                                 data.is_changed() || settings.is_changed()
                             },

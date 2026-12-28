@@ -44,7 +44,7 @@ async fn gpu_camera_image_is_transparent_and_updates_after_resize() {
     target.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let target = app.world_mut().resource_mut::<Assets<Image>>().add(target);
     let camera_target = target.clone();
-    app.add_plugins(super::setup_map_gizmos)
+    app.add_plugins((super::setup_map_gizmos, super::field::plugin))
         .insert_resource(Settings::default())
         .insert_resource(ViewerData {
             camera_geometry: Some(RobotCamera {
@@ -101,6 +101,15 @@ async fn gpu_camera_image_is_transparent_and_updates_after_resize() {
         let offset = (256 * 512 + 278) * 4;
         <[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap()
     };
+    // The white halfway line should fully cover the grass, away from the origin axes.
+    render(app);
+    let (pixels, _) = app.world().resource::<Pixels>().0.as_chunks::<4>();
+    assert_eq!(pixels[64 * 512 + 256], [255; 4]);
+    let grass = pixels[64 * 512 + 288];
+    assert!(grass[1] > grass[0]);
+    // At this height the center circle crosses the middle row outside the axes.
+    assert!(pixels[256 * 512..256 * 512 + 160].contains(&[255; 4]));
+    app.world_mut().resource_mut::<Settings>().field = false;
     let background = render(app);
     assert!(background[2] > 200 && background[0] < 20, "{background:?}");
 
