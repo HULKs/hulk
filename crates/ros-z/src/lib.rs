@@ -66,6 +66,8 @@ mod endpoint_builder;
 /// Entity identity types (`SchemaHash`, `TypeInfo`).
 pub mod entity;
 pub mod error;
+/// Same-host GPU allocation descriptors and optional CUDA transport.
+pub mod gpu;
 /// Native graph introspection (node/topic/service discovery).
 pub mod graph;
 /// Typed message wrappers and helpers.
