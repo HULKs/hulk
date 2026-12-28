@@ -1,0 +1,3 @@
+[env]
+# Used by mujoco-rs when building the simulator without a system MuJoCo installation.
+MUJOCO_DOWNLOAD_DIR = { value = "target/mujoco", relative = true }

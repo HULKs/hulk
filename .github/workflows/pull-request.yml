@@ -9,6 +9,8 @@ defaults:
 env:
   CARGO_HOME: /__w/hulk/cargo
   CARGO_TARGET_DIR: /__w/hulk/target
+  # Keep the downloaded library with Cargo's build cache across checkout cleanups.
+  MUJOCO_DOWNLOAD_DIR: /__w/hulk/target/mujoco
   CARGO_TERM_COLOR: always
   HULK_DATA_HOME: /__w/hulk/data
 
@@ -28,7 +30,7 @@ jobs:
         with:
           lfs: true
       - name: Check
-        run: ./pepsi clippy --locked . -- --deny warnings
+        run: ./pepsi clippy --locked --features simulator/mcp . -- --deny warnings
 
   check-cargo-lock:
     name: Check Cargo.lock
@@ -82,8 +84,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           lfs: true
+      # Reused runners can retain LFS pointers for files unchanged between refs.
+      - name: Check out simulator test assets
+        shell: sh
+        run: git lfs checkout 'tools/simulator/assets/*.glb' 'etc/neural_networks/K1_*.onnx'
       - name: Test
         run: ./pepsi nextest
+      - name: Test simulator MCP
+        timeout-minutes: 15
+        run: cargo test --locked -p simulator --features mcp --test mcp -- --include-ignored --test-threads=1
       - name: Doctests
         run: ./pepsi test --doc
 

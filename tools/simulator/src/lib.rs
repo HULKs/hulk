@@ -1,0 +1,301 @@
+//! Local K1 simulation with native Bevy and headless front ends.
+use bevy::prelude::*;
+use bevy_egui::{
+    EguiContext, EguiInput, EguiPostUpdateSet, EguiPreUpdateSet, EguiPrimaryContextPass,
+    PrimaryEguiContext, egui,
+};
+use color_eyre::Result;
+use hud::Match;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use team::Team;
+use tokio::runtime::Handle;
+
+mod controller;
+mod demand;
+mod field;
+mod headless;
+mod hud;
+#[cfg(feature = "mcp")]
+pub mod mcp;
+pub use headless::run_headless;
+mod network;
+mod team;
+pub use field::{BallSize, FieldConfiguration};
+pub use team::{RobotId, TeamId, robot_id, robot_namespace};
+mod autoref;
+mod behavior_inputs;
+mod bevy_mujoco;
+mod buttons;
+mod camera;
+mod observations;
+mod parameters;
+mod paths;
+pub use autoref::{Competition, Division, RefereeMode};
+pub use paths::Paths;
+mod profiles;
+mod readiness;
+mod reference;
+mod robot_io;
+mod robotics;
+mod scene;
+mod sensors;
+pub mod setup;
+mod simulated_sdk;
+mod simulation;
+mod telemetry;
+mod theme;
+pub mod transport;
+mod viewport;
+mod whistle;
+
+use bevy_mujoco::{SharedPhysics, SimulationMode};
+pub use profiles::{Estimators, Profile};
+pub use robotics::Configuration;
+pub use scene::Graphics;
+pub use telemetry::finish_recordings;
+
+struct PreparedSimulator {
+    assets: scene::visual::PreparedAssets,
+    team: team::Team,
+}
+impl PreparedSimulator {
+    async fn new(
+        runtime: Handle,
+        configuration: Configuration,
+        cancelled: std::sync::Arc<AtomicBool>,
+    ) -> Result<Self> {
+        {
+            use mujoco_rs::prelude::MjSpec;
+            let mut spec = MjSpec::from_xml(configuration.paths.robot())?;
+            spec.compile()?;
+        }
+        let assets = scene::visual::PreparedAssets::load(&configuration.paths)?;
+        let team = team::Team::new_cancellable(runtime, configuration, cancelled).await?;
+        team.enable_controller().await?;
+        Ok(Self { team, assets })
+    }
+}
+
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct MatchStart;
+
+#[derive(Resource)]
+struct Application {
+    runtime: Handle,
+    endpoint: String,
+    setup: setup::Setup,
+    saving: Option<tokio::task::JoinHandle<Vec<String>>>,
+    starting: Option<tokio::task::JoinHandle<Result<PreparedSimulator>>>,
+    cancelled: Arc<AtomicBool>,
+    error: Option<String>,
+}
+impl Application {
+    fn start(&mut self) -> Result<()> {
+        let config = self
+            .setup
+            .settings
+            .configuration(&self.setup.defaults, Some(self.endpoint.clone()))?;
+        let runtime = self.runtime.clone();
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled = self.cancelled.clone();
+        self.starting = Some(self.runtime.spawn_blocking(move || {
+            runtime.block_on(PreparedSimulator::new(runtime.clone(), config, cancelled))
+        }));
+        self.error = None;
+        Ok(())
+    }
+}
+impl Drop for Application {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(task) = self.starting.take() {
+            let _ = self.runtime.block_on(task);
+        }
+        if let Some(task) = self.saving.take() {
+            match self.runtime.block_on(task) {
+                Ok(errors) if errors.is_empty() => {}
+                Ok(errors) => tracing::error!("{}", errors.join("\n")),
+                Err(error) => tracing::error!("Recording finalization failed: {error}"),
+            }
+        }
+    }
+}
+
+fn prepare(world: &mut World) {
+    let mut app = world.resource_mut::<Application>();
+    if app.saving.as_ref().is_some_and(|task| task.is_finished()) {
+        let task = app.saving.take().unwrap();
+        app.error = match app.runtime.block_on(task) {
+            Ok(errors) if errors.is_empty() => None,
+            Ok(errors) => Some(errors.join("\n")),
+            Err(error) => Some(format!("Recording finalization failed: {error}")),
+        };
+    }
+    if !app.starting.as_ref().is_some_and(|task| task.is_finished()) {
+        return;
+    }
+    let task = app.starting.take().unwrap();
+    let prepared = match app
+        .runtime
+        .block_on(task)
+        .map_err(color_eyre::Report::from)
+        .and_then(|v| v)
+    {
+        Ok(value) => value,
+        Err(error) => {
+            app.error = Some(format!("{error:#}"));
+            return;
+        }
+    };
+    let graphics = app.setup.settings.graphics;
+    let team = prepared.team;
+    world.insert_resource(team.members()[0].io.clone());
+    world.insert_resource(team.clone());
+    world.insert_resource(graphics);
+    prepared.assets.install(world);
+    world.run_schedule(MatchStart);
+    let physics = world.resource::<SharedPhysics>().clone();
+    physics.lock().mode = SimulationMode::Paused;
+    world.insert_resource(Match::new(team, physics));
+}
+
+fn end_match(world: &mut World) {
+    world.remove_resource::<Match>();
+    world.remove_resource::<Team>();
+    world.remove_resource::<robotics::Robotics>();
+    scene::visual::clear(world);
+    // All top-level 3D objects belong to this match. The window and UI camera survive.
+    let roots = world
+        .query_filtered::<Entity, (With<Transform>, Without<ChildOf>, Without<Camera2d>)>()
+        .iter(world)
+        .collect::<Vec<_>>();
+    for entity in roots {
+        world.despawn(entity);
+    }
+    world.insert_resource(SharedPhysics::default());
+    let mut app = world.resource_mut::<Application>();
+    app.saving = Some(app.runtime.spawn_blocking(finish_recordings));
+}
+
+// bevy_egui does not forward these window changes. Release held buttons and
+// pointer capture even when the release event happens in a different window.
+fn window_input(
+    window: Single<&Window>,
+    mut left: MessageReader<bevy::window::CursorLeft>,
+    mut input: Single<&mut EguiInput, With<PrimaryEguiContext>>,
+) {
+    input.focused = window.focused;
+    if left.read().count() > 0 {
+        input.events.push(egui::Event::PointerGone);
+    }
+}
+
+fn interface(world: &mut World) -> bevy::prelude::Result {
+    let context = world
+        .query_filtered::<&mut EguiContext, With<PrimaryEguiContext>>()
+        .single_mut(world)?
+        .get_mut()
+        .clone();
+    let mut ui = egui::Ui::new(
+        context.clone(),
+        "simulator".into(),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(context.viewport_rect()),
+    );
+    if world.contains_resource::<Match>() {
+        let previous = *world.resource::<Graphics>();
+        let end = world.resource_scope(|world, mut live: Mut<Match>| live.ui(&mut ui, world));
+        let graphics = *world.resource::<Graphics>();
+        if previous != graphics {
+            let mut app = world.resource_mut::<Application>();
+            app.setup.settings.graphics = graphics;
+            setup::Settings::save_graphics(graphics);
+        }
+        if end {
+            end_match(world);
+        }
+    } else {
+        let app = world.resource_mut::<Application>().into_inner();
+        let busy = if app.starting.is_some() {
+            Some(setup::Busy::Starting)
+        } else if app.saving.is_some() {
+            Some(setup::Busy::Saving)
+        } else {
+            None
+        };
+        if app.setup.ui(&mut ui, busy, &mut app.error) {
+            match app.start() {
+                Ok(()) => app.setup.settings.save(),
+                Err(error) => app.error = Some(format!("{error:#}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run(
+    runtime: Handle,
+    endpoint: String,
+    settings: setup::Settings,
+    paths: Paths,
+    start: bool,
+) -> Result<()> {
+    let mut state = Application {
+        runtime,
+        endpoint,
+        setup: setup::Setup::new(settings, paths),
+        saving: None,
+        starting: None,
+        cancelled: default(),
+        error: None,
+    };
+    if start {
+        state.start()?;
+    }
+    let exit = App::new()
+        .insert_resource(state)
+        .add_plugins(
+            DefaultPlugins
+                .set(bevy::log::LogPlugin {
+                    filter: "warn,ros_z=error,zenoh=error,wgpu=error".into(),
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "HULKs Simulator".into(),
+                        resolution: (1440, 900).into(),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
+        .add_plugins((
+            scene::display::DisplayPlugin,
+            bevy_mujoco::MujocoWorldPlugin,
+            scene::field::FieldPlugin,
+            scene::ObjectsPlugin,
+            simulation::MotionSimulationPlugin,
+        ))
+        .configure_sets(
+            PostUpdate,
+            EguiPostUpdateSet::EndPass.before(TransformSystems::Propagate),
+        )
+        .add_systems(First, prepare)
+        .add_systems(
+            PreUpdate,
+            window_input
+                .after(EguiPreUpdateSet::ProcessInput)
+                .before(EguiPreUpdateSet::BeginPass),
+        )
+        .add_systems(EguiPrimaryContextPass, interface)
+        .add_systems(Last, viewport::release_cursor)
+        .run();
+    let errors = finish_recordings();
+    color_eyre::eyre::ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    color_eyre::eyre::ensure!(exit.is_success(), "Simulator exited with {exit:?}");
+    Ok(())
+}

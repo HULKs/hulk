@@ -48,6 +48,7 @@ lazy_static! {
             ("hulk_ros_z", "crates/hulk_ros_z"),
             ("pepsi", "tools/pepsi"),
             ("ros-z-cli", "crates/ros-z-cli"),
+            ("simulator", "tools/simulator"),
             ("twix", "tools/twix"),
             ("widget_gallery", "tools/widget_gallery"),
         ])
