@@ -12,7 +12,8 @@ use tokio::{net::UdpSocket, select};
 use types::messages::{IncomingMessage, OutgoingMessage};
 
 pub struct Endpoint {
-    ports: Ports,
+    game_controller_return: u16,
+    hsl_destination: SocketAddrV4,
     game_controller_state_socket: UdpSocket,
     hsl_socket: UdpSocket,
 }
@@ -37,12 +38,22 @@ impl Endpoint {
         ))
         .await
         .map_err(Error::CannotBind)?;
-        let hsl_socket = bind_team_socket(parameters.hsl)?;
-        hsl_socket
-            .set_broadcast(true)
-            .map_err(Error::EnableBroadcast)?;
+        let hsl_destination = SocketAddrV4::new(
+            parameters.hsl_broadcast_address.into(),
+            parameters.hsl_destination_port.unwrap_or(parameters.hsl),
+        );
+        let hsl_socket = if *hsl_destination.ip() == Ipv4AddrStd::LOCALHOST {
+            UdpSocket::bind((Ipv4AddrStd::LOCALHOST, parameters.hsl))
+                .await
+                .map_err(Error::CannotBind)?
+        } else {
+            let socket = bind_team_socket(parameters.hsl)?;
+            socket.set_broadcast(true).map_err(Error::EnableBroadcast)?;
+            socket
+        };
         Ok(Self {
-            ports: parameters,
+            game_controller_return: parameters.game_controller_return,
+            hsl_destination,
             game_controller_state_socket,
             hsl_socket,
         })
@@ -90,14 +101,9 @@ impl Endpoint {
             }
             OutgoingMessage::Hsl(message) => match bincode::serialize(&message) {
                 Ok(message) => {
-                    let ipv4_addr: Ipv4AddrStd = self.ports.hsl_broadcast_address.into();
-
                     if let Err(error) = self
                         .hsl_socket
-                        .send_to(
-                            message.as_slice(),
-                            SocketAddr::new(ipv4_addr.into(), self.ports.hsl),
-                        )
+                        .send_to(message.as_slice(), self.hsl_destination)
                         .await
                     {
                         warn!("Failed to send UDP datagram via HSL socket: {error:?}")
@@ -119,7 +125,7 @@ impl Endpoint {
             .game_controller_state_socket
             .send_to(
                 message.as_slice(),
-                SocketAddr::new(destination.ip(), self.ports.game_controller_return),
+                SocketAddr::new(destination.ip(), self.game_controller_return),
             )
             .await
         {
@@ -155,6 +161,9 @@ pub struct Ports {
     game_controller_return: u16,
     hsl: u16,
     hsl_broadcast_address: Ipv4Addr,
+    /// When omitted, send to the same port that receives team broadcasts.
+    #[serde(default)]
+    hsl_destination_port: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Message)]
@@ -187,6 +196,7 @@ mod tests {
             game_controller_state: 0,
             game_controller_return: 0,
             hsl: team_port,
+            hsl_destination_port: None,
             hsl_broadcast_address: Ipv4Addr {
                 octets: [127, 255, 255, 255],
             },

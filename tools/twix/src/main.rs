@@ -16,7 +16,6 @@ use eframe::{
     emath::Align,
     run_native,
 };
-use hulk_widgets::CompletionEdit;
 use layout::{FocusDirection, TwixLayout};
 use log::{error, warn};
 use panels::{
@@ -33,6 +32,7 @@ mod backend;
 mod configuration;
 mod graph;
 mod layout;
+mod namespace;
 mod panel;
 mod panels;
 mod presets;
@@ -55,7 +55,7 @@ impl_selectable_panel!(
 
 #[derive(Debug, Clone, clap::Parser)]
 struct Arguments {
-    /// Target ROS-Z namespace, for example /42.
+    /// Pin the ROS-Z namespace, for example /42, instead of following simulator selection.
     namespace: Option<String>,
 
     /// Native Zenoh session configuration file.
@@ -95,7 +95,7 @@ impl Arguments {
 
 struct TwixApp {
     layout: TwixLayout,
-    namespace_editor: String,
+    namespace: namespace::NamespaceSelector,
     _graph_repaint: ObservationRepaint,
     visual: Visuals,
     backend: Arc<RobotBackend>,
@@ -110,7 +110,6 @@ impl TwixApp {
         backend: Arc<RobotBackend>,
         configuration: Configuration,
     ) -> Self {
-        let namespace_editor = backend.namespace();
         let graph_repaint = ObservationRepaint::graph(&backend, creation_context.egui_ctx.clone());
 
         let layout = TwixLayout::load(
@@ -134,7 +133,10 @@ impl TwixApp {
 
         Self {
             layout,
-            namespace_editor,
+            namespace: namespace::NamespaceSelector::new(
+                backend.namespace(),
+                arguments.namespace.is_some(),
+            ),
             _graph_repaint: graph_repaint,
             visual,
             backend,
@@ -152,32 +154,11 @@ impl App for TwixApp {
         EguiPanel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label("Namespace:");
-                    let namespaces = self.backend.namespaces();
-                    let namespace_response = ui
-                        .add(
-                            CompletionEdit::new(
-                                ui.scope_id().with("namespace"),
-                                &namespaces,
-                                &mut self.namespace_editor,
-                            )
-                            .request_focus(
-                                shortcuts_enabled
-                                    && context.keybind_pressed(KeybindAction::FocusNamespace),
-                            ),
-                        )
-                        .on_hover_text(
-                            "Discovered namespaces. You can also enter a namespace manually.",
-                        );
-
-                    if (namespace_response.changed() || namespace_response.lost_focus())
-                        && self.namespace_editor != self.backend.namespace()
-                        && let Err(error) =
-                            self.backend.set_namespace(self.namespace_editor.clone())
-                    {
-                        log::error!("failed to set namespace: {error:#}");
-                        self.namespace_editor = self.backend.namespace();
-                    }
+                    self.namespace.ui(
+                        ui,
+                        &self.backend,
+                        shortcuts_enabled && context.keybind_pressed(KeybindAction::FocusNamespace),
+                    );
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -242,7 +223,7 @@ impl App for TwixApp {
 
     fn save(&mut self, storage: &mut dyn Storage) {
         self.layout.save(storage);
-        storage.set_string("namespace", self.backend.namespace());
+        storage.set_string("namespace", self.namespace.saved.clone());
         storage.set_string("style", self.visual.to_string());
     }
 }
