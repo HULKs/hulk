@@ -7,7 +7,7 @@ homepage.workspace = true
 
 [features]
 default = ["external"]
-external = ["dep:console", "dep:futures-util", "dep:indicatif", "dep:prost", "dep:prost-build", "dep:protox", "dep:rustix"]
+external = ["dep:console", "dep:futures-util", "dep:image", "dep:indicatif", "dep:prost", "dep:prost-build", "dep:protox", "dep:rustix"]
 
 [dependencies]
 prost = { version = "0.14", optional = true }
@@ -106,6 +106,7 @@ mujoco-rs = { workspace = true, features = ["download-dynamic-mujoco"] }
 [target.'cfg(unix)'.dependencies]
 console = { version = "0.16", optional = true }
 futures-util = { workspace = true, optional = true }
+image = { workspace = true, features = ["png"], optional = true }
 indicatif = { workspace = true, optional = true }
 rustix = { version = "1", features = ["fs", "process"], optional = true }
 

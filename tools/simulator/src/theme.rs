@@ -330,7 +330,31 @@ fn row_text(ui: &Ui, rect: Rect, [title, detail]: [&str; 2], [color, muted]: [Co
 
 /// A full-width choice with a short detail at its right end.
 pub fn choice(ui: &mut Ui, selected: bool, title: &str, detail: &str) -> Response {
-    let (rect, response) = row(ui, selected.then_some(CHALK));
+    choice_with_logo(ui, selected, title, detail, None)
+}
+
+pub fn logo(ui: &Ui, texture: &egui::TextureHandle, rect: Rect) {
+    egui::Image::from_texture(texture)
+        .corner_radius(5)
+        .paint_at(ui, rect);
+}
+
+pub fn choice_with_logo(
+    ui: &mut Ui,
+    selected: bool,
+    title: &str,
+    detail: &str,
+    texture: Option<&egui::TextureHandle>,
+) -> Response {
+    let (mut rect, response) = row(ui, selected.then_some(CHALK));
+    if let Some(texture) = texture {
+        let badge = Rect::from_center_size(
+            rect.left_center() + egui::vec2(20.0, 0.0),
+            Vec2::splat(24.0),
+        );
+        logo(ui, texture, badge);
+        rect.min.x = badge.right();
+    }
     let colors = if selected { [INK; 2] } else { [CHALK, MUTED] };
     row_text(ui, rect, [title, detail], colors);
     response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));

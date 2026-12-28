@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use types::field_dimensions::FieldDimensions;
 
+#[cfg(all(unix, feature = "external"))]
+mod logos;
+
 use crate::{
     BallSize, Competition, Configuration, Division, FieldConfiguration, Graphics, Paths, Profile,
     RefereeMode, TeamId, profiles,
@@ -325,6 +328,8 @@ pub struct Setup {
     pub(crate) settings: Settings,
     pub(crate) defaults: Paths,
     locations: Option<Locations>,
+    #[cfg(all(unix, feature = "external"))]
+    logos: logos::TeamLogos,
     /// Heights of the floating bars in the last frame; the pitch fills the space between.
     bars: [f32; 2],
 }
@@ -334,6 +339,8 @@ impl Setup {
             defaults,
             settings,
             locations: None,
+            #[cfg(all(unix, feature = "external"))]
+            logos: Default::default(),
             bars: [44.0, 78.0],
         }
     }
@@ -398,7 +405,7 @@ impl Setup {
             #[cfg(all(unix, feature = "external"))]
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let width = if compact { 118.0 } else { 154.0 };
+                let width = if compact { 144.0 } else { 190.0 };
                 self.team_picker(ui, TeamId::Hulks, width);
                 let (score, _) = ui.allocate_exact_size(
                     vec2(if compact { 72.0 } else { 90.0 }, 44.0),
@@ -429,6 +436,7 @@ impl Setup {
     fn team_picker(&mut self, ui: &mut Ui, side: TeamId, width: f32) {
         use crate::team_selection::TeamChoice;
 
+        let logos = &mut self.logos;
         let settings = &mut self.settings;
         let (title, team, count, west, east) = match side {
             TeamId::Hulks => (
@@ -468,11 +476,29 @@ impl Setup {
             se: east,
         };
         ui.painter().rect_filled(rect, corners, color);
+        let mut label_rect = rect;
+        label_rect.max.x -= 30.0;
+        label_rect.min.x += 10.0;
+        if !empty
+            && custom.is_none()
+            && let Some(texture) = logos.get(ui, *team, 32.0)
+        {
+            let logo =
+                Rect::from_center_size(rect.left_center() + vec2(24.0, 0.0), Vec2::splat(32.0));
+            theme::logo(ui, texture, logo);
+            label_rect.min.x = logo.right() + 6.0;
+        }
+        let name = current.to_uppercase();
+        let size = 23.0;
+        let label = ui
+            .painter()
+            .layout_no_wrap(name.clone(), theme::display(size), theme::CHALK);
+        let scale = (label_rect.width() / label.size().x).min(1.0);
         ui.painter().text(
-            rect.center() - vec2(9.0, 0.0),
+            label_rect.center(),
             Align2::CENTER_CENTER,
-            current.to_uppercase(),
-            theme::display(23.0),
+            name,
+            theme::display(size * scale),
             theme::CHALK,
         );
         ui.painter().text(
@@ -492,7 +518,7 @@ impl Setup {
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(title);
-        menu(&response, 212.0, true, |ui| {
+        menu(&response, 240.0, true, |ui| {
             ui.label(theme::heading(title));
             if custom.is_some() {
                 ui.weak("Command-line players keep their slots. Your choice applies to the remaining players.");
@@ -503,7 +529,14 @@ impl Setup {
                 } else {
                     "External"
                 };
-                let option = theme::choice(ui, !empty && *team == choice, choice.name(), detail);
+                let logo = logos.get(ui, choice, 24.0);
+                let option = theme::choice_with_logo(
+                    ui,
+                    !empty && *team == choice,
+                    choice.name(),
+                    detail,
+                    logo,
+                );
                 if choice != TeamChoice::Hulks {
                     option
                         .clone()
@@ -1444,6 +1477,19 @@ mod tests {
             });
         }
 
+        #[cfg(all(unix, feature = "external"))]
+        fn logos(&self) -> Vec<String> {
+            let manager = self.context.tex_manager();
+            let textures = manager.read();
+            self.output
+                .shapes
+                .iter()
+                .map(|shape| shape.shape.texture_id())
+                .filter(|id| *id != egui::TextureId::default())
+                .map(|id| textures.meta(id).unwrap().name.clone())
+                .collect()
+        }
+
         /// Where the text that starts with `label` is.
         fn position(&self, label: &str) -> Pos2 {
             let position = self
@@ -1488,16 +1534,24 @@ mod tests {
 
         let mut screen = Screen::new();
         screen.setup.settings.robot_count = 3;
+        assert_eq!(screen.logos(), ["HULKs"]);
         screen.click("NO TEAM");
+        assert_eq!(
+            screen.logos(),
+            ["HULKs", "HULKs", "B-Human", "NUbots", "RoboÉireann"]
+        );
         screen.click("B-Human");
+        assert_eq!(screen.logos(), ["HULKs", "B-Human"]);
         assert_eq!(screen.setup.settings.opponent_count, 3);
         screen.position("HULKs only");
         screen.setup.settings.mcap_enabled = true;
         screen.click("HULKS");
         screen.click("RoboÉireann");
         assert_eq!(screen.setup.settings.teams.home, TeamChoice::RoboEireann);
+        assert_eq!(screen.logos(), ["RoboÉireann", "B-Human"]);
         screen.click("ROBOÉIREANN");
         screen.click("NUbots");
+        assert_eq!(screen.logos(), ["NUbots", "B-Human"]);
         screen.click("Unavailable");
         screen.position("No MCAP");
         let saved = serde_json::to_value(&screen.setup.settings).unwrap();
@@ -1524,6 +1578,7 @@ mod tests {
         screen.click("HULKS");
         screen.click("No team");
         assert_eq!(screen.setup.settings.opponent_count, 0);
+        assert_eq!(screen.logos(), ["NUbots"]);
     }
 
     #[cfg(all(unix, feature = "external"))]

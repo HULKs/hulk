@@ -10002,6 +10002,7 @@ dependencies = [
  "ground_provider",
  "hardware_interface",
  "hsl_network_messages",
+ "image",
  "indicatif",
  "json5",
  "kinematics",
