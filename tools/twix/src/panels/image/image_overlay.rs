@@ -155,14 +155,14 @@ pub(super) struct ImageOverlays(Vec<Box<dyn Layer>>);
 impl ImageOverlays {
     pub(super) fn new(saved: Option<&Value>) -> Self {
         Self(vec![
-            entry::<HorizonOverlay>("horizon", "Horizon", saved),
-            entry::<ObjectDetectionOverlay>("object_detection", "Object Detection", saved),
-            entry::<PoseDetectionOverlay>("pose_detection", "Pose Detection", saved),
             entry::<ProjectedFieldLinesOverlay>(
                 "projected_field_lines",
                 "Projected Field Lines",
                 saved,
             ),
+            entry::<HorizonOverlay>("horizon", "Horizon", saved),
+            entry::<ObjectDetectionOverlay>("object_detection", "Object Detection", saved),
+            entry::<PoseDetectionOverlay>("pose_detection", "Pose Detection", saved),
         ])
     }
 
