@@ -126,8 +126,9 @@
         version = (fromTOML (builtins.readFile ./hulk.toml)).runtime_version;
       };
 
-      devShells.${system} = {
-        default = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
+      devShells.${system} = rec {
+        default = native-sdk;
+        native-sdk = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
             (rustToolchain.override { extensions = [ "clippy" "rustfmt" ]; })

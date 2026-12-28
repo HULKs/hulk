@@ -7,7 +7,7 @@ license.workspace = true
 homepage.workspace = true
 
 [package.metadata.pepsi]
-cross-compile = true
+env = "robot-sdk"
 
 [dependencies]
 active_vision = { workspace = true }
