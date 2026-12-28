@@ -74,7 +74,7 @@ pub enum Half {
 }
 
 impl Half {
-    fn sign(self) -> f32 {
+    pub fn sign(self) -> f32 {
         match self {
             Half::Own => -1.0,
             Half::Opponent => 1.0,

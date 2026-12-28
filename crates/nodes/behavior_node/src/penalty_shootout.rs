@@ -9,7 +9,7 @@ use crate::{
     behavior_tree::Node,
     condition,
     conditions::hulks_is_kicking_team,
-    kick::{allow_strong_kicks, apply_kick_target, disable_strong_kick, kick, use_strong_kick},
+    kick::{allow_strong_kicks, apply_kick_target, prepare_kick_subtree, use_strong_kick},
     node::Blackboard,
     selection, sequence, subtree,
 };
@@ -34,11 +34,14 @@ pub fn penalty_shootout_subtree() -> Node<Blackboard> {
 
 pub fn penalty_kick_striker_subtree() -> Node<Blackboard> {
     sequence!(
-        action!(kick),
+        subtree!(prepare_kick_subtree),
         action!(set_penalty_kick_target),
         selection!(
-            sequence!(condition!(allow_strong_kicks), action!(use_strong_kick),),
-            action!(disable_strong_kick),
+            sequence!(
+                condition!(allow_strong_kicks),
+                action!(use_strong_kick, true),
+            ),
+            action!(use_strong_kick, false),
         )
     )
 }
