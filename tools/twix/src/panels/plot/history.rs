@@ -5,13 +5,11 @@ use ros_z::{
     time::Time,
 };
 use ros_z_debug::{
-    CachedSubscriptionStatus, DynamicTopicObservation, ObservationPolicy, RetentionPolicy,
-    SampleRecord, TopicObservationStatus, TopicObservationUpdateReceiver,
+    SampleRecord,
+    query::{self, DynamicObservation},
 };
 
 use crate::repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates};
-
-use super::status::format_topic_observation_status;
 
 type Records = Arc<[Arc<SampleRecord<DynamicPayload>>]>;
 
@@ -21,20 +19,20 @@ type Records = Arc<[Arc<SampleRecord<DynamicPayload>>]>;
 pub(super) struct PlotHistory {
     topics: BTreeMap<String, Result<TopicHistory, String>>,
     namespace: String,
+    identity: (u64, u64),
     duration: Duration,
 }
 
 struct TopicHistory {
-    observation: DynamicTopicObservation,
+    observation: DynamicObservation,
     _repaint: ObservationRepaint,
-    updates: TopicObservationUpdateReceiver,
     records: Records,
-    dirty: bool,
+    error: Option<String>,
 }
 
 impl PlotHistory {
     /// Reconcile subscriptions with the configured sources. Returns true when
-    /// switching namespace or retention has discarded the displayed history.
+    /// the target, cursor revision or retention changed.
     pub fn reconcile<'a>(
         &mut self,
         context: &impl ObservationContext,
@@ -42,11 +40,20 @@ impl PlotHistory {
         duration: Duration,
     ) -> bool {
         let namespace = context.backend().namespace();
-        let reset = self.namespace != namespace || self.duration != duration;
-        if reset {
+        let identity = context.backend().presentation_identity();
+        let previous = std::mem::replace(&mut self.identity, identity);
+        let rebind =
+            self.namespace != namespace || self.duration != duration || previous.0 != identity.0;
+        let seek = previous.1 != identity.1;
+        if rebind {
             self.topics.clear();
             self.namespace = namespace;
             self.duration = duration;
+        } else if seek {
+            for history in self.topics.values_mut().flatten() {
+                history.records = Arc::from([]);
+                history.error = None;
+            }
         }
         let topics: std::collections::BTreeSet<_> =
             topics.filter(|topic| !topic.is_empty()).collect();
@@ -57,24 +64,17 @@ impl PlotHistory {
                 TopicHistory::new(context, topic, duration).map_err(|error| error.to_string())
             });
         }
-        reset
+        rebind || seek
     }
 
     pub fn refresh(&mut self) {
-        for history in self
-            .topics
-            .values_mut()
-            .filter_map(|entry| entry.as_mut().ok())
-        {
-            while let Ok(Some(_)) = history.updates.try_recv() {
-                history.dirty = true;
-            }
-            if history.dirty {
-                history.records = history
-                    .observation
-                    .window(Time::zero(), Time::from_nanos(i64::MAX))
-                    .into();
-                history.dirty = false;
+        for history in self.topics.values_mut().flatten() {
+            match history.observation.snapshot() {
+                Ok(records) => {
+                    history.records = records;
+                    history.error = None;
+                }
+                Err(error) => history.error = Some(error.to_string()),
             }
         }
     }
@@ -99,29 +99,34 @@ impl PlotHistory {
                     .ok()?
                     .records
                     .last()
-                    .map(|sample| sample.source_time)
+                    .map(|sample| sample.effective_time)
             })
             .max()
     }
 
-    pub fn status(&self, topic: &str) -> String {
+    pub fn status(&self, topic: &str) -> (String, bool) {
         match self.topics.get(topic) {
-            Some(Ok(history)) => match history.observation.status() {
-                TopicObservationStatus::Observing { cache }
-                    if cache.status() == &CachedSubscriptionStatus::Ready =>
-                {
+            Some(Ok(history)) => {
+                let mut status = if history.records.is_empty() {
+                    "waiting for samples".into()
+                } else {
                     format!("{} samples", history.records.len())
+                };
+                let diagnostics = history.observation.diagnostics();
+                for message in history.error.iter().chain(diagnostics) {
+                    status.push('\n');
+                    status.push_str(message);
                 }
-                status => format_topic_observation_status(status),
-            },
-            Some(Err(error)) => error.clone(),
-            None => "Enter a topic and select a numeric field.".into(),
+                (status, history.error.is_some() || !diagnostics.is_empty())
+            }
+            Some(Err(error)) => (error.clone(), true),
+            None => ("Enter a topic and select a numeric field.".into(), false),
         }
     }
 
     pub fn project(&self, topic: &str, path: &str, series: &mut SeriesData) {
-        let records = self.topics.get(topic).and_then(|entry| entry.as_ref().ok());
-        series.refresh(records.map(|history| &history.records), path);
+        let history = self.topics.get(topic).and_then(|entry| entry.as_ref().ok());
+        series.refresh(history, path);
     }
 }
 
@@ -131,26 +136,17 @@ impl TopicHistory {
         topic: &str,
         duration: Duration,
     ) -> ros_z_debug::Result<Self> {
-        let _runtime = context.backend().runtime_handle().enter();
-        let observation = context
-            .backend()
-            .observer()
-            .observe_dynamic(topic)?
-            .policy(
-                ObservationPolicy::time_window(duration)?
-                    .with_retention(RetentionPolicy::time_window_without_sample_limit(duration)?),
-            )
-            .spawn();
-        let repaint = observation.repaint_on_updates(context);
-        let updates = observation
-            .subscribe_updates()
-            .expect("new observation is open");
+        let backend = context.backend();
+        let _runtime = backend.runtime_handle().enter();
+        let observation = query::dynamic(topic)
+            .window(duration)
+            .observe(&backend.query_connection(), &backend.namespace())?;
+        let repaint = observation.raw().repaint_on_updates(context);
         Ok(Self {
             observation,
             _repaint: repaint,
-            updates,
             records: Arc::from([]),
-            dirty: true,
+            error: None,
         })
     }
 }
@@ -167,7 +163,8 @@ pub(super) struct SeriesData {
 }
 
 impl SeriesData {
-    fn refresh(&mut self, records: Option<&Records>, path: &str) {
+    fn refresh(&mut self, history: Option<&TopicHistory>, path: &str) {
+        let records = history.map(|history| &history.records);
         if self.path == path
             && match (&self.records, records) {
                 (Some(old), Some(new)) => Arc::ptr_eq(old, new),
@@ -189,12 +186,14 @@ impl SeriesData {
                 return;
             }
         };
-        if let Some(records) = records {
+        if let Some(history) = history {
             self.project_samples(
                 &path,
-                records
+                history
+                    .records
                     .iter()
-                    .map(|record| (record.source_time, &record.value)),
+                    .map(|record| (record.effective_time, &record.value)),
+                history.observation.skipped_times(),
             );
         }
     }
@@ -203,9 +202,17 @@ impl SeriesData {
         &mut self,
         path: &ValuePath,
         samples: impl Iterator<Item = (Time, &'a DynamicPayload)>,
+        skipped_times: &[Time],
     ) {
+        let mut skipped = skipped_times.iter().copied().peekable();
         let mut segment = Vec::new();
         for (time, payload) in samples {
+            while skipped.next_if(|stamp| *stamp <= time).is_some() {
+                self.gaps += 1;
+                if !segment.is_empty() {
+                    self.segments.push(std::mem::take(&mut segment));
+                }
+            }
             let value = path
                 .select(payload)
                 .map_err(|error| error.to_string())
@@ -224,6 +231,7 @@ impl SeriesData {
                 }
             }
         }
+        self.gaps += skipped.count();
         if !segment.is_empty() {
             self.segments.push(segment);
         }
@@ -265,4 +273,30 @@ pub(super) fn seconds_from(time: Time, origin: Time) -> f64 {
     // Subtract before converting to preserve sub-millisecond resolution at
     // wallclock-sized timestamps.
     (time.as_nanos() - origin.as_nanos()) as f64 / 1e9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ros_z::Message;
+
+    #[test]
+    fn skipped_record_breaks_line_between_valid_samples() {
+        let payload =
+            DynamicPayload::new(Arc::new(i32::schema()), DynamicValue::Int32(42)).unwrap();
+        let mut series = SeriesData::default();
+        series.project_samples(
+            &"".parse().unwrap(),
+            [1, 3].into_iter().map(|n| (Time::from_nanos(n), &payload)),
+            &[Time::from_nanos(2)],
+        );
+        assert_eq!(series.gaps, 1);
+        assert_eq!(
+            series.segments,
+            [
+                vec![(Time::from_nanos(1), 42.0)],
+                vec![(Time::from_nanos(3), 42.0)]
+            ]
+        );
+    }
 }

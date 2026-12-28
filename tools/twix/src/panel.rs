@@ -1,15 +1,30 @@
 use std::sync::Arc;
 
-use eframe::egui::{Context, Ui};
+use eframe::{
+    egui::{Context, Id, Ui},
+    egui_wgpu::RenderState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::backend::RobotBackend;
 
+pub(crate) fn render_state_id() -> Id {
+    Id::unique("render_state")
+}
+
+#[derive(Clone)]
 pub struct PanelCreationContext<'a> {
     pub backend: Arc<RobotBackend>,
     pub value: Option<&'a Value>,
     pub egui_context: Context,
+}
+
+impl PanelCreationContext<'_> {
+    pub fn render_state(&self) -> Option<RenderState> {
+        self.egui_context
+            .data(|data| data.get_temp(render_state_id()))
+    }
 }
 
 pub struct PanelUiContext<'a> {

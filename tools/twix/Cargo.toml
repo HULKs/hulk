@@ -1,6 +1,6 @@
 [package]
 name = "twix"
-version = "0.19.6"
+version = "0.20.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,6 +9,8 @@ homepage.workspace = true
 [dependencies]
 ball_filter = { workspace = true }
 behavior_node = { workspace = true }
+bevy = { workspace = true, features = ["3d_bevy_render"] }
+bytemuck = { workspace = true, features = ["derive"] }
 camera_lookup.workspace = true
 chrono = { workspace = true }
 clap = { workspace = true }
@@ -17,6 +19,7 @@ convert_case = { workspace = true }
 coordinate_systems = { workspace = true }
 dirs = { workspace = true }
 eframe = { workspace = true }
+egui_bevy = { workspace = true }
 egui_extras = { workspace = true }
 egui_material_icons = { workspace = true }
 egui_plot = { workspace = true }

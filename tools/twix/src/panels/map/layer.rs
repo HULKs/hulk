@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::sync::Arc;
 
 use color_eyre::Result;
 use convert_case::{Case, Casing};
@@ -6,75 +6,88 @@ use eframe::egui::Ui;
 use log::error;
 use serde_json::{Value, json};
 
-use types::field_dimensions::FieldDimensions;
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, Input},
+};
 
-use crate::backend::RobotBackend;
 use twix_visualization::twix_painter::TwixPainter;
 
-pub trait Layer<Frame> {
+pub type Latest<T> = Input<Option<Arc<SampleRecord<T>>>>;
+pub type History<T> = Input<Vec<Arc<SampleRecord<T>>>>;
+
+pub trait Layer: Sized {
+    type Space;
+    type Dimensions;
     const NAME: &'static str;
-    fn new(backend: Arc<RobotBackend>) -> Self;
-    fn paint(&self, painter: &TwixPainter<Frame>, field_dimensions: &FieldDimensions)
-    -> Result<()>;
+    fn new(query: &mut FrameQuery) -> Result<Self>;
+    fn paint(
+        &self,
+        frame: &Frame,
+        painter: &TwixPainter<Self::Space>,
+        field_dimensions: &Self::Dimensions,
+    ) -> Result<()>;
 }
 
-pub struct EnabledLayer<T, Frame>
-where
-    T: Layer<Frame>,
-{
-    backend: Arc<RobotBackend>,
+pub struct EnabledLayer<T> {
+    active: bool,
     layer: Option<T>,
-    frame: PhantomData<Frame>,
+    error: Option<String>,
 }
 
-impl<T, Frame> EnabledLayer<T, Frame>
-where
-    T: Layer<Frame>,
-{
-    pub fn new(backend: Arc<RobotBackend>, value: Option<&Value>, active: bool) -> Self {
+impl<T: Layer> EnabledLayer<T> {
+    pub fn new(value: Option<&Value>, active: bool) -> Self {
         let active = value
             .and_then(|value| value.get(T::NAME.to_case(Case::Snake)))
             .and_then(|value| value.get("active"))
             .and_then(|value| value.as_bool())
             .unwrap_or(active);
-        let layer = active.then(|| T::new(backend.clone()));
         Self {
-            backend,
-            layer,
-            frame: PhantomData,
+            active,
+            layer: None,
+            error: None,
         }
     }
 
-    pub fn checkbox(&mut self, ui: &mut Ui) {
-        let mut active = self.layer.is_some();
-        if ui.checkbox(&mut active, T::NAME).changed() {
-            match self.layer.is_some() {
-                false => self.layer = Some(T::new(self.backend.clone())),
-                true => self.layer = None,
-            }
-        }
+    pub fn declare(&mut self, query: &mut FrameQuery) -> Result<bool> {
+        self.layer = self.active.then(|| T::new(query)).transpose()?;
+        Ok(self.active)
     }
 
-    pub fn paint_or_disable(
+    pub fn checkbox(&mut self, ui: &mut Ui) -> bool {
+        let changed = ui.checkbox(&mut self.active, T::NAME).changed();
+        if changed {
+            self.error = None;
+        }
+        changed
+    }
+
+    pub fn paint(
         &mut self,
-        painter: &TwixPainter<Frame>,
-        field_dimensions: &FieldDimensions,
+        frame: &Frame,
+        target: Option<(&TwixPainter<T::Space>, &T::Dimensions)>,
     ) {
-        if let Some(layer) = &self.layer
-            && let Err(error) = layer.paint(painter, field_dimensions)
-        {
-            error!(
-                "map panel: failed to paint map overlay {}: {:#}",
-                T::NAME,
-                error
-            );
-            self.layer = None;
+        if let (Some(layer), Some((painter, field_dimensions))) = (&self.layer, target) {
+            let error = layer
+                .paint(frame, painter, field_dimensions)
+                .err()
+                .map(|error| format!("{error:#}"));
+            if self.error != error {
+                if let Some(error) = &error {
+                    error!(
+                        "map panel: failed to paint map overlay {}: {}",
+                        T::NAME,
+                        error
+                    );
+                }
+                self.error = error;
+            }
         }
     }
 
     pub fn save(&self) -> Value {
         json!({
-            "active": self.layer.is_some(),
+            "active": self.active,
         })
     }
 }

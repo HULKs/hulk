@@ -3,7 +3,6 @@ use std::{
     time::Duration,
 };
 
-use color_eyre::{Report, eyre::Context as _};
 use coordinate_systems::Screen;
 use eframe::egui::{self, Color32, DragValue, Ui, Vec2};
 use geometry::rectangle::Rectangle;
@@ -11,14 +10,14 @@ use hulk_widgets::CompletionEdit;
 use linear_algebra::{point, vector};
 use nalgebra::Similarity2;
 use ros_z::pubsub::PublicationId;
-use ros_z_debug::DynamicTopicObservation;
+use ros_z_debug::dynamic_payload_to_json;
 use serde_json::{Value, json};
 use twix_visualization::twix_painter::{Orientation, TwixPainter};
 
 use crate::{
     graph::TopicCompletionQuery,
     panel::{Panel, PanelCreationContext, PanelUiContext},
-    repaint::{ObservationContext, ObservationRepaint, RepaintOnUpdates},
+    repaint::LatestTopic,
 };
 
 const DEFAULT_AUDIO_SPECTRUM_TOPIC: &str = "audio_spectrums";
@@ -32,7 +31,7 @@ pub struct AudioPanel {
     topic_editor: String,
     focus_topic_requested: bool,
     topic: String,
-    observation: ObservationState,
+    observation: LatestTopic,
     last_processed_sample: Option<PublicationId>,
     waterfall_history: VecDeque<Vec<f32>>,
     waterfall_texture: Option<eframe::egui::TextureHandle>,
@@ -44,17 +43,6 @@ pub struct AudioPanel {
     y_hysteresis_factor: f32,
     current_max_magnitude: f32,
     tree: Option<egui_tiles::Tree<AudioPane>>,
-}
-
-enum ObservationState {
-    Idle,
-    Observing(Box<ObservedSpectra>),
-    Error(String),
-}
-
-struct ObservedSpectra {
-    observation: DynamicTopicObservation,
-    _repaint: ObservationRepaint,
 }
 
 impl Panel for AudioPanel {
@@ -86,7 +74,7 @@ impl Panel for AudioPanel {
             topic_editor: topic.clone(),
             focus_topic_requested: false,
             topic,
-            observation: ObservationState::Idle,
+            observation: LatestTopic::default(),
             last_processed_sample: None,
             waterfall_history: VecDeque::with_capacity(history_frames),
             waterfall_texture: None,
@@ -99,7 +87,7 @@ impl Panel for AudioPanel {
             current_max_magnitude: 0.001,
             tree: None,
         };
-        panel.recreate_observation(&context);
+        panel.observation.bind(&context, &panel.topic);
         panel
     }
 
@@ -127,38 +115,42 @@ impl Panel for AudioPanel {
         );
 
         if response.changed() {
-            self.commit_topic(&context);
+            self.topic = self.topic_editor.trim().to_owned();
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _context: PanelUiContext<'_>) {
+    fn ui(&mut self, ui: &mut Ui, context: PanelUiContext<'_>) {
+        if self.observation.bind(&context, &self.topic) {
+            self.last_processed_sample = None;
+            self.waterfall_history.clear();
+            self.waterfall_texture = None;
+            self.max_frequency = 8000.0;
+            self.y_max_smoothed = 0.5;
+            self.current_max_magnitude = 0.001;
+        }
         if self.topic.is_empty() {
             ui.label("Enter an audio spectrum topic.");
             return;
         }
 
-        let (current_spectra, publication_id) = match &mut self.observation {
-            ObservationState::Idle => {
-                ui.label("No observation.");
+        let record = match self.observation.latest(ui) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                ui.label("no data yet");
                 return;
             }
-            ObservationState::Error(error) => {
+            Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, error);
                 return;
             }
-            ObservationState::Observing(observed) => {
-                let Some(record) = observed.observation.latest_json_record() else {
-                    ui.label("no data yet");
-                    return;
-                };
-
-                match parse_spectra_value(&record.value) {
-                    Ok(spectra) => (spectra, record.publication_id),
-                    Err(error) => {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                        return;
-                    }
-                }
+        };
+        let publication_id = record.publication_id;
+        let value = dynamic_payload_to_json(&record.value, Default::default());
+        let current_spectra = match parse_spectra_value(&value) {
+            Ok(spectra) => spectra,
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                return;
             }
         };
 
@@ -298,45 +290,6 @@ impl Panel for AudioPanel {
             "history_seconds": self.history_seconds,
             "waterfall_channel": self.selected_waterfall_channel,
         })
-    }
-}
-
-impl AudioPanel {
-    fn recreate_observation<C>(&mut self, context: &C)
-    where
-        C: ObservationContext,
-    {
-        self.observation = ObservationState::Idle;
-        self.last_processed_sample = None;
-        self.waterfall_history.clear();
-
-        if self.topic.is_empty() {
-            return;
-        }
-
-        match create_observation(context, &self.topic) {
-            Ok((observation, repaint)) => {
-                self.observation = ObservationState::Observing(Box::new(ObservedSpectra {
-                    observation,
-                    _repaint: repaint,
-                }));
-            }
-            Err(error) => {
-                self.observation = ObservationState::Error(format!("{error:#}"));
-            }
-        }
-    }
-
-    fn commit_topic<C>(&mut self, context: &C)
-    where
-        C: ObservationContext,
-    {
-        let next_topic = self.topic_editor.trim().to_string();
-        if next_topic == self.topic {
-            return;
-        }
-        self.topic = next_topic;
-        self.recreate_observation(context);
     }
 }
 
@@ -749,22 +702,6 @@ fn draw_color_legend(ui: &mut Ui, max_magnitude: f32) {
 
 fn duration_to_seconds(duration: Duration) -> f32 {
     duration.as_secs_f32()
-}
-
-fn create_observation(
-    context: &impl ObservationContext,
-    topic: &str,
-) -> Result<(DynamicTopicObservation, ObservationRepaint), Report> {
-    let runtime_handle = context.backend().runtime_handle().clone();
-    let _runtime_context = runtime_handle.enter();
-    let observation = context
-        .backend()
-        .observer()
-        .observe_dynamic(topic)
-        .wrap_err("failed to create audio topic observation")?
-        .spawn();
-    let repaint = observation.repaint_on_updates(context);
-    Ok((observation, repaint))
 }
 
 fn parse_spectra_value(value: &Value) -> Result<Option<Spectra>, String> {

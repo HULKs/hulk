@@ -1,38 +1,36 @@
-use std::sync::Arc;
-
 use behavior_node::node::Blackboard;
 use color_eyre::Result;
 use coordinate_systems::Field;
-use ros_z_debug::{SampleRecord, TopicObservation};
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, topic},
+};
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct VoronoiCell {
-    blackboard: TopicObservation<Blackboard>,
+    blackboard: Latest<Blackboard>,
 }
 
-impl Layer<Field> for VoronoiCell {
+impl Layer for VoronoiCell {
+    type Space = Field;
+    type Dimensions = types::field_dimensions::FieldDimensions;
     const NAME: &'static str = "Voronoi Cells";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let blackboard = backend
-            .observer()
-            .observe_typed("behavior/blackboard")
-            .expect("failed to construct blackboard observer")
-            .spawn();
-
-        Self { blackboard }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            blackboard: query.include(topic::<Blackboard>("behavior/blackboard").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Field>,
         _field_dimensions: &types::field_dimensions::FieldDimensions,
     ) -> Result<()> {
-        let latest_blackboard_sample = self.blackboard.latest();
+        let latest_blackboard_sample = frame.get(self.blackboard)?;
 
         let Some(SampleRecord {
             value: blackboard, ..

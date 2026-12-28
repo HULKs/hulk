@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use eframe::egui::Context;
+use eframe::egui::{Context, Ui};
+use ros_z::dynamic::DynamicPayload;
 use ros_z_debug::{
-    DynamicTopicObservation, TopicObservation, TopicObservationUpdateClosed,
-    TopicObservationUpdateReceiver, query::PlanObservation,
+    SampleRecord,
+    query::{self, DynamicObservation, PlanObservation},
 };
-use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
     backend::RobotBackend,
@@ -65,31 +66,6 @@ impl ObservationRepaint {
         });
         Self { task }
     }
-
-    fn spawn(
-        egui_context: Context,
-        runtime_handle: &Handle,
-        updates: Result<TopicObservationUpdateReceiver, TopicObservationUpdateClosed>,
-    ) -> Self {
-        let task = runtime_handle.spawn(async move {
-            let Ok(mut updates) = updates else {
-                egui_context.request_repaint();
-                return;
-            };
-
-            loop {
-                match updates.recv().await {
-                    Ok(_) => egui_context.request_repaint(),
-                    Err(_) => {
-                        egui_context.request_repaint();
-                        break;
-                    }
-                }
-            }
-        });
-
-        Self { task }
-    }
 }
 
 impl Drop for ObservationRepaint {
@@ -110,28 +86,54 @@ impl RepaintOnUpdates for PlanObservation {
     }
 }
 
-impl RepaintOnUpdates for DynamicTopicObservation {
-    fn repaint_on_updates<C>(&self, context: &C) -> ObservationRepaint
-    where
-        C: ObservationContext,
-    {
-        ObservationRepaint::spawn(
-            context.egui_context(),
-            context.backend().runtime_handle(),
-            self.subscribe_updates(),
-        )
-    }
+#[derive(Default)]
+pub(crate) struct LatestTopic {
+    topic: String,
+    namespace: String,
+    identity: (u64, u64),
+    observation: Option<Result<(DynamicObservation, ObservationRepaint), String>>,
 }
 
-impl<T> RepaintOnUpdates for TopicObservation<T> {
-    fn repaint_on_updates<C>(&self, context: &C) -> ObservationRepaint
-    where
-        C: ObservationContext,
-    {
-        ObservationRepaint::spawn(
-            context.egui_context(),
-            context.backend().runtime_handle(),
-            self.subscribe_updates(),
-        )
+impl LatestTopic {
+    /// A seek clears panel history while the existing query follows the cursor.
+    pub fn bind(&mut self, context: &impl ObservationContext, topic: &str) -> bool {
+        let backend = context.backend();
+        let namespace = backend.namespace();
+        let identity = backend.presentation_identity();
+        let previous = std::mem::replace(&mut self.identity, identity);
+        if self.topic == topic && self.namespace == namespace && previous.0 == identity.0 {
+            return previous.1 != identity.1;
+        }
+        self.topic = topic.to_owned();
+        self.namespace = namespace;
+        self.observation = (!topic.is_empty()).then(|| {
+            let _runtime = backend.runtime_handle().enter();
+            let observation = query::dynamic(topic)
+                .latest()
+                .observe(&backend.query_connection(), &self.namespace)
+                .map_err(|error| error.to_string())?;
+            let repaint = observation.raw().repaint_on_updates(context);
+            Ok((observation, repaint))
+        });
+        true
+    }
+
+    pub fn latest(
+        &mut self,
+        ui: &mut Ui,
+    ) -> Result<Option<Arc<SampleRecord<DynamicPayload>>>, String> {
+        match &mut self.observation {
+            None => Ok(None),
+            Some(Err(error)) => Err(error.clone()),
+            Some(Ok((observation, _))) => {
+                let result = observation.snapshot();
+                for message in observation.diagnostics() {
+                    ui.colored_label(ui.visuals().warn_fg_color, message);
+                }
+                result
+                    .map(|records| records.last().cloned())
+                    .map_err(|error| error.to_string())
+            }
+        }
     }
 }

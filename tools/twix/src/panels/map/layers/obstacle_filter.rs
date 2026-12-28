@@ -1,43 +1,39 @@
-use std::sync::Arc;
-
 use color_eyre::Result;
 use eframe::epaint::{Color32, Stroke};
 
 use coordinate_systems::Ground;
 use linear_algebra::Point2;
-use ros_z_debug::TopicObservation;
-use types::{field_dimensions::FieldDimensions, obstacle_filter::Hypothesis};
+use ros_z_debug::query::{Frame, FrameQuery, topic};
+use types::obstacle_filter::Hypothesis;
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct ObstacleFilter {
-    hypotheses: TopicObservation<Vec<Hypothesis>>,
+    hypotheses: Latest<Vec<Hypothesis>>,
 }
 
-impl Layer<Ground> for ObstacleFilter {
+impl Layer for ObstacleFilter {
+    type Space = Ground;
+    type Dimensions = ();
     const NAME: &'static str = "Obstacle Filter";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let hypotheses = backend
-            .observer()
-            .observe_typed("obstacle_filter_hypotheses")
-            .expect("failed to construct obstacle filter hypotheses observer")
-            .spawn();
-
-        Self { hypotheses }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            hypotheses: query
+                .include(topic::<Vec<Hypothesis>>("obstacle_filter_hypotheses").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Ground>,
-        _field_dimensions: &FieldDimensions,
+        _field_dimensions: &(),
     ) -> Result<()> {
         if let Some(ros_z_debug::SampleRecord {
             value: hypotheses, ..
-        }) = self.hypotheses.latest().as_deref()
+        }) = frame.get(self.hypotheses)?.as_deref()
         {
             for hypothesis in hypotheses.iter() {
                 let position = Point2::from(hypothesis.state.mean);

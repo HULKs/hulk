@@ -1,222 +1,129 @@
 use std::{sync::Arc, time::Duration};
 
-use ros_z::prelude::*;
-use ros_z_debug::{CachedSubscriptionNodeExt, RetentionPolicy};
+use ros_z::{context::ContextBuilder, dynamic::GetSchema, time::Time};
+use ros_z_debug::{
+    dynamic_payload_to_json,
+    query::{Connection, Cursor, CursorHandle, Live, LiveRetention, dynamic, topic},
+};
 
-#[allow(dead_code)]
-fn cached_subscription_builder_can_be_named(
-    builder: ros_z_debug::CachedSubscriptionBuilder,
-) -> ros_z_debug::CachedSubscriptionBuilder {
-    builder
-}
-
-fn string_message_schema() -> ros_z::dynamic::Schema {
-    use ros_z_schema::{
-        FieldDef, SchemaBundle, StructDef, TypeDef, TypeDefinition, TypeDefinitions, TypeName,
-    };
-
-    let name = TypeName::new("test_msgs::StringMessage").expect("valid type name");
-    Arc::new(SchemaBundle {
-        root: TypeDef::Named(name.clone()),
-        definitions: TypeDefinitions::from([(
-            name,
-            TypeDefinition::Struct(StructDef {
-                fields: vec![FieldDef::new("data", TypeDef::String)],
-            }),
-        )]),
+async fn wait_until(mut check: impl FnMut() -> bool) {
+    // Finish before the three-second schema discovery timeout can mask a missed cancellation.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
+    .await
+    .expect("observation did not reach expected state");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn typed_subscription_receives_latest_sample() {
-    let context = ContextBuilder::isolated_for_test()
-        .build()
-        .await
-        .expect("context should build");
-    let publisher_node = context
-        .create_node("typed_pub")
-        .build()
-        .await
-        .expect("publisher node");
-    let subscriber_node = Arc::new(
-        context
-            .create_node("typed_sub")
-            .build()
+async fn typed_latest_and_dynamic_window_share_a_namespaced_subscription() -> ros_z_debug::Result<()>
+{
+    let context = ContextBuilder::isolated_for_test().build().await?;
+    let node = Arc::new(context.create_node("observer").build().await?);
+    let connection = Connection {
+        backend: Arc::new(Live::new(node.clone(), LiveRetention::default())),
+        cursor: CursorHandle::new(Cursor::At(Time::from_nanos(30))),
+    };
+    let mut typed = topic::<String>("text")
+        .latest()
+        .observe(&connection, "/alpha")?;
+    let mut window = dynamic("/alpha/text")
+        .window(Duration::from_nanos(15))
+        .observe(&connection, "/beta")?;
+    let publisher = node.publisher::<String>("/alpha/text").build().await?;
+    assert!(
+        publisher
+            .wait_for_subscribers(1, Duration::from_secs(3))
             .await
-            .expect("subscriber node"),
     );
-    let publisher = publisher_node
-        .publisher::<String>("debug_text")
-        .build()
-        .await
-        .expect("publisher");
-    let handle = subscriber_node
-        .cached_subscription("debug_text")
-        .expect("subscription builder")
-        .retention(RetentionPolicy::LatestOnly)
-        .build_typed::<String>()
-        .await
-        .expect("subscription should build");
-
-    publisher
-        .publish(publisher_node.clock().now(), &"hello".to_string())
-        .await
-        .expect("publish should work");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(record) = handle.latest() {
-            assert_eq!(record.value, "hello");
-            assert_eq!(record.metadata.resolved_topic, "/debug_text");
-            assert_eq!(record.publication_id.sequence_number(), 0);
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for sample"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    for (time, text) in [(10, "old"), (20, "hello"), (30, "goodbye")] {
+        publisher
+            .publish(Time::from_nanos(time), &text.to_owned())
+            .await?;
+        wait_until(|| {
+            typed
+                .snapshot()
+                .unwrap()
+                .is_some_and(|sample| sample.value == text)
+        })
+        .await;
     }
-
-    publisher
-        .publish(publisher_node.clock().now(), &"goodbye".to_string())
-        .await
-        .expect("second publish should work");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(record) = handle.latest()
-            && record.value == "goodbye"
-        {
-            assert_eq!(record.metadata.resolved_topic, "/debug_text");
-            assert_eq!(record.publication_id.sequence_number(), 1);
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for latest sample replacement"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let latest = typed.snapshot()?.unwrap();
+    assert_eq!(latest.metadata.resolved_topic, "/alpha/text");
+    assert_eq!(latest.publication_id.sequence_number(), 2);
+    wait_until(|| window.snapshot().is_ok_and(|records| records.len() == 2)).await;
+    let records = window.snapshot()?;
+    assert_eq!(records[0].source_time, Time::from_nanos(20));
+    assert_eq!(records[1].metadata.resolved_topic, "/alpha/text");
+    assert_eq!(
+        dynamic_payload_to_json(&records[0].value, Default::default()),
+        "hello"
+    );
+    assert_eq!(
+        dynamic_payload_to_json(&records[1].value, Default::default()),
+        "goodbye"
+    );
+    drop(typed);
+    let next = Time::from_nanos(40);
+    connection.cursor.advance(next);
+    publisher.publish(next, &"still live".to_owned()).await?;
+    wait_until(|| {
+        window
+            .snapshot()
+            .unwrap()
+            .last()
+            .is_some_and(|record| record.source_time == next)
+    })
+    .await;
+    let records = window.snapshot()?;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].source_time, Time::from_nanos(30));
+    assert_eq!(
+        dynamic_payload_to_json(&records[1].value, Default::default()),
+        "still live"
+    );
+    drop(window);
+    wait_until(|| publisher.subscriber_count() == 0).await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn typed_subscription_resolves_relative_topic_against_target_namespace() {
-    let context = ContextBuilder::isolated_for_test()
-        .build()
-        .await
-        .expect("context should build");
-    let publisher_node = context
-        .create_node("target_namespace_pub")
-        .build()
-        .await
-        .expect("publisher node");
-    let subscriber_node = Arc::new(
+async fn dropping_observation_cancels_in_flight_dynamic_schema_discovery() -> ros_z_debug::Result<()>
+{
+    let context = ContextBuilder::isolated_for_test().build().await?;
+    let node = Arc::new(
         context
-            .create_node("target_namespace_sub")
+            .create_node("stalled")
+            .without_schema_service()
             .build()
-            .await
-            .expect("subscriber node"),
+            .await?,
     );
-    let publisher = publisher_node
-        .publisher::<String>("/alpha/debug_text")
+    let _publisher = node.publisher::<u64>("data").build().await?;
+    let mut service = node
+        .service_server::<GetSchema>("~get_schema")
         .build()
+        .await?;
+    let connection = Connection {
+        backend: Arc::new(Live::new(node.clone(), LiveRetention::default())),
+        cursor: CursorHandle::new(Cursor::Live),
+    };
+    let observation = dynamic("data").latest().observe(&connection, "/")?;
+    let _request = tokio::time::timeout(Duration::from_secs(3), service.take_request_async())
         .await
-        .expect("publisher");
-    let handle = subscriber_node
-        .cached_subscription("debug_text")
-        .expect("subscription builder")
-        .target_namespace("/alpha")
-        .expect("valid target namespace")
-        .retention(RetentionPolicy::LatestOnly)
-        .build_typed::<String>()
-        .await
-        .expect("subscription should build");
-
-    publisher
-        .publish(publisher_node.clock().now(), &"hello target".to_string())
-        .await
-        .expect("publish should work");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(record) = handle.latest() {
-            assert_eq!(record.value, "hello target");
-            assert_eq!(record.metadata.resolved_topic, "/alpha/debug_text");
-            assert_eq!(record.publication_id.sequence_number(), 0);
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for target namespace sample"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dynamic_subscription_renders_json_view() {
-    use ros_z::dynamic::{DynamicPayload, DynamicStruct};
-
-    let context = ContextBuilder::isolated_for_test()
-        .build()
-        .await
-        .expect("context should build");
-    let publisher_node = context
-        .create_node("dynamic_pub")
-        .build()
-        .await
-        .expect("publisher node");
-    let subscriber_node = Arc::new(
-        context
-            .create_node("dynamic_sub")
-            .build()
-            .await
-            .expect("subscriber node"),
-    );
-    let schema = string_message_schema();
-    let type_info = ros_z::TypeInfo::new(
-        "test_msgs::StringMessage",
-        ros_z_schema::compute_hash(schema.as_ref()).expect("schema hash"),
-    );
-    let publisher = publisher_node
-        .dynamic_publisher("debug_dynamic", type_info, schema.clone())
-        .build()
-        .await
-        .expect("dynamic publisher");
-    let json = subscriber_node
-        .cached_subscription("debug_dynamic")
-        .expect("subscription builder")
-        .retention(RetentionPolicy::LatestOnly)
-        .build_json(Default::default())
-        .await
-        .expect("dynamic json subscription should build");
-    let mut message = DynamicStruct::default_for_schema(&schema).expect("default dynamic struct");
-    message.set("data", "hello").expect("set field");
-    let payload = DynamicPayload::from_struct(message).expect("dynamic payload");
-
-    publisher
-        .publish(publisher_node.clock().now(), &payload)
-        .await
-        .expect("publish should work");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(value) = json.latest_json() {
-            let record: ros_z_debug::SampleRecord<serde_json::Value> = json
-                .latest_json_record()
-                .expect("json sample record should preserve metadata");
-            assert_eq!(value, serde_json::json!({ "data": "hello" }));
-            assert_eq!(record.value, serde_json::json!({ "data": "hello" }));
-            assert_eq!(record.metadata.resolved_topic, "/debug_dynamic");
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for dynamic sample"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+        .unwrap()
+        .unwrap();
+    let clients = || {
+        node.graph()
+            .lock()
+            .clients_named("/stalled/get_schema")
+            .count()
+    };
+    assert_eq!(clients(), 1);
+    drop(observation);
+    wait_until(|| clients() == 0).await;
+    Ok(())
 }
 
 #[test]

@@ -1,62 +1,43 @@
 use std::time::Duration;
 
+use super::super::image_overlay::ImageOverlay;
+use crate::panels::camera::{CameraInputs, GroundTransform, endpoints, ground_at};
 use color_eyre::Report;
 use coordinate_systems::Pixel;
 use eframe::egui::{Color32, Pos2, Stroke};
 use linear_algebra::point;
 use projection::Horizon;
-use ros_z::time::Time;
-use ros_z_debug::query::{TimeProjection, plan::Selection};
+use ros_z_debug::query::{Bracket, Frame, FrameQuery, Input, topic};
 use twix_visualization::twix_painter::TwixPainter;
-
-use super::{
-    super::{
-        image_overlay::ImageOverlay,
-        inputs::{OverlayInput, OverlayInputs},
-    },
-    camera::{GroundTransform, camera_inputs, endpoints, ground_at, robot_camera_at},
-};
 
 const MAX_GAP: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
-pub(in crate::panels::image) struct HorizonOverlay {
-    horizon: Option<Horizon>,
-}
+pub(in crate::panels::image) struct HorizonOverlay;
 
 impl ImageOverlay for HorizonOverlay {
-    fn inputs(&self) -> Vec<OverlayInput> {
-        let [calibration, kinematics] = camera_inputs(MAX_GAP);
-        vec![
-            calibration,
-            kinematics,
-            OverlayInput::new::<GroundTransform>(
-                "ground_to_robot",
-                Selection::Bracket { max_gap: MAX_GAP },
-                TimeProjection::SourceTime,
-            ),
-        ]
+    type Data = Horizon;
+    type Inputs = (CameraInputs, Input<Option<Bracket<GroundTransform>>>);
+
+    fn bind(query: &mut FrameQuery) -> Result<Self::Inputs, Report> {
+        Ok((
+            CameraInputs::with_gap(query, MAX_GAP),
+            query.prefer(topic::<GroundTransform>("ground_to_robot").bracket(MAX_GAP)),
+        ))
     }
 
-    fn prepare(&mut self, time: Time, inputs: &mut OverlayInputs) -> Result<(), Report> {
-        self.horizon = None;
-        let Some(camera) = robot_camera_at(inputs, time, MAX_GAP)? else {
-            return Ok(());
+    fn decode((camera, ground): &Self::Inputs, frame: &Frame) -> Result<Option<Horizon>, Report> {
+        let (Some(time), Some(camera)) = (frame.time(), camera.get(frame)?) else {
+            return Ok(None);
         };
-        self.horizon = inputs
-            .decode::<GroundTransform>(2, time)?
-            .as_ref()
-            .and_then(endpoints)
-            .and_then(|samples| ground_at(samples, time, MAX_GAP))
-            .and_then(|ground| (camera * ground).horizon());
-        Ok(())
+        let Some(poses) = frame.get(*ground)? else {
+            return Ok(None);
+        };
+        Ok(ground_at(endpoints(&poses), time, MAX_GAP)
+            .and_then(|ground| (camera * ground).horizon()))
     }
 
-    fn image_overlay(&self, painter: &TwixPainter<Pixel>) {
-        let Some(horizon) = self.horizon else {
-            return;
-        };
-
+    fn paint(&self, painter: &TwixPainter<Pixel>, horizon: &Horizon) {
         let painter_rect = painter.pixel_rect();
         let left = painter.transform_pixel_to_world(Pos2::new(painter_rect.left(), 0.0));
         let left_horizon_height = horizon.y_at_x(left.x());

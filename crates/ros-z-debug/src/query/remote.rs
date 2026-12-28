@@ -16,6 +16,16 @@ use super::{
 use crate::{Error, Result, TopicReference};
 
 pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+const PROTOCOL: &str = "HULK-MCAP/2\n";
+
+fn payload(bytes: &[u8]) -> Result<&[u8]> {
+    bytes.strip_prefix(PROTOCOL.as_bytes()).ok_or_else(|| {
+        query_error(format!(
+            "incompatible MCAP query protocol version; expected {}",
+            PROTOCOL.trim_end()
+        ))
+    })
+}
 
 pub fn query_key(namespace: &str) -> String {
     let namespace = namespace.trim_matches('/');
@@ -43,6 +53,18 @@ pub enum Request {
         cursor: Time,
         plan: QueryPlan,
     },
+}
+
+impl Request {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut bytes = PROTOCOL.as_bytes().to_vec();
+        serde_json::to_writer(&mut bytes, self).map_err(query_error)?;
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(payload(bytes)?).map_err(query_error)
+    }
 }
 
 #[derive(Debug)]
@@ -85,16 +107,18 @@ pub fn encode(response: &Response) -> Result<Vec<u8>> {
             }
         }
     };
+    let mut bytes = PROTOCOL.as_bytes().to_vec();
     DefaultOptions::new()
-        .with_limit(MAX_RESPONSE_BYTES)
-        .serialize(&response)
-        .map_err(query_error)
+        .with_limit(MAX_RESPONSE_BYTES - PROTOCOL.len() as u64)
+        .serialize_into(&mut bytes, &response)
+        .map_err(query_error)?;
+    Ok(bytes)
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Response> {
     let response = DefaultOptions::new()
-        .with_limit(MAX_RESPONSE_BYTES)
-        .deserialize(bytes)
+        .with_limit(MAX_RESPONSE_BYTES - PROTOCOL.len() as u64)
+        .deserialize(payload(bytes)?)
         .map_err(query_error)?;
     Ok(match response {
         WireResponse::RecordingChanged => Response::RecordingChanged,
@@ -116,7 +140,7 @@ pub fn decode(bytes: &[u8]) -> Result<Response> {
 }
 
 async fn request_catalog(node: &Node, key: &str) -> Result<RecordingInfo> {
-    let payload = serde_json::to_vec(&Request::Catalog).map_err(query_error)?;
+    let payload = Request::Catalog.encode()?;
     let replies = node
         .session()
         .get(key)
@@ -126,9 +150,13 @@ async fn request_catalog(node: &Node, key: &str) -> Result<RecordingInfo> {
         .await
         .map_err(query_error)?;
     let reply = replies.recv_async().await.map_err(query_error)?;
-    let sample = reply
-        .into_result()
-        .map_err(|error| query_error(String::from_utf8_lossy(&error.payload().to_bytes())))?;
+    let sample = reply.into_result().map_err(|error| {
+        query_error(format!(
+            "catalog request rejected; check that mcap-replay supports protocol version {}: {}",
+            PROTOCOL.trim_end(),
+            String::from_utf8_lossy(&error.payload().to_bytes())
+        ))
+    })?;
     match decode(&sample.payload().to_bytes())? {
         Response::Catalog(info) => Ok(info),
         Response::RecordingChanged => Err(Error::RecordingChanged),
@@ -260,6 +288,20 @@ struct RemoteObservation {
     sender: PlanSender,
 }
 
+fn publish_progress(sender: &PlanSender, revision: u64, evaluation: Evaluation) {
+    // A watch receiver may not read the last completion before playback catches up.
+    if matches!(evaluation.state, State::Pending) {
+        let previous = sender.borrow();
+        if previous.revision == revision && !matches!(previous.evaluation.state, State::Pending) {
+            return;
+        }
+    }
+    sender.send_replace(Arc::new(PlanSnapshot {
+        revision,
+        evaluation: Arc::new(evaluation),
+    }));
+}
+
 impl RemoteObservation {
     async fn run(self) {
         let mut positions = self.cursor.subscribe();
@@ -297,10 +339,11 @@ impl RemoteObservation {
                 }
                 continue;
             }
-            self.sender.send_replace(Arc::new(PlanSnapshot {
-                revision: position.revision,
-                evaluation: Arc::new(Evaluation::unresolved(time, State::Pending)),
-            }));
+            publish_progress(
+                &self.sender,
+                position.revision,
+                Evaluation::unresolved(time, State::Pending),
+            );
             let result = tokio::select! {
                 _ = self.sender.closed() => break,
                 _ = replacement.changed() => continue,
@@ -334,7 +377,7 @@ impl RemoteObservation {
             cursor: time,
             plan: self.plan.clone(),
         };
-        let payload = serde_json::to_vec(&command).map_err(query_error)?;
+        let payload = command.encode()?;
         let replies = self
             .node
             .session()
@@ -364,10 +407,7 @@ impl RemoteObservation {
                         });
                     }
                     if self.cursor.position().revision == revision {
-                        self.sender.send_replace(Arc::new(PlanSnapshot {
-                            revision,
-                            evaluation: Arc::new(result),
-                        }));
+                        publish_progress(&self.sender, revision, result);
                     }
                 }
                 Response::RecordingChanged => {
@@ -408,8 +448,54 @@ impl RemoteObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::plan::{self, Frame, Value};
+    use crate::query::{
+        TimeProjection,
+        plan::{self, Frame, TopicSource, Value},
+    };
     use ros_z::{Message, context::ContextBuilder};
+
+    #[test]
+    fn playback_keeps_latest_completion_until_a_seek() {
+        let cursor = CursorHandle::new(Cursor::At(Time::from_nanos(10)));
+        let (observation, sender) = PlanObservation::channel(cursor.clone());
+        let publish = |time, state| {
+            publish_progress(
+                &sender,
+                cursor.position().revision,
+                Evaluation::unresolved(Time::from_nanos(time), state),
+            );
+        };
+        publish(10, State::Pending);
+        assert!(matches!(
+            observation.snapshot().evaluation.state,
+            State::Pending
+        ));
+        for time in [10, 20] {
+            cursor.advance(Time::from_nanos(time + 10));
+            publish(time, State::Ready(Value::Frames(vec![])));
+            publish(time + 10, State::Pending);
+            publish(time + 10, State::Pending);
+        }
+        let latest = observation.snapshot();
+        assert_eq!(latest.evaluation.cursor, Time::from_nanos(20));
+        assert!(matches!(latest.evaluation.state, State::Ready(_)));
+
+        publish(30, State::Failed("read failed".into()));
+        cursor.advance(Time::from_nanos(40));
+        publish(40, State::Pending);
+        assert!(matches!(
+            observation.snapshot().evaluation.state,
+            State::Failed(_)
+        ));
+
+        cursor.set(Cursor::At(Time::from_nanos(10)));
+        publish(10, State::Pending);
+        assert!(observation.status().current);
+        assert!(matches!(
+            observation.snapshot().evaluation.state,
+            State::Pending
+        ));
+    }
 
     #[test]
     fn shared_payloads_round_trip_once_and_invalid_references_are_rejected() {
@@ -464,12 +550,19 @@ mod tests {
             assert_eq!(input[0].record.data.len(), 1024 * 1024);
         }
         let mut evaluation = Evaluation::unresolved(Time::zero(), State::Pending);
-        evaluation.state = State::Ready(Value::Records(vec![(0, sample.topic)]));
-        let bytes = DefaultOptions::new()
-            .serialize(&WireResponse::PlanData {
-                records: Vec::new(),
-                evaluation,
-            })
+        evaluation.state = State::Ready(Value::Frames(vec![Frame {
+            primary: (0, sample.topic),
+            inputs: vec![],
+        }]));
+        let mut bytes = PROTOCOL.as_bytes().to_vec();
+        DefaultOptions::new()
+            .serialize_into(
+                &mut bytes,
+                &WireResponse::PlanData {
+                    records: Vec::new(),
+                    evaluation,
+                },
+            )
             .unwrap();
         assert!(
             decode(&bytes)
@@ -480,9 +573,51 @@ mod tests {
     }
 
     #[test]
+    fn rejects_incompatible_versions_before_decoding_requests_or_responses() {
+        for prefix in [b"".as_slice(), b"HULK-MCAP/1\n"] {
+            let request = [prefix, br#""Catalog""#].concat();
+            let response = [prefix, &[0]].concat();
+            for error in [
+                Request::decode(&request).unwrap_err(),
+                decode(&response).unwrap_err(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("incompatible MCAP query protocol version")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn query_key_resolves_namespace() {
         assert_eq!(query_key("/"), "hulk/mcap/query");
         assert_eq!(query_key("/replay/"), "hulk/mcap/replay/query");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_server_catalog_rejection_identifies_required_protocol() {
+        let context = ContextBuilder::isolated_for_test().build().await.unwrap();
+        let node = context.create_node("legacy_catalog").build().await.unwrap();
+        let key = query_key("/replay");
+        let queryable = node.session().declare_queryable(key.clone()).await.unwrap();
+        let legacy_server = async {
+            let incoming = queryable.recv_async().await.unwrap();
+            let error = serde_json::from_slice::<Request>(&incoming.payload().unwrap().to_bytes())
+                .unwrap_err()
+                .to_string();
+            incoming.reply_err(error.clone()).await.unwrap();
+            error
+        };
+        let (original, response) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(legacy_server, request_catalog(&node, &key))
+        })
+        .await
+        .unwrap();
+        let error = response.unwrap_err().to_string();
+        assert!(error.contains("protocol version HULK-MCAP/2"));
+        assert!(error.contains(&original));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -499,8 +634,7 @@ mod tests {
         let queryable = node.session().declare_queryable(key.clone()).await.unwrap();
         let server = tokio::spawn(async move {
             while let Ok(incoming) = queryable.recv_async().await {
-                let command: Request =
-                    serde_json::from_slice(&incoming.payload().unwrap().to_bytes()).unwrap();
+                let command = Request::decode(&incoming.payload().unwrap().to_bytes()).unwrap();
                 let response = match command {
                     Request::Catalog => Response::Catalog(RecordingInfo {
                         instance: "test".into(),
@@ -519,8 +653,13 @@ mod tests {
         });
         let remote = RemoteMcap::connect(node, "/replay").await.unwrap();
         let time = Time::from_nanos(10);
+        let plan = plan::frame(
+            vec![TopicSource::new("/input", TimeProjection::SourceTime).into()],
+            vec![],
+            Duration::ZERO,
+        );
         let observation = remote
-            .observe(CursorHandle::new(Cursor::At(time)), plan::cursor().plan())
+            .observe(CursorHandle::new(Cursor::At(time)), plan)
             .unwrap();
         let mut updates = observation.subscribe_updates();
         tokio::time::timeout(Duration::from_secs(5), async {

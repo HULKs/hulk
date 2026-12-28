@@ -11,7 +11,8 @@ use futures_util::{
 };
 use parking_lot::Mutex;
 use ros_z::{
-    EndpointGlobalId, TypeInfo, dynamic::Schema, node::Node, pubsub::Received, time::Time,
+    EndpointGlobalId, TypeInfo, dynamic::Schema, graph::GraphRevision, node::Node,
+    pubsub::Received, time::Time,
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -22,10 +23,7 @@ use super::{
     plan::{Evaluation, QueryPlan, SourceState, SourceView, State, TimeIndex, TopicSource},
     query_error,
 };
-use crate::{
-    ObservationPolicy, Result, RetentionPolicy, builder::subscriber_qos,
-    observation::format_error_chain,
-};
+use crate::{ObservationPolicy, Result, builder::subscriber_qos, observation::format_error_chain};
 
 #[derive(Clone, Copy)]
 /// Per-feed retained-payload budgets, keyed by topic and subscription policy.
@@ -118,6 +116,8 @@ impl Drop for ProjectionLease {
 #[derive(Default)]
 struct FeedState {
     info: Option<TopicInfo>,
+    publishers: Vec<(EndpointGlobalId, TypeInfo)>,
+    checked_revision: Option<GraphRevision>,
     records: VecDeque<RawRecord>,
     indexes: HashMap<TimeProjection, Index>,
     bytes: usize,
@@ -127,7 +127,25 @@ struct FeedState {
 }
 
 impl FeedState {
-    fn ingest(&mut self, sample: Received<Arc<[u8]>>, retention: LiveRetention) {
+    fn disconnect(&mut self, error: Option<String>) {
+        self.info = None;
+        self.publishers.clear();
+        self.checked_revision = None;
+        self.records.clear();
+        self.bytes = 0;
+        self.error = error;
+        self.limited = false;
+        for (projection, index) in &mut self.indexes {
+            *index = Index::new(index.users, None, *projection != TimeProjection::SourceTime);
+        }
+    }
+
+    fn ingest(&mut self, sample: Received<Arc<[u8]>>, retention: LiveRetention) -> bool {
+        // A subscriber can still receive queued samples from a replaced publisher.
+        let id = sample.source_global_id;
+        if id != EndpointGlobalId::ZERO && !self.publishers.iter().any(|(known, _)| *known == id) {
+            return false;
+        }
         let record = RawRecord {
             publication: Some((sample.source_global_id.into_bytes(), sample.sequence_number)),
             id: self.next_id,
@@ -165,6 +183,7 @@ impl FeedState {
                 index.remove(record.id);
             }
         }
+        true
     }
 }
 
@@ -351,10 +370,7 @@ impl Live {
 
     // Query plans resolve and validate source topics before acquiring feeds.
     fn feed(&self, source: &TopicSource) -> ProjectionLease {
-        let policy = source
-            .live_policy
-            .with_retention(RetentionPolicy::LatestOnly)
-            .with_update_buffer_capacity(ObservationPolicy::default().update_buffer_capacity());
+        let policy = source.live_policy;
         let key = (source.topic.clone(), policy);
         let mut feeds = self.feeds.lock();
         feeds.retain(|_, feed| feed.strong_count() > 0);
@@ -396,14 +412,14 @@ impl Backend for Live {
             leases: Mutex::new(Vec::new()),
             cache: Mutex::new(None),
         });
-        let changes = query
-            .refresh_sources(&self.topics.snapshot())
-            .unwrap_or_default();
+        let mut catalogs = self.topics.subscribe_updates();
+        let catalog = catalogs.borrow_and_update().clone();
+        let changes = query.refresh_sources(&catalog).unwrap_or_default();
         let (sender, updates) = watch::channel(0);
         let reader = Arc::clone(&query);
         let observation = PlanObservation::new(cursor, move || reader.snapshot(), updates);
         let cancel = observation.cancellation_token();
-        tokio::spawn(query.run(sender, changes, cancel));
+        tokio::spawn(query.run(sender, catalogs, changes, cancel));
         Ok(observation)
     }
 }
@@ -419,6 +435,7 @@ struct LiveQuery {
 
 struct CachedPlan {
     revisions: Vec<Option<u64>>,
+    graph_revision: GraphRevision,
     catalog: Arc<TopicSnapshot>,
     snapshot: Arc<PlanSnapshot>,
 }
@@ -459,6 +476,7 @@ impl LiveQuery {
             Cursor::At(time) => time,
         };
         let catalog = self.live.topics.snapshot();
+        let graph_revision = self.live.node.graph().revision();
         let leases = self.leases.lock();
         let revisions: Vec<_> = leases
             .iter()
@@ -467,6 +485,7 @@ impl LiveQuery {
         let mut cache = self.cache.lock();
         if let Some(cached) = &*cache
             && cached.revisions == revisions
+            && cached.graph_revision == graph_revision
             && Arc::ptr_eq(&cached.catalog, &catalog)
             && cached.snapshot.revision == position.revision
             && cached.snapshot.evaluation.valid_for.contains(time)
@@ -474,29 +493,44 @@ impl LiveQuery {
             return Arc::clone(&cached.snapshot);
         }
         let mut retained = vec![None; self.sources.len()];
-        let views: Vec<_> = self
-            .sources
-            .iter()
-            .zip(leases.iter())
-            .zip(&mut retained)
-            .map(|((source, lease), records)| {
-                capture_source(source, lease.as_ref(), &catalog, records)
-            })
-            .collect();
-        let evaluation = self
-            .plan
-            .evaluate(time, &views, |source, slot| {
-                Ok(Arc::clone(
-                    &retained[source].as_ref().expect("selected source is ready")[slot],
-                ))
-            })
-            .unwrap_or_else(|error| Evaluation::unresolved(time, State::Failed(error.to_string())));
+        let mut views: Vec<_> = self.sources.iter().map(|_| SourceState::Pending).collect();
+        // Capture every projection of a feed together without holding two feed locks.
+        let feed_key = |i: &usize| leases[*i].as_ref().map(|lease| Arc::as_ptr(&lease.feed));
+        let mut order: Vec<_> = (0..leases.len()).collect();
+        order.sort_unstable_by_key(feed_key);
+        for group in order.chunk_by(|a, b| feed_key(a) == feed_key(b)) {
+            let mut state = leases[group[0]]
+                .as_ref()
+                .map(|lease| lease.feed.state.lock());
+            for &i in group {
+                views[i] = capture_source(
+                    &self.live.node,
+                    graph_revision,
+                    &self.sources[i],
+                    state.as_deref_mut(),
+                    &catalog,
+                    &mut retained[i],
+                );
+            }
+        }
+        drop(leases);
+        let load = |source: usize, slot: usize| {
+            Ok(Arc::clone(
+                &retained[source].as_ref().expect("selected source is ready")[slot],
+            ))
+        };
+        let evaluation = match position.cursor {
+            Cursor::Live => self.plan.evaluate_live(time, &views, load),
+            Cursor::At(_) => self.plan.evaluate(time, &views, load),
+        }
+        .unwrap_or_else(|error| Evaluation::unresolved(time, State::Failed(error.to_string())));
         let snapshot = Arc::new(PlanSnapshot {
             revision: position.revision,
             evaluation: Arc::new(evaluation),
         });
         *cache = Some(CachedPlan {
             revisions,
+            graph_revision,
             catalog,
             snapshot: Arc::clone(&snapshot),
         });
@@ -506,23 +540,24 @@ impl LiveQuery {
     async fn run(
         self: Arc<Self>,
         sender: watch::Sender<u64>,
+        mut catalogs: watch::Receiver<Arc<TopicSnapshot>>,
         mut changes: FeedUpdates,
         cancel: CancellationToken,
     ) {
         let mut positions = self.cursor.subscribe();
-        let mut catalogs = self.live.topics.subscribe_updates();
         loop {
-            positions.borrow_and_update();
-            let catalog = catalogs.borrow_and_update().clone();
-            if let Some(updated) = self.refresh_sources(&catalog) {
-                changes = updated;
-            }
             sender.send_modify(|revision| *revision = revision.wrapping_add(1));
             tokio::select! {
-                _ = cancel.cancelled() => break,
-                changed = positions.changed() => if changed.is_err() { break; },
+                _ = cancel.cancelled() => return,
+                changed = positions.changed() => if changed.is_err() { return; },
                 _ = changes.next(), if !changes.is_empty() => {},
-                _ = catalogs.changed() => {},
+                changed = catalogs.changed() => {
+                    if changed.is_err() { return; }
+                    let catalog = catalogs.borrow_and_update().clone();
+                    if let Some(updated) = self.refresh_sources(&catalog) {
+                        changes = updated;
+                    }
+                },
                 _ = tokio::time::sleep(Duration::from_millis(20)), if self.cursor.position().cursor == Cursor::Live => {},
             }
         }
@@ -530,8 +565,10 @@ impl LiveQuery {
 }
 
 fn capture_source(
+    node: &Node,
+    graph_revision: GraphRevision,
     source: &TopicSource,
-    lease: Option<&ProjectionLease>,
+    state: Option<&mut FeedState>,
     catalog: &TopicSnapshot,
     retained: &mut Option<LiveRecords>,
 ) -> SourceState {
@@ -549,11 +586,17 @@ fn capture_source(
     if advertised.any(|info| info.type_info != advertised_info.type_info) {
         return SourceState::Failed("incompatible publisher schema".into());
     }
-    let Some(lease) = lease else {
+    let Some(state) = state else {
         return SourceState::Pending;
     };
-    let mut state = lease.feed.state.lock();
-    let index = &state.indexes[&lease.projection];
+    // Catalog and subscriber updates race, even for a same-type replacement.
+    if state.info.is_some() && state.checked_revision != Some(graph_revision) {
+        if publishers(node, &source.topic) != state.publishers {
+            return SourceState::Pending;
+        }
+        state.checked_revision = Some(graph_revision);
+    }
+    let index = &state.indexes[&source.projection];
     if let Some(error) = &index.error {
         return SourceState::Failed(error.clone());
     }
@@ -584,7 +627,7 @@ fn capture_source(
         .collect();
     let records = state
         .indexes
-        .get_mut(&lease.projection)
+        .get_mut(&source.projection)
         .expect("leased projection")
         .snapshot();
     *retained = Some(Arc::clone(&records));
@@ -620,16 +663,28 @@ async fn receive(
             _ = cancel.cancelled() => return,
             result = receive_connection(&node, &topic, &feed, &changed, retention, policy) => result,
         };
-        if let Some(feed) = feed.upgrade() {
-            feed.state.lock().error = Some(
-                result
-                    .err()
-                    .map_or_else(|| "publisher changed".into(), |e| format_error_chain(&e)),
-            );
-        }
+        let Some(active) = feed.upgrade() else { return };
+        active
+            .state
+            .lock()
+            .disconnect(result.as_ref().err().map(|error| format_error_chain(error)));
+        drop(active);
         changed.send_modify(|revision| *revision = revision.wrapping_add(1));
-        tokio::select! { _ = cancel.cancelled() => return, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+        if result.is_err() {
+            tokio::select! { _ = cancel.cancelled() => return, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
+        }
     }
+}
+
+fn publishers(node: &Node, topic: &str) -> Vec<(EndpointGlobalId, TypeInfo)> {
+    let mut publishers = node
+        .graph()
+        .lock()
+        .publishers_on(topic)
+        .map(|p| (EndpointGlobalId::from(p), p.type_info.clone()))
+        .collect::<Vec<_>>();
+    publishers.sort_by_key(|(id, _)| *id);
+    publishers
 }
 
 async fn receive_connection(
@@ -641,19 +696,10 @@ async fn receive_connection(
     policy: ObservationPolicy,
 ) -> Result<()> {
     let mut revisions = node.graph().watch_revisions();
-    revisions.mark_seen();
-    let publishers = || {
-        let mut publishers = node
-            .graph()
-            .lock()
-            .publishers_on(topic)
-            .map(|p| (EndpointGlobalId::from(p).into_bytes(), p.type_info.clone()))
-            .collect::<Vec<_>>();
-        publishers.sort_by_key(|(id, _)| *id);
-        publishers
-    };
-    let fingerprint = publishers();
+    let revision = revisions.mark_seen();
+    let fingerprint = publishers(node, topic);
     let Some((_, type_info)) = fingerprint.first() else {
+        revisions.changed().await;
         return Ok(());
     };
     if fingerprint.iter().any(|(_, info)| info != type_info) {
@@ -667,7 +713,7 @@ async fn receive_connection(
         subscriber = subscriber.queue_capacity(capacity);
     }
     let mut subscriber = subscriber.build().await?;
-    if publishers() != fingerprint {
+    if publishers(node, topic) != fingerprint {
         return Ok(());
     }
     if let Some(feed) = feed.upgrade() {
@@ -678,13 +724,9 @@ async fn receive_connection(
             schema: None,
             error: None,
         });
-        state.records.clear();
-        state.bytes = 0;
+        state.publishers.clone_from(&fingerprint);
+        state.checked_revision = Some(revision);
         state.error = None;
-        state.limited = false;
-        for (projection, index) in &mut state.indexes {
-            *index = Index::new(index.users, None, *projection != TimeProjection::SourceTime);
-        }
     }
     changed.send_modify(|revision| *revision = revision.wrapping_add(1));
     // Schema discovery enriches raw feeds; source-time subscriptions never wait for it.
@@ -695,16 +737,23 @@ async fn receive_connection(
         let sample = tokio::select! {
             sample = subscriber.recv() => sample?,
             _ = &mut discovery, if discovering => { discovering = false; continue; },
-            revision = revisions.changed() => { if revision.is_none() || publishers() != fingerprint { return Ok(()); } continue; }
+            revision = revisions.changed() => { if revision.is_none() || publishers(node, topic) != fingerprint { return Ok(()); } continue; }
         };
         let Some(feed) = feed.upgrade() else {
             return Ok(());
         };
-        match Received::try_from_sample(&sample, sample.payload().to_bytes().as_ref().into()) {
-            Ok(sample) => feed.state.lock().ingest(sample, retention),
-            Err(error) => feed.state.lock().error = Some(format_error_chain(&error)),
+        let notify =
+            match Received::try_from_sample(&sample, sample.payload().to_bytes().as_ref().into()) {
+                Ok(sample) => feed.state.lock().ingest(sample, retention),
+                Err(error) => {
+                    feed.state.lock().error = Some(format_error_chain(&error));
+                    true
+                }
+            };
+        if notify {
+            changed.send_modify(|revision| *revision = revision.wrapping_add(1));
         }
-        changed.send_modify(|revision| *revision = revision.wrapping_add(1));
+        drop(feed);
         // A continuously ready raw queue must not monopolize a runtime worker.
         tokio::task::yield_now().await;
     }
@@ -760,6 +809,158 @@ mod tests {
     use crate::query::TimeEncoding;
     use ros_z::{Message, message::WireEncoder};
     use tokio::sync::oneshot;
+
+    #[test]
+    fn feed_rejects_replaced_publisher_but_accepts_unavailable_ids() {
+        let current = EndpointGlobalId::new([1; 16]);
+        let mut state = FeedState {
+            publishers: vec![(current, Time::type_info())],
+            ..Default::default()
+        };
+        let mut ingest = |source_global_id| {
+            state.ingest(
+                Received {
+                    message: Arc::from([]),
+                    source_time: Time::zero(),
+                    transport_time: None,
+                    sequence_number: 1,
+                    source_global_id,
+                },
+                LiveRetention::default(),
+            )
+        };
+        assert!(ingest(current));
+        assert!(!ingest(EndpointGlobalId::new([2; 16])));
+        assert!(ingest(EndpointGlobalId::ZERO));
+        assert_eq!(state.records.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_frame_tracks_late_preferences_and_publisher_replacement() {
+        use crate::query::plan::{self, InputSpec, Requirement, Selection, Source, Value};
+
+        let context = ros_z::context::ContextBuilder::isolated_for_test()
+            .with_clock(ros_z::time::Clock::logical(Time::from_nanos(10)))
+            .build()
+            .await
+            .unwrap();
+        let node = Arc::new(context.create_node("live_frame").build().await.unwrap());
+        let primary = node.publisher::<u64>("primary").build().await.unwrap();
+        let live = Live::new(node.clone(), LiveRetention::default());
+        let source = |topic| Source::from(TopicSource::new(topic, TimeProjection::SourceTime));
+        let plan = plan::frame(
+            vec![source("/primary")],
+            vec![(
+                Requirement::Prefer,
+                InputSpec {
+                    source: source("/preferred"),
+                    selection: Selection::Exact,
+                },
+            )],
+            Duration::from_secs(60),
+        );
+        let cursor = CursorHandle::new(Cursor::Live);
+        let observation = live.observe(cursor.clone(), plan).unwrap();
+        let selected = || match &observation.snapshot().evaluation.state {
+            State::Ready(Value::Frames(frames)) => {
+                frames.first().map(|frame| frame.primary.record.time)
+            }
+            _ => None,
+        };
+        let timeout = Duration::from_secs(3);
+        let wait_for = async |time| {
+            let mut updates = observation.subscribe_updates();
+            tokio::time::timeout(timeout, async {
+                while selected() != Some(time) {
+                    updates.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        };
+
+        assert!(primary.wait_for_subscribers(1, timeout).await);
+        let older = node.clock().now();
+        primary.publish(older, &1).await.unwrap();
+        wait_for(older).await;
+        let newer = node.clock().advance(Duration::from_secs(1)).unwrap();
+        primary.publish(newer, &2).await.unwrap();
+        wait_for(newer).await;
+
+        let preferred = node.publisher::<u64>("preferred").build().await.unwrap();
+        assert!(preferred.wait_for_subscribers(1, timeout).await);
+        preferred.publish(older, &3).await.unwrap();
+        wait_for(older).await;
+        cursor.set(Cursor::At(newer));
+        assert_eq!(selected(), Some(newer));
+        cursor.set(Cursor::Live);
+        assert_eq!(selected(), Some(older));
+
+        let subscriber = || {
+            node.graph()
+                .lock()
+                .subscriptions_on("/preferred")
+                .next()
+                .map(EndpointGlobalId::from)
+        };
+        let old_subscriber = subscriber().unwrap();
+        drop(preferred);
+        let replacement = node.publisher::<u64>("preferred").build().await.unwrap();
+        assert_eq!(selected(), Some(newer));
+        let mut revisions = node.graph().watch_revisions();
+        tokio::time::timeout(timeout, async {
+            while subscriber().is_none_or(|id| id == old_subscriber) {
+                revisions.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected(), Some(newer));
+        replacement.publish(older, &4).await.unwrap();
+        wait_for(older).await;
+
+        let mut updates = observation.subscribe_updates();
+        updates.borrow_and_update();
+        node.clock().advance(Duration::from_secs(60)).unwrap();
+        tokio::time::timeout(timeout, updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected(), Some(newer), "idle preference expired");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn retained_updates_do_not_keep_the_last_observation_alive() {
+        use crate::query::plan::{self, Source};
+
+        let context = ros_z::context::ContextBuilder::isolated_for_test()
+            .build()
+            .await
+            .unwrap();
+        let node = Arc::new(context.create_node("live_teardown").build().await.unwrap());
+        let publisher = node.publisher::<u64>("topic").build().await.unwrap();
+        let live = Live::new(node.clone(), LiveRetention::default());
+        let source = Source::from(TopicSource::new("/topic", TimeProjection::SourceTime));
+        let observation = live
+            .observe(
+                CursorHandle::new(Cursor::Live),
+                plan::select(source, plan::Selection::latest()),
+            )
+            .unwrap();
+        let mut updates = observation.subscribe_updates();
+        let timeout = Duration::from_secs(3);
+        assert!(publisher.wait_for_subscribers(1, timeout).await);
+        let mut revisions = node.graph().watch_revisions();
+        drop(observation);
+        tokio::time::timeout(timeout, async {
+            while updates.changed().await.is_ok() {}
+            while publisher.subscriber_count() != 0 {
+                revisions.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn projection_leases_release_unused_indexes() {

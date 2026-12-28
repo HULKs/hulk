@@ -9,9 +9,30 @@ use coordinate_systems::{
 use linear_algebra::{Isometry3, Orientation3, Rotation3, Vector3};
 
 use crate::{
-    joints::{arm::ArmJoints, head::HeadJoints, leg::LegJoints},
+    joints::{Joints, arm::ArmJoints, head::HeadJoints, leg::LegJoints},
     robot_dimensions::RobotDimensions,
+    robot_kinematics::{
+        RobotHeadKinematics, RobotKinematics, RobotLeftArmKinematics, RobotLeftLegKinematics,
+        RobotRightArmKinematics, RobotRightLegKinematics, RobotTorsoKinematics,
+    },
 };
+
+pub fn compute_robot_kinematics(angles: &Joints) -> RobotKinematics {
+    let neck_to_robot = neck_to_robot(&angles.head);
+    RobotKinematics {
+        head: RobotHeadKinematics {
+            neck_to_robot,
+            head_to_robot: neck_to_robot * head_to_neck(&angles.head),
+        },
+        torso: RobotTorsoKinematics {
+            torso_to_robot: Isometry3::from(RobotDimensions::ROBOT_TO_TORSO),
+        },
+        left_arm: left_arm_kinematics(&angles.left_arm),
+        right_arm: right_arm_kinematics(&angles.right_arm),
+        left_leg: left_leg_kinematics(&angles.left_leg),
+        right_leg: right_leg_kinematics(&angles.right_leg),
+    }
+}
 
 pub fn neck_to_robot(angles: &HeadJoints<f32>) -> Isometry3<Neck, Robot> {
     Isometry3::from_parts(
@@ -40,6 +61,20 @@ pub fn head_to_camera(camera_pitch: f32) -> Isometry3<Head, Camera> {
 }
 
 // left arm
+fn left_arm_kinematics(angles: &ArmJoints<f32>) -> RobotLeftArmKinematics {
+    let inner_shoulder_to_robot = left_inner_shoulder_to_robot(angles);
+    let outer_shoulder_to_robot =
+        inner_shoulder_to_robot * left_outer_shoulder_to_left_inner_shoulder(angles);
+    let upper_arm_to_robot =
+        outer_shoulder_to_robot * left_upper_arm_to_left_outer_shoulder(angles);
+    RobotLeftArmKinematics {
+        inner_shoulder_to_robot,
+        outer_shoulder_to_robot,
+        upper_arm_to_robot,
+        forearm_to_robot: upper_arm_to_robot * left_forearm_to_left_upper_arm(angles),
+    }
+}
+
 pub fn left_inner_shoulder_to_robot(
     angles: &ArmJoints<f32>,
 ) -> Isometry3<LeftInnerShoulder, Robot> {
@@ -77,6 +112,20 @@ pub fn left_forearm_to_left_upper_arm(
 }
 
 // right arm
+fn right_arm_kinematics(angles: &ArmJoints<f32>) -> RobotRightArmKinematics {
+    let inner_shoulder_to_robot = right_inner_shoulder_to_robot(angles);
+    let outer_shoulder_to_robot =
+        inner_shoulder_to_robot * right_outer_shoulder_to_right_inner_shoulder(angles);
+    let upper_arm_to_robot =
+        outer_shoulder_to_robot * right_upper_arm_to_right_outer_shoulder(angles);
+    RobotRightArmKinematics {
+        inner_shoulder_to_robot,
+        outer_shoulder_to_robot,
+        upper_arm_to_robot,
+        forearm_to_robot: upper_arm_to_robot * right_forearm_to_right_upper_arm(angles),
+    }
+}
+
 pub fn right_inner_shoulder_to_robot(
     angles: &ArmJoints<f32>,
 ) -> Isometry3<RightInnerShoulder, Robot> {
@@ -152,14 +201,26 @@ pub fn left_foot_to_left_ankle(angles: &LegJoints<f32>) -> Isometry3<LeftFoot, L
     Isometry3::from_axis_angle(Vector3::x_axis() * angles.ankle_down)
 }
 
+fn left_leg_kinematics(angles: &LegJoints<f32>) -> RobotLeftLegKinematics {
+    let pelvis_to_robot = left_pelvis_to_robot(angles);
+    let hip_to_robot = pelvis_to_robot * left_hip_to_left_pelvis(angles);
+    let thigh_to_robot = hip_to_robot * left_thigh_to_left_hip(angles);
+    let tibia_to_robot = thigh_to_robot * left_tibia_to_left_thigh(angles);
+    let ankle_to_robot = tibia_to_robot * left_ankle_to_left_tibia(angles);
+    let foot_to_robot = ankle_to_robot * left_foot_to_left_ankle(angles);
+    RobotLeftLegKinematics {
+        pelvis_to_robot,
+        hip_to_robot,
+        thigh_to_robot,
+        tibia_to_robot,
+        ankle_to_robot,
+        foot_to_robot,
+        sole_to_robot: foot_to_robot * Isometry3::from(RobotDimensions::LEFT_FOOT_TO_LEFT_SOLE),
+    }
+}
+
 pub fn left_sole_to_robot(angles: &LegJoints<f32>) -> Isometry3<LeftSole, Robot> {
-    left_pelvis_to_robot(angles)
-        * left_hip_to_left_pelvis(angles)
-        * left_thigh_to_left_hip(angles)
-        * left_tibia_to_left_thigh(angles)
-        * left_ankle_to_left_tibia(angles)
-        * left_foot_to_left_ankle(angles)
-        * Isometry3::from(RobotDimensions::LEFT_FOOT_TO_LEFT_SOLE)
+    left_leg_kinematics(angles).sole_to_robot
 }
 
 // right leg
@@ -202,12 +263,24 @@ pub fn right_foot_to_right_ankle(angles: &LegJoints<f32>) -> Isometry3<RightFoot
     Isometry3::from_axis_angle(Vector3::x_axis() * angles.ankle_down)
 }
 
+fn right_leg_kinematics(angles: &LegJoints<f32>) -> RobotRightLegKinematics {
+    let pelvis_to_robot = right_pelvis_to_robot(angles);
+    let hip_to_robot = pelvis_to_robot * right_hip_to_right_pelvis(angles);
+    let thigh_to_robot = hip_to_robot * right_thigh_to_right_hip(angles);
+    let tibia_to_robot = thigh_to_robot * right_tibia_to_right_thigh(angles);
+    let ankle_to_robot = tibia_to_robot * right_ankle_to_right_tibia(angles);
+    let foot_to_robot = ankle_to_robot * right_foot_to_right_ankle(angles);
+    RobotRightLegKinematics {
+        pelvis_to_robot,
+        hip_to_robot,
+        thigh_to_robot,
+        tibia_to_robot,
+        ankle_to_robot,
+        foot_to_robot,
+        sole_to_robot: foot_to_robot * Isometry3::from(RobotDimensions::RIGHT_FOOT_TO_RIGHT_SOLE),
+    }
+}
+
 pub fn right_sole_to_robot(angles: &LegJoints<f32>) -> Isometry3<RightSole, Robot> {
-    right_pelvis_to_robot(angles)
-        * right_hip_to_right_pelvis(angles)
-        * right_thigh_to_right_hip(angles)
-        * right_tibia_to_right_thigh(angles)
-        * right_ankle_to_right_tibia(angles)
-        * right_foot_to_right_ankle(angles)
-        * Isometry3::from(RobotDimensions::RIGHT_FOOT_TO_RIGHT_SOLE)
+    right_leg_kinematics(angles).sole_to_robot
 }

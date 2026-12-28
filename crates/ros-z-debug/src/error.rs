@@ -38,9 +38,6 @@ pub enum Error {
     #[error("private topic reference '{topic}' requires a target node name")]
     MissingTargetNodeName { topic: String },
 
-    #[error("invalid retention policy: {0}")]
-    InvalidRetention(String),
-
     #[error(transparent)]
     RosZ(#[from] ros_z::Error),
 }

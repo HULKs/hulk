@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use ros_z::time::Time;
@@ -16,6 +16,8 @@ pub use index::IndexCache;
 use index::{INDEX_WORKERS, Index, IndexEntry, IndexKey};
 
 mod index;
+#[cfg(test)]
+mod priority;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -124,12 +126,14 @@ impl QueryRecording {
         channel: u16,
         entry: IndexEntry,
         chunk: &SnapshotChunk,
+        remaining: usize,
     ) -> Result<Arc<RawRecord>> {
         let (header, data) = chunk.message(entry.record_offset)?;
         ensure!(
             header.channel_id == channel,
             "indexed message channel mismatch"
         );
+        ensure!(data.len() <= remaining, "plan payload exceeds 32 MiB");
         let id = (u64::from(entry.chunk_id) << 32) | u64::from(entry.record_offset);
         Ok(Arc::new(RawRecord {
             // Reopening a file changes its publisher; the cast preserves all location bits.
@@ -147,56 +151,78 @@ impl QueryRecording {
         keys: &[Option<IndexKey>],
         pinned: &[Option<Arc<Index>>],
         locations: &[(usize, usize)],
+        mut remaining: usize,
     ) -> Vec<LoadedRecord> {
-        let mut ordered: Vec<_> = locations
+        let mut chunks = BTreeMap::<_, Vec<_>>::new();
+        for (output, &(source, slot)) in locations.iter().enumerate() {
+            let entry = pinned[source].as_ref().expect("pinned source").entries[slot];
+            let key = keys[source].as_ref().expect("ready source key");
+            chunks
+                .entry(entry.chunk_id)
+                .or_default()
+                .push((output, key.0, entry));
+        }
+        let mut chunks: Vec<_> = chunks.into_iter().collect();
+        chunks.sort_unstable_by_key(|(_, rows)| rows[0].0);
+
+        let mut results = vec![Err("plan payload exceeds 32 MiB".into()); locations.len()];
+        // Interleaving changes read order. Reserve in plan order without pinning every chunk.
+        if chunks
             .iter()
-            .enumerate()
-            .map(|(output, &(source, slot))| {
-                let entry = pinned[source].as_ref().expect("pinned source").entries[slot];
-                (entry.chunk_id, source, slot, output)
-            })
-            .collect();
-        ordered.sort_unstable();
-        let mut results = vec![None; locations.len()];
-        let mut chunk = None;
-        let mut bytes = 0;
-        for (chunk_id, source, slot, output) in ordered {
-            if bytes >= MAX_PAYLOAD_BYTES as usize {
-                results[output] = Some(Err("plan payload exceeds 32 MiB".into()));
+            .any(|(_, rows)| rows.windows(2).any(|pair| pair[0].0 + 1 != pair[1].0))
+        {
+            let mut sizes = vec![None; locations.len()];
+            for (id, rows) in &chunks {
+                let chunk = match self.recording.snapshot_chunk(*id, &self.cancel) {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        for &(output, _, _) in rows {
+                            results[output] = Err(format!("{error:#}"));
+                        }
+                        continue;
+                    }
+                };
+                for &(output, _, entry) in rows {
+                    match chunk.message(entry.record_offset) {
+                        Ok((_, data)) => sizes[output] = Some(data.len()),
+                        Err(error) => results[output] = Err(format!("{error:#}")),
+                    }
+                }
+            }
+            let mut available = remaining;
+            for size in &mut sizes {
+                *size = size.filter(|&bytes| bytes <= available);
+                if let Some(bytes) = *size {
+                    available -= bytes;
+                }
+            }
+            for (_, rows) in &mut chunks {
+                rows.retain(|&(output, _, _)| sizes[output].is_some());
+            }
+        }
+
+        for (id, rows) in chunks {
+            if remaining == 0 || rows.is_empty() {
                 continue;
             }
-            if chunk.as_ref().is_none_or(|(id, _)| *id != chunk_id) {
-                chunk = Some((
-                    chunk_id,
-                    self.recording
-                        .snapshot_chunk(chunk_id, &self.cancel)
+            let chunk = self.recording.snapshot_chunk(id, &self.cancel);
+            for (output, channel, entry) in rows {
+                let loaded = match &chunk {
+                    Ok(chunk) => self
+                        .record(channel, entry, chunk, remaining)
                         .map_err(|error| format!("{error:#}")),
-                ));
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                match &loaded {
+                    Ok(record) => remaining -= record.data.len(),
+                    Err(error) => {
+                        tracing::warn!(recording = %self.info.name, %error, "reading query payload failed");
+                    }
+                }
+                results[output] = loaded;
             }
-            let key = keys[source].as_ref().expect("ready source key");
-            let entry = pinned[source].as_ref().expect("pinned source").entries[slot];
-            let loaded = match &chunk.as_ref().expect("loaded chunk").1 {
-                Ok(chunk) => self
-                    .record(key.0, entry, chunk)
-                    .map_err(|error| format!("{error:#}")),
-                Err(error) => Err(error.clone()),
-            };
-            if let Err(error) = &loaded {
-                tracing::warn!(recording = %self.info.name, %error, "reading query payload failed");
-            }
-            if let Ok(record) = &loaded {
-                bytes += record.data.len();
-            }
-            results[output] = Some(if bytes > MAX_PAYLOAD_BYTES as usize {
-                Err("plan payload exceeds 32 MiB".into())
-            } else {
-                loaded
-            });
         }
         results
-            .into_iter()
-            .map(|record| record.expect("visited payload location"))
-            .collect()
     }
 
     pub async fn acquire_build(&self) -> OwnedMutexGuard<()> {
@@ -273,7 +299,12 @@ impl PendingQuery {
         let result = self
             .plan
             .evaluate_batched(self.cursor, &views, |locations| {
-                recording.load_records(&self.keys, &self.pinned, locations)
+                recording.load_records(
+                    &self.keys,
+                    &self.pinned,
+                    locations,
+                    MAX_PAYLOAD_BYTES as usize,
+                )
             })?;
         let pending = result
             .dependencies

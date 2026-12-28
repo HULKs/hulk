@@ -1,40 +1,37 @@
-use std::sync::Arc;
-
 use color_eyre::Result;
 use eframe::{egui::Stroke, epaint::Color32};
 
 use coordinate_systems::Ground;
-use ros_z_debug::{SampleRecord, TopicObservation};
-use types::{
-    field_dimensions::FieldDimensions, motion_command::MotionCommand, path::traits::EndPoints,
+use ros_z_debug::{
+    SampleRecord,
+    query::{Frame, FrameQuery, topic},
 };
+use types::{motion_command::MotionCommand, path::traits::EndPoints};
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::{Latest, Layer};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct Path {
-    motion_command: TopicObservation<MotionCommand>,
+    motion_command: Latest<MotionCommand>,
 }
 
-impl Layer<Ground> for Path {
+impl Layer for Path {
+    type Space = Ground;
+    type Dimensions = ();
     const NAME: &'static str = "Path";
 
-    fn new(backend: Arc<RobotBackend>) -> Self {
-        let _runtime_handle = backend.runtime_handle().enter();
-
-        let motion_command = backend
-            .observer()
-            .observe_typed("behavior/motion_command")
-            .expect("failed to construct motion command observer")
-            .spawn();
-
-        Self { motion_command }
+    fn new(query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {
+            motion_command: query
+                .include(topic::<MotionCommand>("behavior/motion_command").latest()),
+        })
     }
 
     fn paint(
         &self,
+        frame: &Frame,
         painter: &TwixPainter<Ground>,
-        _field_dimensions: &FieldDimensions,
+        _field_dimensions: &(),
     ) -> Result<()> {
         if let Some(SampleRecord {
             value:
@@ -44,7 +41,7 @@ impl Layer<Ground> for Path {
                     ..
                 },
             ..
-        }) = self.motion_command.latest().as_deref()
+        }) = frame.get(self.motion_command)?.as_deref()
         {
             let path_end_point = path.end_point();
             let target_direction = target_orientation.as_unit_vector();

@@ -1,28 +1,29 @@
-use std::sync::Arc;
-
 use color_eyre::Result;
 use eframe::epaint::{Color32, Stroke};
 
 use coordinate_systems::Ground;
 use linear_algebra::Pose2;
-use types::field_dimensions::FieldDimensions;
 
-use crate::{backend::RobotBackend, panels::map::layer::Layer};
+use crate::panels::map::layer::Layer;
+use ros_z_debug::query::{Frame, FrameQuery};
 use twix_visualization::twix_painter::TwixPainter;
 
 pub struct RobotPose {}
 
-impl Layer<Ground> for RobotPose {
+impl Layer for RobotPose {
+    type Space = Ground;
+    type Dimensions = ();
     const NAME: &'static str = "Robot Pose";
 
-    fn new(_backend: Arc<RobotBackend>) -> Self {
-        Self {}
+    fn new(_query: &mut FrameQuery) -> Result<Self> {
+        Ok(Self {})
     }
 
     fn paint(
         &self,
+        _frame: &Frame,
         painter: &TwixPainter<Ground>,
-        _field_dimensions: &FieldDimensions,
+        _field_dimensions: &(),
     ) -> Result<()> {
         let pose_color = Color32::from_white_alpha(127);
         let pose_stroke = Stroke {
