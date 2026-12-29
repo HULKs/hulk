@@ -8392,6 +8392,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pose-export"
+version = "0.1.0"
+dependencies = [
+ "booster",
+ "color-eyre",
+ "json5",
+ "kinematics",
+ "linear_algebra",
+ "motion_inference",
+ "mujoco-rs",
+ "nalgebra 0.34.2",
+ "ort",
+ "rand 0.9.5",
+ "ros-z",
+ "serde",
+ "serde_json",
+ "simulator-physics",
+ "types",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

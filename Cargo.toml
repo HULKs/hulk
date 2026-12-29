@@ -87,6 +87,7 @@ members = [
   "tools/depp",
   "tools/hydra-bench",
   "tools/mcap-replay",
+  "tools/machine-learning/synthetic-data/pose-export",
   "tools/pepsi",
   "tools/simulator",
   "tools/simulator/physics",
