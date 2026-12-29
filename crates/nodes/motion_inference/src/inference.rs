@@ -117,10 +117,30 @@ impl Inference {
         })
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.active = None;
         self.previous_update = None;
         self.velocity = VelocityEstimator::default();
+    }
+
+    /// Evaluate a policy synchronously at sensor time, without a service or recorder.
+    pub fn step(
+        &mut self,
+        sensor: &SensorFrame,
+        request: InferenceCommand,
+        velocity: VelocityEstimator,
+        joints: &JointLimits,
+        walking_velocity_limits: WalkingVelocityLimits,
+    ) -> Result<Box<Joints<MotorCommand>>> {
+        self.execute_request(
+            sensor.timestamp,
+            sensor,
+            request,
+            velocity,
+            joints,
+            walking_velocity_limits,
+            None,
+        )
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -132,7 +152,7 @@ impl Inference {
         velocity: VelocityEstimator,
         joints: &JointLimits,
         walking_velocity_limits: WalkingVelocityLimits,
-        trace: &Trace,
+        trace: Option<&Trace>,
     ) -> Result<Box<Joints<MotorCommand>>> {
         self.validate_update(sensor, request, walking_velocity_limits)?;
         self.velocity = velocity;
@@ -201,7 +221,7 @@ impl Inference {
         request: InferenceCommand,
         standing: bool,
         joints: &JointLimits,
-        trace: &Trace,
+        trace: Option<&Trace>,
     ) -> Result<Box<Joints<MotorCommand>>> {
         let active = self
             .active
@@ -210,31 +230,35 @@ impl Inference {
         let policy = active.policy;
         let observation =
             active.prepare_input(now, sensor, &self.velocity, request, standing, joints);
-        trace.record_lazy(|| Event::Input {
-            policy,
-            shape: vec![1, observation.len() as i64],
-            values: observation.clone(),
-            sources: trace.inputs().cloned(),
-            inference_time: now,
-            previous_request: active.previous_request.clone(),
-        });
+        if let Some(trace) = trace {
+            trace.record_lazy(|| Event::Input {
+                policy,
+                shape: vec![1, observation.len() as i64],
+                values: observation.clone(),
+                sources: trace.inputs().cloned(),
+                inference_time: now,
+                previous_request: active.previous_request.clone(),
+            });
+        }
         let raw_output = self
             .networks
             .get_mut(&policy)
             .expect("policy validated before activation")
             .run_with_output_observer(&observation, |shape, values| {
-                trace.record_lazy(|| Event::Output {
-                    policy,
-                    shape: shape.to_vec(),
-                    values: values.to_vec(),
-                });
+                if let Some(trace) = trace {
+                    trace.record_lazy(|| Event::Output {
+                        policy,
+                        shape: shape.to_vec(),
+                        values: values.to_vec(),
+                    });
+                }
             })?;
         let mut commands = active.decode(sensor, &raw_output)?;
         ensure!(joints_are_finite(&commands), "non-finite decoded joints");
         for (joint, [minimum, maximum]) in joints.position.enumerate() {
             commands[joint].position = commands[joint].position.clamp(minimum, maximum);
         }
-        active.previous_request = trace.request_id().cloned();
+        active.previous_request = trace.and_then(Trace::request_id).cloned();
         Ok(Box::new(commands))
     }
 }
