@@ -6,6 +6,7 @@ license.workspace = true
 homepage.workspace = true
 
 [dependencies]
+simulator-physics = { path = "physics" }
 ball_filter = { workspace = true }
 ball_state_composer = { workspace = true }
 behavior_node = { workspace = true }

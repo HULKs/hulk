@@ -557,7 +557,14 @@ impl CameraInputs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::robot_io::{RobotBinding, tests::model};
+    use crate::robot_io::RobotBinding;
+
+    fn model() -> Data {
+        let mut spec = mujoco_rs::prelude::MjSpec::from_xml(crate::Paths::test().robot()).unwrap();
+        let mut data = Data::new(Box::new(spec.compile().unwrap()));
+        data.forward();
+        data
+    }
 
     #[test]
     fn concurrent_visibility_queries_match_serial_results() {

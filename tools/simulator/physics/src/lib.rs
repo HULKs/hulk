@@ -1,4 +1,5 @@
 //! Robot-facing measurements and serial joint control, independent of rendering and ROS-Z.
+pub mod ball;
 use booster::{CommandType, ImuState, LowCommand, LowState, MotorState};
 use color_eyre::eyre::{Result, ensure, eyre};
 use coordinate_systems::{Ground, Head, LeftCameraPixel, Robot};
@@ -7,11 +8,19 @@ use mujoco_rs::prelude::{MjData, MjModel, MjtObjBase};
 use nalgebra::{Matrix3, Quaternion, Rotation3, Translation3, UnitQuaternion};
 use projection::{CameraMatrix, Pinhole};
 
-pub(crate) type HeadCamera = CameraMatrix<Head, LeftCameraPixel>;
+pub type HeadCamera = CameraMatrix<Head, LeftCameraPixel>;
+
+// Serial order: head, left arm, right arm, left leg, right leg. Arm targets match
+// fall detection's Prepare readiness pose; ankle targets keep the simulated feet level.
+// The floating base is never pinned or teleported.
+pub const PREPARE_POSE: [f32; 22] = [
+    0.0, 0.0, 0.2, -1.45, 0.0, -0.5, 0.2, 1.45, 0.0, 0.5, -0.2, 0.0, 0.0, 0.4, -0.2, 0.0, -0.2,
+    0.0, 0.0, 0.4, -0.2, 0.0,
+];
 
 // Booster serial order, also used by Joints::into_iter(). MJCF names differ from Rust names:
 // shoulder_yaw = Elbow_Pitch, elbow = Elbow_Yaw, ankle_up/down = Ankle_Pitch/Roll.
-pub(crate) const JOINTS: [&str; 22] = [
+pub const JOINTS: [&str; 22] = [
     "AAHead_yaw",
     "Head_pitch",
     "ALeft_Shoulder_Pitch",
@@ -36,11 +45,11 @@ pub(crate) const JOINTS: [&str; 22] = [
     "Right_Ankle_Roll",
 ];
 
-pub(crate) type Data = MjData<Box<MjModel>>;
+pub type Data = MjData<Box<MjModel>>;
 
 /// Ground contact forces are shared by every robot's support-foot measurement.
 #[derive(Default)]
-pub(crate) struct GroundContacts {
+pub struct GroundContacts {
     touching: Vec<bool>,
 }
 
@@ -239,9 +248,7 @@ impl RobotBinding {
     }
 
     pub fn reset_joints(&self, data: &mut Data) {
-        for (&(q, v, actuator), position) in
-            self.joints.iter().zip(crate::simulated_sdk::PREPARE_POSE)
-        {
+        for (&(q, v, actuator), position) in self.joints.iter().zip(PREPARE_POSE) {
             data.qpos_mut()[q] = f64::from(position);
             data.qvel_mut()[v] = 0.0;
             data.ctrl_mut()[actuator] = 0.0;
@@ -256,11 +263,7 @@ impl RobotBinding {
         self.observe_with_contacts(data, &contacts)
     }
 
-    pub(crate) fn observe_with_contacts(
-        &self,
-        data: &Data,
-        contacts: &GroundContacts,
-    ) -> Observation {
+    pub fn observe_with_contacts(&self, data: &Data, contacts: &GroundContacts) -> Observation {
         let sensors = data.sensordata();
         let orientation = quaternion(&sensors[self.orientation..self.orientation + 4]);
         let (roll, pitch, yaw) = orientation.euler_angles();
@@ -388,14 +391,14 @@ fn body_pose(data: &Data, id: usize) -> nalgebra::Isometry3<f32> {
     body_transform(data.xpos()[id], data.xquat()[id])
 }
 
-pub(crate) fn body_transform(position: [f64; 3], rotation: [f64; 4]) -> nalgebra::Isometry3<f32> {
+pub fn body_transform(position: [f64; 3], rotation: [f64; 4]) -> nalgebra::Isometry3<f32> {
     nalgebra::Isometry3::from_parts(
         Translation3::from(nalgebra::Vector3::from(position.map(|v| v as f32))),
         quaternion(&rotation),
     )
 }
 
-pub(crate) fn ground_pose(
+pub fn ground_pose(
     robot_to_world: nalgebra::Isometry3<f32>,
     left: [f64; 3],
     right: [f64; 3],
@@ -413,14 +416,17 @@ pub(crate) fn ground_pose(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use booster::JointsMotorState;
     use mujoco_rs::prelude::MjSpec;
 
-    pub(crate) fn model() -> Data {
-        let mut spec =
-            MjSpec::from_xml(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/k1_robot.xml")).unwrap();
+    fn model() -> Data {
+        let mut spec = MjSpec::from_xml(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../assets/k1_robot.xml"
+        ))
+        .unwrap();
         let model = spec.compile().unwrap();
         let mut data = MjData::new(Box::new(model));
         data.forward();

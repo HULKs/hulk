@@ -36,7 +36,7 @@ pub use paths::Paths;
 mod profiles;
 mod readiness;
 mod reference;
-mod robot_io;
+use simulator_physics as robot_io;
 mod robotics;
 mod scene;
 mod sensors;

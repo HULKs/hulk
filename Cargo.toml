@@ -89,6 +89,7 @@ members = [
   "tools/mcap-replay",
   "tools/pepsi",
   "tools/simulator",
+  "tools/simulator/physics",
   "tools/tensorrt-compile",
   "tools/twix",
   "tools/widget_gallery",
