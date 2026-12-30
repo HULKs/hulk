@@ -41,10 +41,11 @@ const CACHE_PACKAGES: [&str; 7] = [
     ".#packages.aarch64-linux.onnxruntime-jetson^*",
     ".#packages.aarch64-linux.hulk-runtime^out",
 ];
-const CACHE_SHELLS: [&str; 3] = [
+const CACHE_SHELLS: [&str; 4] = [
     ".#devShells.x86_64-linux.default",
     ".#devShells.x86_64-linux.android",
     ".#devShells.x86_64-linux.robot-sdk",
+    ".#devShells.x86_64-linux.head-sdk",
 ];
 
 /// Run the requested Nix cache subcommand.
@@ -201,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_workstation_robot_and_android_cache_outputs() {
+    fn selects_cache_packages_and_development_shells() {
         assert_eq!(
             CACHE_PACKAGES,
             [
@@ -220,6 +221,7 @@ mod tests {
                 ".#devShells.x86_64-linux.default",
                 ".#devShells.x86_64-linux.android",
                 ".#devShells.x86_64-linux.robot-sdk",
+                ".#devShells.x86_64-linux.head-sdk",
             ],
         );
     }
