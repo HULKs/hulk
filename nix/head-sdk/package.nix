@@ -20,8 +20,10 @@ let
   # The head uses Ubuntu's loader and libc. Nix's cc wrapper injects store paths.
   clang = pkgs.llvmPackages.clang-unwrapped;
   cc = pkgs.writeShellScript "x5-clang" ''
-    exec ${clang}/bin/clang --target=aarch64-linux-gnu --sysroot=${sysroot} \
-      --ld-path=${pkgs.llvmPackages.lld}/bin/ld.lld \
+    exec ${clang}/bin/clang --target=aarch64-linux-gnu --sysroot=${sysroot} "$@"
+  '';
+  linker = pkgs.writeShellScript "x5-linker" ''
+    exec ${cc} --ld-path=${pkgs.llvmPackages.lld}/bin/ld.lld \
       -Wl,--dynamic-linker=/lib/ld-linux-aarch64.so.1 "$@"
   '';
   runner = "${pkgs.qemu-user}/bin/qemu-aarch64 -L ${sysroot} -E LD_LIBRARY_PATH=/usr/hobot/lib -E LD_BIND_NOW=1";
@@ -29,7 +31,7 @@ let
     # Clippy interprets SYSROOT as the Rust toolchain root.
     X5_SYSROOT = "${sysroot}";
     CARGO_BUILD_TARGET = target;
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${cc}";
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${linker}";
     CC_aarch64_unknown_linux_gnu = "${cc}";
     AR_aarch64_unknown_linux_gnu = "${robotPkgs.stdenv.cc.bintools.bintools}/bin/${target}-ar";
     LIBCLANG_PATH = "${clang.lib}/lib";
