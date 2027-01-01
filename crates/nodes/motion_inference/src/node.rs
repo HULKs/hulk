@@ -627,7 +627,7 @@ impl Runtime {
                             velocity,
                             &limits,
                             walking_velocity_limits,
-                            &trace,
+                            Some(&trace),
                         )
                         .map_err(|error| InferenceError::Fault {
                             source: Arc::new(error),

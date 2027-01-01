@@ -87,7 +87,10 @@ members = [
   "tools/depp",
   "tools/hydra-bench",
   "tools/mcap-replay",
+  "tools/machine-learning/synthetic-data/pose-export",
   "tools/pepsi",
+  "tools/simulator",
+  "tools/simulator/physics",
   "tools/tensorrt-compile",
   "tools/twix",
   "tools/widget_gallery",
@@ -192,6 +195,7 @@ microphones = { path = "crates/microphones" }
 motion = { path = "crates/nodes/motion" }
 motion_inference = { path = "crates/nodes/motion_inference" }
 motor_commands_collector = { path = "crates/nodes/motor_commands_collector" }
+mujoco-rs = { git = "https://github.com/davidhozic/mujoco-rs", rev = "86999bc87ed58e97df6a71f930d60b2cd4fdf1d4" }
 nalgebra = { version = "0.34.2", features = [
   "convert-glam030",
   "serde",

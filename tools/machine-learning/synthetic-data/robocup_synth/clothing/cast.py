@@ -1,0 +1,130 @@
+"""Shirt cuts, hair colours and roles for the measured poses."""
+
+SEAT = 0.4525
+CAST = {
+    "person_00": {"bottom": "straight", "hair_color": "brown", "top": "tee"},
+    "person_01": {"bottom": "straight", "hair_color": "brown", "top": "hoodie"},
+    "person_02": {"bottom": "jogger", "hair_color": "blond", "top": "tee"},
+    "person_03": {"bottom": "slim", "hair_color": "black", "top": "tee"},
+    "person_04": {"bottom": "wide", "hair_color": "black", "top": "hoodie"},
+    "person_05": {"bottom": "straight", "hair_color": "black", "top": "polo"},
+    "person_06": {"bottom": "shorts", "hair_color": "black", "top": "tee"},
+    "person_07": {"bottom": "jogger", "hair_color": "black", "top": "hoodie"},
+    "person_08": {"bottom": "straight", "hair_color": "grey", "top": "polo"},
+    "person_09": {"bottom": "straight", "hair_color": "grey", "top": "sleeves"},
+    "person_10": {"bottom": "shorts", "hair_color": "brown", "top": "tee"},
+    "person_11": {"bottom": "shorts", "hair_color": "black", "top": "tee"},
+    "person_12": {"bottom": "slim", "hair_color": "black", "top": "sleeves"},
+    "person_13": {"bottom": "slim", "hair_color": "brown", "top": "hoodie"},
+    "person_14": {"bottom": "wide", "hair_color": "black", "top": "tee"},
+    "person_15": {"bottom": "shorts", "hair_color": "black", "top": "tee"},
+    "person_16": {"bottom": "slim", "hair_color": "black", "top": "polo"},
+    "person_17": {"bottom": "straight", "hair_color": "blond", "top": "tee"},
+    "person_18": {"bottom": "straight", "hair_color": "brown", "top": "tee"},
+    "person_19": {"bottom": "straight", "hair_color": "black", "top": "hoodie"},
+    "person_20": {"bottom": "slim", "hair_color": "blond", "top": "tee"},
+    "person_21": {"bottom": "jogger", "hair_color": "black", "top": "tee"},
+    "person_22": {"bottom": "straight", "hair_color": "red", "top": "sleeves"},
+    "person_23": {"bottom": "shorts", "hair_color": "black", "top": "tee"},
+    "person_24": {"bottom": "wide", "hair_color": "black", "top": "sleeves"},
+    "person_25": {"bottom": "straight", "hair_color": "grey", "top": "sleeves"},
+}
+POSES = {
+    "behind": {
+        "posture": "stand",
+        "roles": ["spectator", "team_a", "team_b", "referee"],
+    },
+    "clap": {"posture": "stand", "roles": ["spectator", "team_a", "team_b"]},
+    "clasped": {
+        "posture": "stand",
+        "roles": [
+            "spectator",
+            "team_a",
+            "team_b",
+            "referee",
+            "handler",
+            "crossing",
+        ],
+    },
+    "crouch": {"posture": "low", "roles": ["handler", "referee"]},
+    "film": {"posture": "stand", "roles": ["spectator", "team_a", "team_b"]},
+    "floor": {"posture": "low", "roles": ["ground"]},
+    "folded": {
+        "posture": "stand",
+        "roles": [
+            "spectator",
+            "team_a",
+            "team_b",
+            "referee",
+            "handler",
+            "crossing",
+        ],
+    },
+    "hips": {
+        "posture": "stand",
+        "roles": [
+            "spectator",
+            "team_a",
+            "team_b",
+            "referee",
+            "handler",
+            "crossing",
+        ],
+    },
+    "kick": {"posture": "stand", "roles": ["handler", "crossing"]},
+    "kneel": {"posture": "low", "roles": ["handler"]},
+    "phone": {
+        "posture": "stand",
+        "roles": [
+            "spectator",
+            "team_a",
+            "team_b",
+            "referee",
+            "handler",
+            "crossing",
+        ],
+    },
+    "point": {"posture": "stand", "roles": ["referee"], "stoppage_only": True},
+    "reach": {"posture": "low", "roles": ["handler", "referee"]},
+    "relaxed": {
+        "posture": "stand",
+        "roles": [
+            "spectator",
+            "team_a",
+            "team_b",
+            "referee",
+            "handler",
+            "crossing",
+        ],
+    },
+    "seated": {"posture": "sit", "roles": ["spectator", "team_a", "team_b"]},
+    "seated_forward": {
+        "posture": "sit",
+        "roles": ["spectator", "team_a", "team_b"],
+    },
+    "seated_table": {"posture": "sit", "roles": ["table_official"]},
+    "walk_contact": {
+        "posture": "stand",
+        "roles": ["referee", "handler", "crossing"],
+    },
+    "walk_contact_left": {
+        "posture": "stand",
+        "roles": ["referee", "handler", "crossing"],
+    },
+    "walk_pass": {
+        "posture": "stand",
+        "roles": ["referee", "handler", "crossing"],
+    },
+    "walk_pass_left": {
+        "posture": "stand",
+        "roles": ["referee", "handler", "crossing"],
+    },
+    "walk_push": {
+        "posture": "stand",
+        "roles": ["referee", "handler", "crossing"],
+    },
+    "walk_push_left": {
+        "posture": "stand",
+        "roles": ["referee", "handler", "crossing"],
+    },
+}

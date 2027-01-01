@@ -39,6 +39,19 @@ User presets are retained.
 Twix checks the local repository version at startup and warns when the running binary is older than the checked-out `tools/twix/Cargo.toml` version.
 Use `--repository-root <path>` to point that check at a different checkout.
 
+For a local match, start `./simulator` and run the Twix command it prints.
+For example, with `./simulator --port 7450`, connect using
+`./twix --connect tcp/127.0.0.1:7450`. Twix follows the selected robot when
+exactly one publisher advertises `/simulator/selected_namespace`. With zero or
+multiple publishers, Twix keeps its current namespace.
+
+Selecting a namespace manually keeps it active until the next robot click in
+the simulator. To keep a window independent of simulator clicks, pass a namespace
+at startup, for example `./twix /hulks/2 --connect tcp/127.0.0.1:7450`.
+Automatic switches leave the saved namespace unchanged.
+See the [simulator guide](https://github.com/HULKs/hulk/blob/main/tools/simulator/README.md#run)
+for setup and model requirements.
+
 ## Workspaces and presets
 
 Workspaces are named groups in one shared docking layout.
