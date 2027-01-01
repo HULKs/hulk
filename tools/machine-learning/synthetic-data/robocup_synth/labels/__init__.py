@@ -7,7 +7,9 @@ from ..records import Scene
 from . import ball, robots
 from .field import Landmarks, cut_post, fragment
 from .geometry import Pitch
+from .release import release
 from .robots import RobotModel
+from .validate import validate
 from .view import View, region
 from .write import write_view
 
@@ -16,6 +18,8 @@ __all__ = [
     "RobotModel",
     "View",
     "annotate",
+    "release",
+    "validate",
     "write_view",
 ]
 
