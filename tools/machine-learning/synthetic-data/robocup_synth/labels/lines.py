@@ -6,13 +6,15 @@ import cv2
 import numpy as np
 
 from ..camera import Camera
-from .geometry import edges, length
+from .geometry import edges, length, normals
 from .training import line_ignores
 from .view import View, remap
 
 # Refine geometry before looking for breaks. Compress only within one run.
 SPACING = 0.45
 CHORD_ERROR = 0.02
+SAMPLE_STEP = 0.025
+RESOLVABLE_WIDTH = 3
 KINDS = (
     "sideline",
     "goal_line",
@@ -25,21 +27,36 @@ KINDS = (
 
 
 def _sample(line: dict, width: float, camera: Camera) -> np.ndarray:
-    """Start every 25 mm and bisect only intervals near the viewport."""
+    """Start at measured stations or every 25 mm on procedural strokes."""
 
-    def projected(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def projected(t: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         uv, z = camera.project(edges(line, width, t).mean(axis=0))
         uv[z <= 0] = np.nan
         near = ((uv > -2) & (uv < [camera.width + 2, camera.height + 2])).all(
             axis=1
         )
-        return uv, np.asarray(near)
+        return uv, np.asarray(near), z
 
-    t = np.linspace(0, 1, max(3, int(np.ceil(length(line) / 0.025)) + 1))
+    count = (
+        len(line["edges"])
+        if line["kind"] == "ribbon"
+        else max(3, int(np.ceil(length(line) / SAMPLE_STEP)) + 1)
+    )
+    t = np.linspace(0, 1, count)
     while True:
         mid = (t[:-1] + t[1:]) / 2
-        ends, near = projected(t)
-        middle, between = projected(mid)
+        ends, near, z = projected(t)
+        middle, between, _ = projected(mid)
+        if line["kind"] == "ribbon":
+            # A sparse interval can cross the crop with both ends and its
+            # midpoint outside. Also bisect if one end is behind the eye.
+            low = np.minimum(ends[:-1], ends[1:])
+            high = np.maximum(ends[:-1], ends[1:])
+            size = [camera.width, camera.height]
+            between |= ((high >= 0) & (low < size)).all(axis=1)
+            between |= np.diff(z > 0) & (
+                np.maximum(z[:-1], z[1:]) >= camera.near
+            )
         spacing = np.linalg.norm(np.diff(ends, axis=0), axis=1)
         error = np.linalg.norm(middle - (ends[:-1] + ends[1:]) / 2, axis=1)
         split = (between | near[:-1] | near[1:]) & ~(
@@ -50,14 +67,6 @@ def _sample(line: dict, width: float, camera: Camera) -> np.ndarray:
         if not split.any():
             return t
         t = np.sort(np.concatenate((t, mid[split])))
-
-
-def _normals(uv: np.ndarray) -> np.ndarray:
-    tangent = np.gradient(uv, axis=0)
-    normal = tangent[:, ::-1] * [-1, 1]
-    return normal / np.maximum(
-        np.linalg.norm(normal, axis=1, keepdims=True), 1e-15
-    )
 
 
 def _visibility(
@@ -118,7 +127,7 @@ def _evidence(points: list[dict], luma: np.ndarray, turf: np.ndarray) -> dict:
         points[0].update(ideal_paint_fraction=None, luma_contrast=None)
         return {"length_px": 0.0, "supported_length_px": 0.0}
     uv = np.array([p["uv"] for p in points])
-    normal = _normals(uv)
+    normal = -normals(uv, 1e-15)
     radius = np.array([p["width_px"] for p in points]) / 2
     # Estimate stripe area on a 4x4 grid within the nearest pixel.
     axis = (np.arange(4) + 0.5) / 4 - 0.5
@@ -176,7 +185,7 @@ def _stretches(
         return []
     # Measure perpendicular width, even on a foreshortened stroke.
     a, b = camera.project(sides)[0]
-    widths = np.abs(((b - a) * _normals(uv)).sum(axis=1))
+    widths = np.abs(((b - a) * normals(uv, 1e-15)).sum(axis=1))
     ranges = np.linalg.norm(xyz - camera.pos, axis=1)
     name = line["id"]
     kind = next((k for k in KINDS if name.startswith(k)), name)
@@ -194,7 +203,7 @@ def _stretches(
                     "uv": uv[i].round(6).tolist(),
                     "field_xyz_m": xyz[i].round(8).tolist(),
                     "line_parameter": float(t[i]),
-                    "resolvable": bool(widths[i] >= 3),
+                    "resolvable": bool(widths[i] >= RESOLVABLE_WIDTH),
                     "paint_supported": bool(
                         semantic[y, x] == classes.index("line_paint")
                     ),
@@ -210,7 +219,7 @@ def _stretches(
                 "line_type": kind,
                 "stretch_id": len(stretches) + 1,
                 "geometry_kind": line["kind"],
-                "source_geometry": line,
+                "source_geometry": public_geometry(line),
                 "start_reason": state[start - 1] if start else "line_endpoint",
                 "end_reason": state[end] if end < len(t) else "line_endpoint",
                 "endpoint_uncertainty_px": SPACING,
@@ -219,6 +228,13 @@ def _stretches(
             }
         )
     return stretches
+
+
+def public_geometry(line: dict) -> dict:
+    """Only the sampled, visible portions of a survey can leave the run."""
+    if line["kind"] == "ribbon":
+        return {"id": line["id"], "kind": "ribbon"}
+    return line
 
 
 def target(

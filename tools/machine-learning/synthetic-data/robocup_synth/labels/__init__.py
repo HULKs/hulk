@@ -1,11 +1,12 @@
-"""Label one procedural view using its own RGB, depth and segment images."""
+"""Label one view using its own RGB, depth and segment images."""
 
 import numpy as np
 import trimesh
 
 from ..records import Scene
+from ..scene.field import CLASSES
 from . import ball, robots
-from .field import Landmarks, cut_post, fragment
+from .field import INCOMPLETE, Landmarks, cut_post, fragment
 from .geometry import Pitch
 from .release import release
 from .robots import RobotModel
@@ -274,7 +275,22 @@ def annotate(
 ) -> dict:
     """Emit landmarks, ball, players and net recoveries in order."""
     field = Landmarks(view, pitch)
-    decisions = [field.decide(p) for p in pitch.landmarks]
+    decisions = []
+    for point in pitch.landmarks:
+        entry = field.decide(point)
+        decisions.append(entry)
+        if entry.get("reason") == INCOMPLETE:
+            name = entry["id"]
+            kind = pitch.ignore_crossings[name]
+            decisions.append(
+                {
+                    **entry,
+                    "id": f"{name}/{kind}",
+                    "alternative_of": name,
+                    "class_name": kind,
+                    "class_id": CLASSES.index(kind),
+                }
+            )
     if spec := scene.ball:
         decisions.append(ball.label(view, spec, balls[spec.asset_id]))
     kinds = {r.id: r.model for r in scene.robots}

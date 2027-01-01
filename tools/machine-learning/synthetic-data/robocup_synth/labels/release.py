@@ -11,8 +11,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cv2
+import numpy as np
+import trimesh
 import yaml
 
+from ..captures.survey import Survey
 from ..inputs import PROJECT, Inputs
 from ..records import SPLITS, VIEWS, Part, Scene
 from ..scene.observer import camera
@@ -22,16 +25,26 @@ from .validate import LINE_TREES, MODES, POSE_TREES, TREES, checksums, validate
 from .view import View
 from .write import camera_data, encode, png
 
+SHIPPED = PROJECT / "assets"
+
 
 def _notices(root: Path, inputs: Inputs, scenes: Sequence[Scene]) -> None:
     """Credit the shipped library and selected extensions."""
     used = set()
+    allocations = {scene.frame.allocation for scene in scenes}
+    for allocation in inputs.allocations:
+        if allocation.name in allocations and not isinstance(
+            allocation.venue, str
+        ):
+            used.add(allocation.venue.field_id)
     for scene in scenes:
         used.add(scene.frame.condition.sky)
         used.update(a.asset_id for a in (*scene.props, *scene.people))
         if scene.ball:
             used.add(scene.ball.asset_id)
-    shipped = PROJECT / "assets"
+    private = {
+        a.path.parent for a in inputs.assets.values() if a.kind == "capture"
+    }
     notice_text = (PROJECT / "CREDITS.md").read_text().split("## Reviewing")[0]
     notice_text = "\n".join(
         line
@@ -44,8 +57,9 @@ def _notices(root: Path, inputs: Inputs, scenes: Sequence[Scene]) -> None:
     extra = set()
     ledger = {}
     for key, asset in sorted(inputs.assets.items()):
-        if asset.source_sha256 is None and not asset.path.is_relative_to(
-            shipped
+        if asset.path.parent in private or (
+            asset.source_sha256 is None
+            and not asset.path.is_relative_to(SHIPPED)
         ):
             if key not in used:
                 continue
@@ -64,6 +78,8 @@ def _notices(root: Path, inputs: Inputs, scenes: Sequence[Scene]) -> None:
                 )
                 raise ValueError(message)
             extra.add(text)
+            if asset.kind == "capture":
+                continue
         ledger[key] = {
             "kind": asset.kind,
             "credit": asset.credit,
@@ -137,7 +153,30 @@ def _goal_posts(record: dict) -> list[dict]:
     ]
 
 
-def _objects(record: dict) -> dict:
+def _measured_posts(survey: Survey) -> list[dict]:
+    posts = []
+    for name, (kind, base) in survey.anchors.items():
+        if kind != "GoalPost":
+            continue
+        surface = survey.solids[name]
+        mesh = trimesh.Trimesh(surface.vertices, surface.faces, process=False)
+        # A leaning post's full XY bounds include its horizontal displacement.
+        section = trimesh.intersections.mesh_plane(
+            mesh, [0, 0, 1], mesh.bounds.mean(axis=0)
+        )
+        diameter = np.ptp(section[:, :, :2], axis=(0, 1)).mean()
+        posts.append(
+            {
+                "id": name,
+                "base": base.tolist(),
+                "diameter": float(diameter),
+                "height": float(mesh.extents[2]),
+            }
+        )
+    return posts
+
+
+def _objects(record: dict, posts: list[dict] | None) -> dict:
     scene = record["scene"]
     robots = []
     for r in scene["robots"]:
@@ -164,6 +203,11 @@ def _objects(record: dict) -> dict:
                 "base": {
                     "xy": r["position"][:2],
                     "position": r["position"],
+                    **(
+                        {"ground_z": record["ground_z"][r["id"]]}
+                        if "ground_z" in record
+                        else {}
+                    ),
                     "quaternion_wxyz": r["rotation"],
                 },
                 "link_poses": record["link_poses"][r["id"]],
@@ -182,11 +226,13 @@ def _objects(record: dict) -> dict:
         "people": scene["people"],
         "border_objects": scene["props"],
         "ball": ball,
-        "goal_posts": _goal_posts(record),
+        "goal_posts": _goal_posts(record) if posts is None else posts,
     }
 
 
-def _manifest(record: dict, scene: Scene, scale: int) -> dict:
+def _manifest(
+    record: dict, scene: Scene, scale: int, posts: list[dict] | None = None
+) -> dict:
     f = scene.frame
     table = {"0": ["background", None, None]}
     for i, part in record["parts"].items():
@@ -210,7 +256,7 @@ def _manifest(record: dict, scene: Scene, scale: int) -> dict:
         "conditions": asdict(f.condition),
         "camera_pose": asdict(scene.camera),
         "supersample": scale,
-        "objects": _objects(record),
+        "objects": _objects(record, posts),
         "image": f"images/{f.split}/{f.name}.png",
         "depth": f"ground_truth/{f.split}/{f.name}.depth.png",
         "segments": f"ground_truth/{f.split}/{f.name}.segments.png",
@@ -320,6 +366,7 @@ def _export(
     scene: Scene,
     size: tuple[int, int, int],
     hashes: dict,
+    posts: list[dict] | None,
     *,
     hardlink: bool,
 ) -> dict:
@@ -331,7 +378,7 @@ def _export(
     ] != camera_data(projection):
         message = f"Frame or projection differs from plan: {folder}"
         raise ValueError(message)
-    frame = _manifest(record, scene, scale)
+    frame = _manifest(record, scene, scale, posts)
     frame["image_sha256"] = hashes[f"{folder.name}/rgb.png"]
     images = _evidence(folder, root, frame, hashes, hardlink=hardlink)
     view = View(
@@ -348,11 +395,15 @@ def _export(
             path = _path(root, f"{tree}/{group}/{stem}.txt")
             path.write_text("".join(row + "\n" for row in rows))
     _targets(root, scene, view, frame, record)
+    model = frame["field_model"]
+    model["lines"] = [lines.public_geometry(line) for line in model["lines"]]
     return frame
 
 
-def _export_pair(job: tuple[Path, Path, Scene, bool]) -> tuple[str, list]:
-    source, stage, scene, hardlink = job
+def _export_pair(
+    job: tuple[Path, Path, Scene, bool, list[dict] | None],
+) -> tuple[str, list]:
+    source, stage, scene, hardlink, posts = job
     folder = source / "frames" / scene.frame.name
     checkpoint = json.loads((folder / "checksums.json").read_bytes())
     pair = []
@@ -363,6 +414,7 @@ def _export_pair(job: tuple[Path, Path, Scene, bool]) -> tuple[str, list]:
             scene,
             size,
             checkpoint["files"],
+            posts,
             hardlink=hardlink,
         )
         pair.append((mode, encode(row), row["ball_coverage"]))
@@ -393,7 +445,14 @@ def _build(
             manifests[mode] = stack.enter_context(
                 (root / "manifest.jsonl").open("w")
             )
-        jobs = ((source, stage, scene, hardlink) for scene in scenes)
+        posts = {
+            name: _measured_posts(venue.survey)
+            for name, (_, venue) in inputs.captures.items()
+        }
+        jobs = (
+            (source, stage, scene, hardlink, posts.get(scene.frame.allocation))
+            for scene in scenes
+        )
         rows = stack.enter_context(
             closing(ordered(_export_pair, jobs, workers))
         )

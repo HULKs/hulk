@@ -7,11 +7,16 @@ from scipy.spatial.distance import cdist
 
 from ..camera import Camera
 from ..fields import Field
+from .geometry import normals
 from .view import View, bounds, patch, region, remap
 
 
 def recognizable(
-    rgb: np.ndarray, ground: np.ndarray, paint: np.ndarray
+    rgb: np.ndarray,
+    ground: np.ndarray,
+    paint: np.ndarray,
+    *,
+    measured: bool = False,
 ) -> np.ndarray:
     """Compare brightness and Lab colour to a turf-only neighbourhood."""
     rgb = rgb.astype(np.float32)
@@ -22,6 +27,15 @@ def recognizable(
     missing = paint & (weight <= 0.02)
     if not ground.any():
         return np.zeros_like(paint)
+    # A bright fringe can contaminate the nearest turf sample on wide tape.
+    # Use a flat window only where the Gaussian found too little turf.
+    window = (65, 65)
+    wide = None
+    if measured and missing.any():
+        mass = cv2.blur(turf, window)
+        wide = missing & (mass > 0.02)
+        weight[wide] = mass[wide]
+        missing &= ~wide
     nearest = ()
     if missing.any():
         indices = distance_transform_edt(
@@ -31,7 +45,10 @@ def recognizable(
 
     def difference(values: np.ndarray) -> np.ndarray:
         channel = np.s_[..., None] if values.ndim == 3 else np.s_[...]
-        blurred = cv2.GaussianBlur(values * turf[channel], (0, 0), 8)
+        masked = values * turf[channel]
+        blurred = cv2.GaussianBlur(masked, (0, 0), 8)
+        if wide is not None:
+            blurred[wide] = cv2.blur(masked, window)[wide]
         reference = blurred / np.maximum(weight[channel], 1e-6)
         if nearest:
             reference[missing] = values[nearest]
@@ -45,10 +62,7 @@ def recognizable(
 def offsets(
     view: View, x: np.ndarray, y: np.ndarray, position: list
 ) -> np.ndarray:
-    rays = view.camera.rays(np.column_stack([x, y]) + 0.5)
-    world = (rays * view.depth[y, x, None]) @ view.camera.world_to_camera[
-        :3, :3
-    ] + view.camera.pos
+    world = view.world(x, y)
     return world[:, :2] - position[:2]
 
 
@@ -209,16 +223,9 @@ def penalty(
     return False
 
 
-def _normals(points: np.ndarray) -> np.ndarray:
-    normal = np.gradient(points, axis=0)[:, ::-1] * [1, -1]
-    return normal / np.maximum(
-        np.linalg.norm(normal, axis=1, keepdims=True), 1e-8
-    )
-
-
 def _project_arm(camera: Camera, arm: np.ndarray, width: float) -> np.ndarray:
     """Resample along the projected curve at one-pixel intervals."""
-    normal = _normals(arm[:, :2])
+    normal = normals(arm[:, :2])
     edge = arm.copy()
     edge[:, :2] += normal * width / 2
     uv, z = camera.project(np.stack([arm, edge]))
@@ -229,7 +236,7 @@ def _project_arm(camera: Camera, arm: np.ndarray, width: float) -> np.ndarray:
     center, side = uv[:, :n] - 0.5
     ds = np.linalg.norm(np.diff(center, axis=0), axis=1)
     distance = np.r_[0, np.cumsum(ds)]
-    normal = _normals(center)
+    normal = normals(center)
     radius = np.abs(((side - center) * normal).sum(axis=1))
     reach = np.clip(6 * radius[0] + 5, 32, 128)
     steps = np.arange(0, min(distance[-1] + 0.01, reach))
@@ -263,7 +270,7 @@ def junction(
         start = eligible[0]
         scale = max(1, view.camera.width / 544)
         margin = np.maximum(2 * scale, radius / 2) if adaptive else 2
-        offset = _normals(center) * (radius + margin)[:, None]
+        offset = normals(center) * (radius + margin)[:, None]
         sites = np.stack([center, center - offset, center + offset], axis=1)
         u, v = sites.astype("f").transpose(2, 0, 1)
         values = cv2.remap(view.rgb, u, v, cv2.INTER_LINEAR)

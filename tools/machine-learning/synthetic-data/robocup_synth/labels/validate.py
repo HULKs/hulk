@@ -24,6 +24,7 @@ from ..records import (
 )
 from ..scene.observer import camera
 from ..storage import content_key, digest, ordered
+from .field import INCOMPLETE
 from .robots import ground_point
 from .targets import SCHEMA, SEMANTIC, STUFF
 from .training import CLASSES
@@ -178,11 +179,36 @@ def _project(frame: dict, xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         return projected[..., :2] / projected[..., 2:] + 0.5, optical[..., 2]
 
 
+def _alternatives(decisions: list, actual: dict, by_id: dict) -> None:
+    pending = {k for k, a in actual.items() if a.get("reason") == INCOMPLETE}
+    for other in decisions:
+        if "alternative_of" not in other:
+            continue
+        name = other["alternative_of"]
+        obj = by_id[other["id"]]
+        _require(
+            name in pending
+            and other["reason"] == obj["reason"] == INCOMPLETE
+            and other["class_name"]
+            == obj["class"]
+            != actual[name]["class_name"]
+            and other["supervision"] == obj["supervision"] == "ignore"
+            and by_id[name]["supervision"] == "ignore"
+            and obj["bbox"] == by_id[name]["bbox"],
+            "Invalid alternative marking",
+            name,
+        )
+        pending.remove(name)
+    _require(not pending, "Missing alternative marking", sorted(pending))
+
+
 def _decisions(frame: dict, objects: list) -> None:
     features = frame["field_features"]
     ideal = {p["id"]: p for p in features["ideal"]}
     decisions = [
-        a for a in features["decisions"] if a.get("status") != "neighbour"
+        a
+        for a in features["decisions"]
+        if a.get("status") != "neighbour" and "alternative_of" not in a
     ]
     actual = {a["id"]: a for a in decisions}
     _require(
@@ -194,12 +220,14 @@ def _decisions(frame: dict, objects: list) -> None:
     )
     by_id = {obj["id"]: obj for obj in objects}
     _require(len(by_id) == len(objects), "Duplicate object", frame["id"])
+    _alternatives(features["decisions"], actual, by_id)
     actors = frame["objects"]
     anchors = {name: p["position"] for name, p in ideal.items()}
     for robot in actors["robots"]:
         name = robot["id"]
         _require(by_id[name]["anchor"] == "robot_ground", "Robot anchor", name)
-        anchors[name] = ground_point(robot["type"], robot["link_poses"])
+        height = robot["base"].get("ground_z", 0.0)
+        anchors[name] = ground_point(robot["type"], robot["link_poses"], height)
     if actors["ball"]:
         anchors["ball"] = actors["ball"]["position"]
     pose = np.array(frame["camera"]["field_from_camera"])
@@ -566,6 +594,9 @@ def _shared(frame: dict) -> tuple:
     shoe = coverage.get("shoe_pair", {})
     return (
         [frame[k] for k in identity + physical],
+        frame["field_features"]["ideal"]
+        if frame["venue"] == "capture"
+        else None,
         objects,
         coverage["planned"],
         coverage.get("foot_view"),
@@ -714,6 +745,8 @@ def validate(destination: Path, *, workers: int = 1) -> None:
         for first, second in ordered(_check_pair, jobs, workers):
             name, split = first["id"], first["split"]
             _require(name not in names, "Duplicate frame", name)
+            if first["venue"] == "capture":
+                _require(split == "train", "Held-out captured field", name)
             names.add(name)
             totals[f"{first['venue']}/{split}"] += 1
             splits[split].append(name)

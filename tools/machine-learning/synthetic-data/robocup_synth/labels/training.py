@@ -124,8 +124,11 @@ def rows(
 ) -> tuple[list[str], list[str]]:
     """Robot feet and ball centres have no occlusion test. Mask hidden bases."""
     w, h = view.camera.width, view.camera.height
+    heights = decisions.get("ground_z", {})
     bases = {
-        r.id: ground_point(r.model, decisions["link_poses"][r.id])
+        r.id: ground_point(
+            r.model, decisions["link_poses"][r.id], heights.get(r.id, 0.0)
+        )
         for r in scene.robots
     }
     if scene.ball:

@@ -124,7 +124,8 @@ def objects(
         for p in data["ideal_field_landmarks"]
     }
     for robot in scene.robots:
-        point = ground_point(robot.model, data["link_poses"][robot.id])
+        z = data.get("ground_z", {}).get(robot.id, 0)
+        point = ground_point(robot.model, data["link_poses"][robot.id], z)
         anchors[robot.id] = ("robot_ground", point)
     if scene.ball:
         anchors["ball"] = ("ball_center", scene.ball.position)
@@ -141,8 +142,9 @@ def objects(
         }
         if name in robots:
             obj.update(attributes(robots[name], torso.get(name, 0)))
-        if name in anchors:
-            anchor, point = anchors[name]
+        source = a.get("alternative_of", name)
+        if source in anchors:
+            anchor, point = anchors[source]
             xyz = np.asarray(point, float)
             delta = xyz - view.camera.pos
             obj.update(

@@ -3,6 +3,7 @@
 import cv2
 import numpy as np
 
+from ..captures import marks
 from . import paint
 from .geometry import Pitch
 from .view import View, bounds, patch, region
@@ -12,6 +13,7 @@ HIDDEN = "occluded_marking_arm"
 SMALL = "insufficient_visible_support"
 BROKEN = "unrecognizable_post"
 OUTSIDE = "anchor_outside_camera"
+INCOMPLETE = "incomplete_marking"
 
 
 def upright(mask: np.ndarray) -> bool:
@@ -85,7 +87,12 @@ class Landmarks:
         self.paint = view.mask("markings")
         self.nets = view.mask("nets")
         self.surface = self.ground | self.paint | self.nets
-        self.color = paint.recognizable(view.rgb, self.ground, self.paint)
+        self.color = paint.recognizable(
+            view.rgb,
+            self.ground,
+            self.paint,
+            measured=pitch.halfway is not None,
+        )
         self.recovered = []
 
     def reason(
@@ -98,10 +105,29 @@ class Landmarks:
     ) -> str | None:
         name, position = point["id"], point["position"]
         view = self.view
-        if count < 4 or not paint.complete(view, nominal, visible, position):
+        halfway = self.pitch.halfway
+        x, y = pixel.astype(int)
+        if count < 4 or not (
+            paint.complete(view, nominal, visible, position)
+            or (
+                halfway is not None
+                and self.paint[y, x]
+                and marks.continuous(
+                    view, self.ground, self.paint, self.pitch, point
+                )
+            )
+        ):
             return FAINT
         if not visible[patch(pixel)].any():
             return "unrecognizable_marking_anchor"
+        if (
+            halfway is not None
+            and point["class_name"] == "CenterSpot"
+            and not marks.wings(view, visible, halfway)
+        ):
+            return FAINT
+        if halfway is not None:
+            return None
         if paint.occluded(
             view, self.surface, self.pitch.supports[name], position
         ):
@@ -137,11 +163,15 @@ class Landmarks:
         reason = self.reason(point, pixel, nominal, visible, count)
         name = point["id"]
         x, y = pixel.astype(int)
+        measured = self.pitch.halfway is not None
         # Retry failed crossings at the projected stroke scale. An exact
         # crossing can fall between segmentation samples on a shallow arm.
         if reason:
             if (
                 count
+                and (
+                    not measured or (count >= 4 and visible[patch(pixel)].any())
+                )
                 and name in self.pitch.arms
                 and max(np.subtract(box[2:], box[:2])) >= 1
                 and (self.ground[y, x] or self.paint[y, x])
@@ -149,12 +179,23 @@ class Landmarks:
             ):
                 reason = None
         elif (
-            point["class_name"] == "LSpot"
+            not measured
+            and point["class_name"] == "LSpot"
             and self.nets[roi].mean() >= 0.2
             and not self.surface[roi].all()
             and not (spans(visible[roi]) >= max(visible[roi].shape) / 2).any()
         ):
             reason = HIDDEN
+        if measured and reason is None:
+            if paint.occluded(
+                self.view,
+                self.surface,
+                self.pitch.supports[name],
+                point["position"],
+            ):
+                reason = HIDDEN
+            elif marks.displaced(self.view, point["position"], self.paint):
+                reason = "displaced_tape"
         return visible, count, reason
 
     def post(self, name: str, mask: np.ndarray, box: list) -> tuple:
@@ -173,7 +214,7 @@ class Landmarks:
             or ((x == 0 or u == w) and u - x <= 2 * scale)
         ):
             return visible, count, SMALL
-        if not trace(visible[roi]):
+        if self.pitch.halfway is None and not trace(visible[roi]):
             if not bridge(visible[roi], self.nets[roi]):
                 return visible, count, BROKEN
             self.recovered.append(name)
@@ -209,13 +250,15 @@ class Landmarks:
             }
         x, y = pixel.astype(int).tolist()
         box = view.camera.bbox(self.pitch.supports[name])
-        if box is None:
-            box = [x, y, x + 1, y + 1]
+        if name in self.pitch.ignore_crossings:
+            reason = INCOMPLETE
+        elif box is None:
             reason = SMALL
         elif post:
             visible, count, reason = self.post(name, mask, box)
         else:
             visible, count, reason = self.marking(point, pixel, box)
+        box = box or [x, y, x + 1, y + 1]
         common["bbox"] = box
         if reason:
             if post and (cut := view.cut(name, box)):

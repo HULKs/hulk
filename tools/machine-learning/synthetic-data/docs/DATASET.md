@@ -41,8 +41,8 @@ This leaves the shutter duration for moving balls and feet unchanged.
 ## Differences from schema 1
 
 Paired views share `exposure.white_balance`, `exposure.exposure`, shutter duration
-(`exposure.exposure_ms`) and sensor seed. Each view meters its own native image,
-so `exposure.meter.gain`, processing and blur in pixels can differ.
+(`exposure.exposure_ms`) and sensor seed. Captured pairs share `exposure.meter.gain`.
+Procedural views meter independently. Blur in pixels can differ within a pair.
 For provenance when regenerating lines, use `fingerprint` in `release.json`
 instead of a per-frame `generator_commit`. Branch on `schema_version` when
 reading both formats. The YOLO trees use the same training layout.
@@ -100,11 +100,18 @@ Boxes are xyxy pixel edges with exclusive upper bounds unless normalized.
   follow the drawn edges. Tape lines include `ribbons`, one list of paired
   XYZ edge samples per strip, including raised ends. Neighbouring ignores
   use the same translated surfaces. Procedural warp is null.
+- Captured fields identify nominal values by key in `field_model.nominal_fields`.
+  Measured centres and shapes describe the actual marks. Penalty marks
+  are crosses (`mark_shape`) clipped to 24 cm for support. Kickoff uses
+  only the transverse strip. Raw survey edges stay private.
+  Measured junctions have a stricter occlusion rule. Adaptive recovery
+  cannot override a hidden arm, even if a visible fragment has contrast.
 - `objects.robots` gives ID, type, team, role, jersey colour/design/number,
   pose family, pose ID, joints in radians, motion episode, torso base XY,
   position and rotation. K1 IDs index the motion catalog. Opponent IDs index a
   model and family cycle. Observer IDs index measured rows with an
   optional `-mirror` suffix.
+  `base.ground_z` gives the surveyed height at the robot ground point.
   `link_poses` maps links to field [x,y,z,qw,qx,qy,qz]. The separate
   observer retains its model, pose, joints, jersey and 4×4 link transforms.
   Own-body pixels occlude objects and never count as a labelled robot.
@@ -230,6 +237,9 @@ use residual pixels including clothing, then projected anchors, or no box.
 A robot with just one joint in frame and less than 0.1% of the image
 visible as that robot becomes an ignore. This includes hidden joints in
 the count of in-frame joints. Complete poses have no such area threshold.
+An `incomplete_marking` has two class-specific ignores at the same box,
+one for the ideal junction and one for the measured shape with object ID
+`<anchor>/<class>`.
 Field ignores include neighbouring features. Point ignores include stride
 padding. A trainer that skips the sidecars penalizes valid detections.
 A `motion_blur` ignore means the sweep spans several thicknesses of the
