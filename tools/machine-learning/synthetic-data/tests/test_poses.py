@@ -188,6 +188,27 @@ def test_visual_stops_and_floor(tmp_path: Path) -> None:
     assert rig.admit(frames[0], np.array([1.01, 0, 0, 0]), static=False) is None
 
 
+def test_mirrored_motion_never_crosses_splits() -> None:
+    from robocup_synth.poses.build import verify
+    from robocup_synth.scene.observer import measurements
+
+    poses = read_catalog().poses
+    verify(list(poses))
+    owners = {}
+    episodes = {}
+    bodies = set()
+    for pose in poses:
+        assert episodes.setdefault(pose.episode, pose.split) == pose.split
+        key = motion_key(pose.joints)
+        assert owners.setdefault(key, pose.split) == pose.split
+        bodies.add(motion_key(pose.joints[2:]))
+    data = measurements()
+    for joints, owner in zip(data["joints"], data["split"], strict=True):
+        key = motion_key(joints)
+        assert key not in bodies
+        assert owners.setdefault(key, owner) == owner
+
+
 def test_mirrored_key_swaps_limbs_and_reverses_yaw_and_roll() -> None:
     left = np.zeros(22)
     left[[0, 3, 10, 12]] = [0.2, 0.3, 0.4, 0.5]
