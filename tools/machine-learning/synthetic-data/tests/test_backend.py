@@ -1,15 +1,14 @@
 """The production handoff consumes frozen records and closes early exits."""
 
-import sys
 from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
-from robocup_synth import backend, labels, population, scene
+from robocup_synth import backend, labels, population, render, scene
 from robocup_synth.fields import FIELDS
 from robocup_synth.plan import Batch, RejectedView, RetryFrame
 from robocup_synth.prepared import (
@@ -84,11 +83,10 @@ def test_backend(tmp_path: Path) -> None:
         finally:
             closed.append(True)
 
-    render = SimpleNamespace(
-        capture=capture, check_device=Mock(), shutdown=Mock()
-    )
     with (
-        patch.dict(sys.modules, {"robocup_synth.render": render}),
+        patch.object(render, "capture", capture),
+        patch.object(render, "check_device") as check_device,
+        patch.object(render, "shutdown") as shutdown,
         patch.object(labels, "write_view", create=True) as write,
         patch.object(Batch, "seal") as seal,
     ):
@@ -110,6 +108,6 @@ def test_backend(tmp_path: Path) -> None:
             backend.render(batch, 0)
         assert not marker.exists()
         backend.shutdown()
-        render.check_device.assert_called_once_with(0)
-        render.shutdown.assert_called_once_with()
+        check_device.assert_called_once_with(0)
+        shutdown.assert_called_once_with()
         assert len(closed) == 4

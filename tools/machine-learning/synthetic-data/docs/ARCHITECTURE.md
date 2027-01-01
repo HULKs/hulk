@@ -13,12 +13,13 @@ part IDs, image effects and visibility decisions.
    venue, seed, count per field and ball palette. The default recipe makes
    9,000 scenes and 18,000 images.
 2. `scene.schedule` draws a `Frame` for every slot. The seed is the allocation
-   seed plus 100,000 per division and the slot index. A permutation splits
-   each division 80/10/10 into train, validation and test. Each split cycles
-   through a shuffled palette. Up to four initial frames share a `Condition`.
+   seed plus 100,000 per division and the slot index. Procedural divisions
+   split 80/10/10 into train, validation and test. Each split cycles
+   through a shuffled palette. Up to four procedural frames or twelve
+   captured frames share a `Condition`.
 3. `scene.place` groups slots by layout. `scene.venue` fits goals to the
    field, reserves floor space and supplies the same scenery for placement
-   and assembly. `scene.stadium` builds the perimeter for both venues.
+   and assembly. `scene.stadium` builds both procedural perimeters.
    `scene.hall` adds the building, furniture and neighbouring pitches.
 4. `scene.rig` poses the cached robot links and cable segments.
    `scene.robots` places articulated players
@@ -61,7 +62,10 @@ light panels define their own materials. Nyx sets panel radiance per scene.
 ## Preparing and rendering a batch
 
 `runner` groups the full plan by allocation, division, split and condition.
-The first pair of each batch of up to four determines its range. A command
+Procedural batches hold up to four pairs. Captured batches share a volume
+and hold up to twelve. The first pair determines the range. If a redraw
+moves a camera across volumes, the affected pairs still belong to their
+original range and load separately from other volumes. A command
 locks one byte per requested pair in `.planning` for the duration of the run.
 The directory lock serializes plan creation and redraws. Release needs both
 the directory lock and all ranges.
@@ -89,12 +93,27 @@ order to preserve instance IDs.
   on the same GPU. An unknown binding in the native log invalidates
   the batch and triggers a retry in a fresh process.
   Nyx uses unit exposure before Reinhard. `render.image`
-  meters each native image separately before applying the camera response.
+  meters procedural images separately. Captures share one meter per pair.
 - `labels.write` checks each `View` and annotates before quantizing depth.
   The first pixel centre is (0.5, 0.5). Depth is optical Z in metres.
   ID zero means empty. A `Part` identifies a raw surface and its owner,
   so a fitted bib contributes to its robot. Each view retains its own
   accepted and rejected objects, landmarks and coverage measurements.
+
+## Captured venues
+
+- `captures.fit` builds a [private field directory](CAPTURES.md).
+  `captures.venue`, `ply` and `survey` load its verified measurements.
+  `inputs` shares a survey across appearances. `scene.schedule` draws a
+  single training division and `captures.review` checks both crops before
+  placement accepts the final eye.
+- `runner` partitions each condition by selected volume. `scene.assemble`
+  adds surveyed surfaces to the sharp raster. `prepared.Layout.capture`
+  selects the registered cloud for Nyx and both projections.
+- `captures.depth` and `tiles` accumulate Gaussian visibility on the raster
+  rays. `captures.light` combines `probes`, `shadows`, `materials` and `detail`
+  before `sensor` develops RGB. `captures.marks` supplies measured geometry,
+  paint evidence and recorded-object ignores to the shared label writer.
 
 ## Recovery and publication
 

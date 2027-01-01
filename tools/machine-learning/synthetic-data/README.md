@@ -1,6 +1,7 @@
 # RoboCup synthetic data
 
-Generate labelled robot soccer scenes in a stadium and a convention hall.
+Generate labelled robot soccer scenes in a stadium, a convention hall or a
+captured venue.
 Each instant produces two rectified views from the same K1 camera at
 544×448 and 1280×1088. Both belong to the same training, validation or test
 split. Each view has its own visibility decisions for the field, ball, goals
@@ -16,7 +17,8 @@ driver output is already rectified.
 
 Follow [setup](docs/SETUP.md) for the Linux driver and library requirements.
 For CPU-only use, follow the [CPU checks](docs/SETUP.md#cpu-checks) after
-downloading the inputs. Skip the render sync and smoke command below.
+downloading the inputs. These use Torch from the render group with the
+development tools installed. Skip the render-only sync and smoke command below.
 Rendering needs an NVIDIA or AMD GPU with hardware ray tracing. Start at the
 repository root. New and existing clones need the explicit Git LFS pull
 below to get the generator assets and poses.
@@ -37,10 +39,19 @@ uv sync --managed-python --locked --no-dev --group render
 .venv/bin/python -m robocup_synth smoke --device 0 --output generated/smoke
 ```
 
-Smoke renders one small-field scene per venue. Look under
+By default, smoke renders one small-field scene per venue. Look under
 `generated/smoke/frames/<name>/544x448/` and `1280x1088/` for `rgb.png`,
 `depth.png`, `segments.png` and `record.json`. Release derives labels and ignores
 from these files.
+
+## Captured venues
+
+[Captured venues](docs/CAPTURES.md) are handed over separately, outside
+Git and Git LFS. Without them the default commands render the stadium and
+hall. If the example recipe reports `Missing capture asset: 'test'`, supply
+the field directory with `--asset-dir` and use its field ID and appearances
+in your recipe. The [CPU checks](docs/SETUP.md#cpu-checks) exercise a
+generated pitch without private inputs.
 
 ## Generate and resume
 
@@ -60,7 +71,9 @@ below it instead, each in a separate terminal.
 `HIP_VISIBLE_DEVICES` takes effect. It defaults to 0. Each command runs one
 renderer and prepares batches on the CPU with `--planners 2` by default.
 With enough memory, try two commands on the same GPU with different ranges.
-Each checks for 5 GiB free in the output filesystem at startup.
+Each checks for 5 GiB free in the output filesystem at startup. Captured
+venues need extra GPU memory for each renderer's cloud. Start with one
+command per GPU and keep a venue together to reuse its loaded cloud.
 
 `--range START:STOP` counts pairs from zero in plan order and excludes
 STOP. Omit STOP to continue to the end or omit the option to render all
@@ -74,6 +87,10 @@ views of its completed pairs and renders missing ones. Changed inputs,
 code, runtime or damaged checkpoints stop the run. Restore damaged files
 from backup or move the affected frame directory outside the run to
 regenerate both views.
+
+GPU rendering can vary slightly between runs. Depth, masks and geometric
+labels should repeat. RGB values and measurements or decisions based on
+image contrast can differ.
 
 The plan and rejection journal are synced to disk at each change. After a
 power cut, resume checks image checksums. Missing frames are rebuilt and

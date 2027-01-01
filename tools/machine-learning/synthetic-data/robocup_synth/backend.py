@@ -6,7 +6,7 @@ from functools import cache
 from pathlib import Path
 
 from . import labels, scene
-from .inputs import Inputs
+from .inputs import Inputs, cached_venue
 from .plan import Batch, RetryFrame
 from .population import fingerprint, read_inputs, read_scene
 from .prepared import read_prepared, write_prepared
@@ -70,6 +70,7 @@ def render(batch: Batch, device: int) -> None:
 
 
 def _render(batch: Batch, device: int) -> None:
+    from .captures.light import release
     from .render import capture
 
     prepared = read_prepared(batch)
@@ -79,7 +80,20 @@ def _render(batch: Batch, device: int) -> None:
         for i in range(len(batch.frames))
         for width, height, _ in VIEWS
     }
-    with closing(capture(prepared, device)) as views:
+    if selection := prepared.layout.capture:
+        from .captures.light import developer, lights
+
+        venue = cached_venue(lookup, selection.field_id)
+        layout = replace(prepared.layout, lighting=lights(venue, selection))
+        prepared = replace(prepared, layout=layout)
+        develop = developer(
+            prepared, venue, f"cuda:{device}", batch.run / "cache"
+        )
+        stream = capture(prepared, device, develop=develop)
+    else:
+        release()
+        stream = capture(prepared, device)
+    with closing(stream) as views:
         for index, view, exposure in views:
             missing.remove((index, view.camera.width, view.camera.height))
             root = batch.output / batch.frames[index].name
@@ -92,6 +106,8 @@ def _render(batch: Batch, device: int) -> None:
 
 
 def shutdown() -> None:
+    from .captures.light import release
     from .render import shutdown as close_runtime
 
+    release()
     close_runtime()

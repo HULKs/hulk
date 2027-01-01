@@ -50,7 +50,7 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         with:
           path: .git/lfs/objects
-          key: synth-lfs-${{ hashFiles('tools/models/robocup/**', 'tools/models/robots/k1/**', 'tools/machine-learning/synthetic-data/poses/**', 'tools/machine-learning/synthetic-data/assets/**') }}
+          key: synth-lfs-${{ hashFiles('tools/models/robocup/**', 'tools/models/robots/**', 'tools/machine-learning/synthetic-data/poses/**', 'tools/machine-learning/synthetic-data/assets/**') }}
       - name: Install CPU and Blender dependencies
         if: steps.changes.outputs.run == 'true'
         run: |
@@ -58,8 +58,8 @@ jobs:
           sudo apt-get install -y git-lfs libegl1 libgl1 libegl-mesa0 libgl1-mesa-dri \
             libx11-6 libxrender1 libxfixes3 libxi6 libxkbcommon0 libsm6 libice6 libxext6
           project=tools/machine-learning/synthetic-data
-          git lfs pull --exclude="" --include="$project/poses/*.npz,$project/assets/**,tools/models/robocup/**,tools/models/robots/k1/**"
-          uv sync --locked
+          git lfs pull --exclude="" --include="$project/poses/*.npz,$project/assets/**,tools/models/robocup/**,tools/models/robots/**"
+          uv sync --locked --group render
           uv sync --locked --project ../../models
       - name: Check Python
         if: steps.changes.outputs.run == 'true'

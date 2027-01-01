@@ -57,16 +57,18 @@ generator runs uv in `tools/models` with Python 3.13. Budget about four
 minutes and 460 MiB for the converted models on a four-core machine.
 The sync above downloads Blender in advance (about 408 MiB for the wheel, 1.1 GiB installed).
 For offline rendering, also run the render sync below while online.
-Keep both environments and the uv cache.
+Keep both environments and the uv cache. Each new run builds outfits in
+its own cache. This can take several minutes before the first progress line.
 
 ## CPU checks
 
-Run these in `synthetic-data`. The Mesa settings enable two raster tests
+Run these in `synthetic-data`. Include the render group for the CPU Torch
+depth and paired capture checks. The Mesa settings enable raster tests
 that otherwise skip. Point the first variable at Mesa's EGL vendor JSON
 if your distribution installs it elsewhere. Scope these settings to pytest.
 
 ```sh
-uv sync --managed-python --locked
+uv sync --managed-python --locked --group render
 __EGL_VENDOR_LIBRARY_FILENAMES="${SYNTH_MESA_EGL:-/usr/share/glvnd/egl_vendor.d/50_mesa.json}" \
 LIBGL_ALWAYS_SOFTWARE=true GALLIUM_DRIVER=llvmpipe EGL_PLATFORM=surfaceless \
 .venv/bin/python -m pytest
@@ -106,6 +108,7 @@ For generation, `--range START:STOP` selects zero-based pairs and excludes
 STOP. Omit the range to render the full plan. Use `--planners` to set the
 number of CPU workers per command (default 2). Each command checks for
 at least 5 GiB free on the output filesystem at startup.
+Captured venues also need space for the largest Gaussian cloud in memory.
 Plan for more disk space as the dataset grows.
 
 If driver discovery fails, check the vendor JSON files in `vulkan/icd.d`
