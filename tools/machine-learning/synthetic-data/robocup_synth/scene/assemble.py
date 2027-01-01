@@ -10,13 +10,14 @@ from scipy.spatial.transform import Rotation
 
 from .. import gltf, staging
 from ..assets import Asset
+from ..captures.survey import Surface
 from ..inputs import Inputs
 from ..prepared import Instance, Layout, PreparedScene
 from ..records import VIEWS, Part, Robot, Scene
 from ..storage import builder_key, content_key, digest
 from . import goals, stadium
 from .hall.structure import pose
-from .venue import Venue, build
+from .venue import GOAL_END, Venue, build
 
 BUILDER = builder_key("scene/**/*.py", "staging.py", "gltf.py", "color.py")
 
@@ -75,8 +76,32 @@ class Draws:
         self.poses[slot][rows] = matrix
         self.active[slot][rows] = True
 
-    def finish(self, venue: Venue, lighting: dict) -> PreparedScene:
-        layout = Layout(self.scenes, venue.field, tuple(self.poses), lighting)
+    def proxy(self, part: Part, surface: Surface) -> None:
+        """Register a measured occluder whose colour is in the background."""
+        slot = Instance(part, None, len(self.geometry))
+        self.geometry.append(surface.vertices[surface.faces].astype(np.float32))
+        self.poses[slot] = np.tile(np.eye(4), (len(self.scenes), 1, 1))
+        self.active[slot] = np.ones(len(self.scenes), bool)
+
+    def finish(
+        self, venue: Venue, lighting: dict, *, appearance: str | None = None
+    ) -> PreparedScene:
+        selection = None
+        if venue.capture:
+            if appearance is None:
+                message = "Missing measured appearance"
+                raise ValueError(message)
+            selections = {
+                venue.capture.select(appearance, scene.camera.position)
+                for scene in self.scenes
+            }
+            if len(selections) != 1:
+                message = "A batch cannot cross capture volumes"
+                raise ValueError(message)
+            selection = selections.pop()
+        layout = Layout(
+            self.scenes, venue.field, tuple(self.poses), lighting, selection
+        )
         return PreparedScene(
             layout,
             np.stack(list(self.poses.values()), axis=1),
@@ -235,8 +260,9 @@ def _net(scene: Scene) -> tuple[bool, bool]:
 def _goals(draws: Draws, venue: Venue) -> None:
     seed = draws.condition.seed
     goal = goals.choose(seed)
-    source = gltf.parts(venue.goal.path)
-    key = content_key(BUILDER, venue.goal.sha256, goal.paint, goal.dark)
+    asset = venue.goal_asset
+    source = gltf.parts(asset.path)
+    key = content_key(BUILDER, asset.sha256, goal.paint, goal.dark)
     frames = {}
     for name, mesh in goals.frame_parts(source, goal).items():
         path = draws.cache / "goals" / key / f"{name}.glb"
@@ -261,7 +287,7 @@ def _goals(draws: Draws, venue: Venue) -> None:
                 net = goals.style(goal.design, seed, square=square, white=white)
                 key = content_key(
                     BUILDER,
-                    venue.goal.sha256,
+                    asset.sha256,
                     goal.drapes[j],
                     seed + j,
                     astuple(net),
@@ -373,11 +399,26 @@ def assemble(
         message = "Assembly requires one nonempty condition"
         raise ValueError(message)
     lookup = inputs.assets.__getitem__
-    venue = build(scenes[0].frame, lookup)
+    frame = scenes[0].frame
+    venue = build(frame, lookup, inputs.captures.get(frame.allocation))
     for scene in scenes:
         if scene.props != venue.props or scene.neighbours != venue.neighbours:
             raise ValueError(scene.frame.name)
     draws = Draws(scenes, cache, scratch or cache)
+    if venue.capture and venue.spec:
+        survey, field = venue.capture.survey, venue.field
+        ground = survey.ground(field.length, field.width, field.border)
+        draws.proxy(_pitch_part("ground", -1), ground)
+        draws.proxy(_pitch_part("markings", -1), survey.paint())
+        for name, solid in survey.solids.items():
+            part = (
+                _pitch_part(name, -1)
+                if name in GOAL_END
+                else Part(name, "", "border_object", "environment", None)
+            )
+            draws.proxy(part, solid)
+        _actors(draws, venue)
+        return draws.finish(venue, {}, appearance=venue.spec.appearance)
     lighting = lights(draws.condition, venue.hall, lookup, cache)
     _turf(draws, venue, lighting)
     _goals(draws, venue)

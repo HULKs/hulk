@@ -486,6 +486,7 @@ def test_assembled_bib_covers_joint_and_extends_visible_box(
         transforms=lambda _: pose,
     )
     venue = SimpleNamespace(
+        capture=None,
         field=FIELDS["small"],
         hall=None,
         props=(),

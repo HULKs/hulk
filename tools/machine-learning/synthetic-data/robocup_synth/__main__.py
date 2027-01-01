@@ -34,11 +34,11 @@ def main() -> None:
     parser = ArgumentParser(prog="python -m robocup_synth", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, description in (
-        ("smoke", "Render a paired small-field example for each venue"),
+        ("smoke", "Render a pair per venue or captured appearance"),
         ("generate", "Start or resume a recipe"),
     ):
         render = commands.add_parser(name, help=description)
-        inputs.add_inputs(render)
+        inputs.add_inputs(render, smoke=name == "smoke")
         render.add_argument("--output", type=Path, required=True)
         render.add_argument(
             "--device",

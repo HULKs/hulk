@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from ..captures.survey import Survey
 from ..clothing.equipment import COLORS, DESIGNS
 from ..fields import FIELDS
 from ..poses import Pose, read_catalog
@@ -210,7 +211,10 @@ def _kick(pose: Pose, turn: np.ndarray, ball: Ball) -> tuple[np.ndarray, Ball]:
     height = float(pose.ball_position[2]) if moving else ball.radius
     return xy, replace(
         ball,
-        position=(*ball.position[:2], max(height, ball.radius)),
+        position=(
+            *ball.position[:2],
+            max(height, ball.radius) + (ball.position[2] - ball.radius),
+        ),
         velocity=tuple(velocity.tolist()) if moving else (0.0, 0.0, 0.0),
     )
 
@@ -274,6 +278,41 @@ class Body:
     low: np.ndarray
     high: np.ndarray
 
+    def ground(self, rig: "Rig", survey: Survey) -> float:
+        """Translate the whole pose until its lowest support touches relief."""
+        # A link whose lower bound clears the highest turf cannot contribute.
+        top = survey.heights.max()
+        lift = -np.inf
+        names = list(rig.meshes)
+        for i in np.argsort(self.boxes[:, 0, 2]):
+            if self.boxes[i, 0, 2] + lift >= top:
+                break
+            name = names[i]
+            if (
+                self.robot.model != "K1"
+                and self.robot.family == "lying"
+                and name.startswith("loom_")
+            ):
+                continue
+            matrix = self.links[name]
+            points = (
+                rig.meshes[name].vertices @ matrix[:3, :3].T + matrix[:3, 3]
+            )
+            low = points[points[:, 2] + lift < top]
+            if len(low):
+                lift = max(
+                    lift,
+                    float(np.max(survey.height_at(low[:, :2]) - low[:, 2])),
+                )
+        x, y, z = self.robot.position
+        self.robot = replace(self.robot, position=(x, y, z + lift))
+        for link in self.links.values():
+            link[2, 3] += lift
+        self.boxes[:, :, 2] += lift
+        self.low[2] += lift
+        self.high[2] += lift
+        return lift
+
     def touches(self, other: "Body") -> bool:
         if np.any(self.high <= other.low) or np.any(self.low >= other.high):
             return False
@@ -314,24 +353,37 @@ class Geometry:
             if not name.startswith("loom_")
         }
 
-    def _rest(self, robot: Robot, links: dict[str, np.ndarray]) -> Robot:
+    def _rest(
+        self, robot: Robot, links: dict[str, np.ndarray], survey: Survey | None
+    ) -> Robot:
         # Use the full support plane so unequal feet can tilt the body
         # across its width as well as along its length.
         points = np.vstack(
             [transform(links[n], v) for n, v in self.supports.items()]
         )
-        normal = support_normal(points - robot.position)
-        tilt = Rotation.align_vectors([0, 0, 1], normal)[0]
-        root = links[self.rig.root_link]
-        turn = Rotation.from_matrix(tilt.as_matrix() @ root[:3, :3])
+        points -= robot.position
+        rotation = links[self.rig.root_link][:3, :3]
+        # Tilting moves the contacts across the survey. Resample their
+        # heights before the final exact clearance check in Body.ground.
+        for _ in range(3 if survey is not None else 1):
+            section = points.copy()
+            if survey is not None:
+                xy = points[:, :2] + robot.position[:2]
+                section[:, 2] -= survey.height_at(xy)
+            normal = support_normal(section)
+            tilt = Rotation.align_vectors([0, 0, 1], normal)[0]
+            rotation = tilt.as_matrix() @ rotation
+            points = tilt.apply(points)
+        turn = Rotation.from_matrix(rotation)
         return replace(
             robot, rotation=tuple(turn.as_quat(scalar_first=True).tolist())
         )
 
-    def body(self, robot: Robot) -> Body:
+    def body(self, robot: Robot, venue: Venue | None = None) -> Body:
         links = self.rig.transforms(robot)
         if robot.model != "K1" and robot.family == "lying":
-            robot = self._rest(robot, links)
+            survey = venue.capture.survey if venue and venue.capture else None
+            robot = self._rest(robot, links, survey)
             links = self.rig.transforms(robot)
         frames = np.array([links[n] for n in self.names])
         # Ground the rigid links. Turf hides any cloth below a fallen torso.
@@ -353,12 +405,15 @@ class Geometry:
         centres = frames[:, :3, 3] + np.einsum("ijk,ik->ij", axes, self.centres)
         radii = np.einsum("ijk,ik->ij", abs(axes), self.radii)
         low, high = centres - radii, centres + radii
-        return Body(
+        body = Body(
             robot, links, np.stack((low, high), axis=1), low.min(0), high.max(0)
         )
+        if venue and venue.capture:
+            body.ground(self.rig, venue.capture.survey)
+        return body
 
 
-def _contact(body: Body, rig: "Rig", ball: Ball) -> Ball:
+def _contact(body: Body, rig: "Rig", ball: Ball, venue: Venue) -> Ball:
     """Resolve simulator contact against the visible foot, preserving speed."""
     phase = catalog().poses[int(body.robot.pose_id)].phase
     if phase not in ("strike", "windup"):
@@ -382,7 +437,7 @@ def _contact(body: Body, rig: "Rig", ball: Ball) -> Ball:
         return ball
     # Leave half a millimetre for curvature and the floor constraint.
     center += normal * ((ball.radius + 0.0005) / distance - 1)
-    center[2] = max(ball.radius, center[2])
+    center[2] = max(ball.radius + venue.height_at(center[:2]), center[2])
     return replace(ball, position=tuple(center.tolist()))
 
 
@@ -512,7 +567,7 @@ def players(
             )
             if not _clear(play, robot, accepted):
                 continue
-            body = geometry.body(robot)
+            body = geometry.body(robot, venue)
             if player.role != "substitute" and (
                 (body.low[:2] < -limit).any() or (body.high[:2] > limit).any()
             ):
@@ -521,8 +576,10 @@ def players(
                 accepted.append(body)
                 ball = proposed
                 if kick and ball:
-                    ball = _contact(body, geometry.rig, ball)
+                    ball = _contact(body, geometry.rig, ball, venue)
                 break
         else:
             return None
+    if ball and venue.capture and not venue.ball_clear(ball):
+        return None
     return accepted, ball, team, shirt

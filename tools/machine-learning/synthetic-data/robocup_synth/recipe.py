@@ -13,12 +13,26 @@ from .records import Frame
 
 FIELD_STRIDE = 100_000
 type Name = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]+$")]
+type Probability = Annotated[float, Field(strict=True, ge=0, le=1)]
+ON_FIELD_PEOPLE_RATE = 0.35
+COMPANION_RATE = 0.55
+
+
+@dataclass(frozen=True, config=ConfigDict(extra="forbid"))
+class Captured:
+    field_id: Name
+    appearance: Name
+    division: Literal["small", "medium", "large"]
+    people: Probability = ON_FIELD_PEOPLE_RATE
+    companion: Probability = COMPANION_RATE
+    socks: Probability = 0.0
+    dark_tops: Probability = 0.0
 
 
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class Allocation:
     name: Name
-    venue: Literal["stadium", "convention-hall"]
+    venue: Literal["stadium", "convention-hall"] | Captured
     seed: Annotated[
         StrictInt, Field(ge=0, lt=2**32 - len(FIELDS) * FIELD_STRIDE)
     ]
@@ -43,24 +57,37 @@ class _Loader(yaml.SafeLoader):
     ) -> dict:
         row = super().construct_mapping(node, deep=deep)
         if len(row) != len(node.value):
-            message = f"Duplicate recipe key at {node.start_mark}"
+            message = f"Duplicate YAML key at {node.start_mark}"
             raise ValueError(message)
         return row
 
 
+def load_yaml(path: Path) -> object:
+    return yaml.load(path.read_text(), Loader=_Loader)  # noqa: S506 - SafeLoader
+
+
 def load_recipe(path: Path) -> tuple[Allocation, ...]:
     """Reject ambiguous IDs and intersecting frame seed ranges up front."""
-    rows = yaml.load(path.read_text(), Loader=_Loader)  # noqa: S506 - SafeLoader
+    rows = load_yaml(path)
     allocations = TypeAdapter(tuple[Allocation, ...]).validate_python(rows)
     if not allocations or len({a.name for a in allocations}) != len(
         allocations
     ):
         message = "Expected distinct allocation names"
         raise ValueError(message)
+    captures = [
+        (a.venue.field_id, a.venue.appearance)
+        for a in allocations
+        if isinstance(a.venue, Captured)
+    ]
+    if len(set(captures)) != len(captures):
+        message = "Expected one allocation per captured appearance"
+        raise ValueError(message)
     spans = sorted(
         (start, start + a.per_field)
         for a in allocations
-        for offset in range(len(FIELDS))
+        for offset, division in enumerate(FIELDS)
+        if not isinstance(a.venue, Captured) or a.venue.division == division
         for start in [a.seed + offset * FIELD_STRIDE]
     )
     if any(end > start for (_, end), (start, _) in pairwise(spans)):

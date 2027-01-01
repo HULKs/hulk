@@ -382,7 +382,8 @@ def _background(frame: Frame, f: Field, seed: int) -> CameraPose:
     x, y = rng.uniform(-1, 1, 2).tolist()
     z = float(0.45 + 0.5 * rng.beta(8, 2))
     targets = [
-        (0, 0, 4),
+        # Captures survey the pitch but have no ceiling proxy for labels.
+        (0, 0, 0 if frame.condition.venue == "capture" else 4),
         (f.length, 0, 0.5),
         (-f.length, 0, 0.5),
         (0, f.width, 0.4),
@@ -400,7 +401,7 @@ def _background(frame: Frame, f: Field, seed: int) -> CameraPose:
 
 
 def _focus(
-    frame: Frame, seed: int, field: Field, bodies: list[Body], ball: Ball | None
+    frame: Frame, seed: int, venue: Venue, bodies: list[Body], ball: Ball | None
 ) -> tuple[np.ndarray, bool]:
     if ball and (
         frame.close_play
@@ -410,7 +411,10 @@ def _focus(
         return np.array(ball.position), True
     if frame.index % 2 and bodies:
         return np.array([*bodies[0].robot.position[:2], 0.0]), False
-    landmarks, _ = markings(field)
+    if venue.capture:
+        anchors = tuple(venue.capture.survey.anchors.values())
+        return anchors[frame.index % len(anchors)][1].copy(), False
+    landmarks, _ = markings(venue.field)
     return np.array(
         landmarks[frame.index % len(landmarks)]["position"], dtype=float
     ), False
@@ -513,7 +517,7 @@ def options(
         yield _background(frame, field, seed), False
         return
     roots = np.array([b.robot.position[:2] for b in bodies]).reshape(-1, 2)
-    focus, tracking = _focus(frame, seed, field, bodies, ball)
+    focus, tracking = _focus(frame, seed, venue, bodies, ball)
     approaches = _approaches(frame, seed, focus, field, roots)
     approach = None
     if frame.close_play or frame.target:

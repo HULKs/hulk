@@ -32,6 +32,7 @@ def test_commands(
         patch.object(labels, "validate", create=True) as validate,
     ):
         command("smoke", "--output", output)
+        resolve.assert_called_with(None, [])
         assert run.call_args.kwargs["smoke"]
         assert run.call_args.kwargs["device"] == 0
         assert run.call_args.kwargs["planners"] == 2

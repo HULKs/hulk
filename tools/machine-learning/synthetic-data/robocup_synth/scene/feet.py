@@ -9,6 +9,7 @@ import numpy as np
 import trimesh
 
 from ..assets import Asset
+from ..captures.survey import Survey
 from ..records import (
     VIEWS,
     Ball,
@@ -172,7 +173,7 @@ def contact(
         center_m=tuple(center.tolist()),
         velocity_mps=tuple(velocity.tolist()),
     )
-    fixed = np.array([venue.goal_bounds(end) for end in (-1, 1)])
+    fixed = venue.blockers()
     other = [fixed, *(body.boxes for body in bodies[1:])]
     # The ankle itself lies inside its own shank, joint housing and drives.
     blockers = other.copy()
@@ -203,6 +204,27 @@ def contact(
         np.concatenate(blockers),
         vertices if partial else None,
     )
+
+
+def _measured_eye(
+    venue: Venue, geometry: Geometry, observer: Body | None, pose: CameraPose
+) -> CameraPose | None:
+    capture = venue.capture
+    if not capture:
+        return pose
+    x, y, z = pose.position
+    xy = np.array([x, y])
+    lift = (
+        observer.ground(geometry.rig, capture.survey)
+        if observer
+        else venue.height_at(xy)
+    )
+    position = (x, y, z + lift)
+    if capture.survey.supports(np.asarray(position)) and venue.floor.free(
+        rectangle(-0.03, -0.03, 0.03, 0.03) + xy
+    ):
+        return replace(pose, position=position)
+    return None
 
 
 def observe(
@@ -239,12 +261,13 @@ def observe(
         observer = None
         if enabled:
             pose, observer = attach(pose, frame.split, team, shirt, geometry)
-            if not observer.clear(venue, bodies, ball):
-                continue
-        if target is None:
-            return pose, observer, None
-        if target.visible(pose):
-            return pose, observer, target.view
+        pose = _measured_eye(venue, geometry, observer, pose)
+        if pose is None or (
+            observer and not observer.clear(venue, bodies, ball)
+        ):
+            continue
+        if target is None or target.visible(pose):
+            return pose, observer, target.view if target else None
         if (
             fallback is None
             and partial is not None
@@ -258,6 +281,15 @@ def observe(
 def _soles(path: str) -> np.ndarray:
     mesh = trimesh.load_mesh(path, skip_materials=True)
     return np.asarray(mesh.vertices[mesh.vertices[:, 2] < 0.12])
+
+
+def sole_height(
+    survey: Survey, asset: Asset, xy: np.ndarray, yaw: float
+) -> float:
+    points = _soles(str(asset.path))
+    c, s = cos(yaw), sin(yaw)
+    soles = points[:, :2] @ [[c, s], [-s, c]] + xy
+    return float(np.max(survey.height_at(soles) - points[:, 2]))
 
 
 def _people(
@@ -287,6 +319,12 @@ def shoes(
     if ball is None:
         raise ValueError(scene.frame.name)
     rng = np.random.default_rng([scene.camera.sensor_seed, 715])
+    others = tuple(p for p in scene.people if p.id != "human_field_0")
+    occupied = (
+        {clothes[p.asset_id].measurements["person"] for p in others}
+        if venue.capture
+        else set()
+    )
     choices = [
         a
         for a in clothes.values()
@@ -295,11 +333,13 @@ def shoes(
         and a.measurements["footwear"] != "sock"
         and not a.measurements["stoppage_only"]
         and "crossing" in a.measurements["roles"]
+        and (not occupied or a.measurements["person"] not in occupied)
     ]
+    if not choices:
+        return None
     asset = choices[int(rng.integers(len(choices)))]
     points = _soles(str(asset.path))
-    others = tuple(p for p in scene.people if p.id != "human_field_0")
-    goals = np.array([venue.goal_bounds(end) for end in (-1, 1)])
+    goals = venue.blockers()
     boxes = np.concatenate(
         [goals, _people(others, clothes), *(b.boxes for b in bodies)]
     )
@@ -334,9 +374,13 @@ def shoes(
         ) + forward * rng.uniform(0.1, 0.65)
         direction /= np.linalg.norm(direction)
         i = int(np.argmax(soles @ direction))
-        foot = np.array([*soles[i], points[i, 2]])
+        if venue.capture:
+            pos[2] = sole_height(venue.capture.survey, asset, pos[:2], yaw)
+        foot = np.array(
+            [*soles[i], points[i, 2] + (pos[2] if venue.capture else 0)]
+        )
         xy = soles[i] + direction * (radius + rng.uniform(0.015, 0.065))
-        point = np.array([*xy, radius])
+        point = np.array([*xy, radius + venue.height_at(xy)])
         polygon = footprint(asset.bounds, pos, yaw)
         low = np.minimum(polygon.min(0), xy - radius)
         high = np.maximum(polygon.max(0), xy + radius)

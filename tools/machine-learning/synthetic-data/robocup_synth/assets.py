@@ -30,6 +30,14 @@ class Asset:
 
 
 type Lookup = Callable[[str], Asset]
+COLUMNS = [
+    "id",
+    "kind",
+    "file",
+    "sha256",
+    "credit",
+    "measurements",
+]
 
 
 def load_assets(shipped: Path, *extra: Path) -> tuple[dict[str, Asset], str]:
@@ -53,8 +61,7 @@ def _read_manifest(manifest: Path) -> dict[str, Asset]:
     assets = {}
     with manifest.open(newline="") as stream:
         rows = csv.DictReader(stream, delimiter="\t", quoting=csv.QUOTE_NONE)
-        columns = "id kind file sha256 credit measurements"
-        if rows.fieldnames != columns.split():
+        if rows.fieldnames != COLUMNS:
             message = f"Unexpected asset columns: {rows.fieldnames}"
             raise ValueError(message)
         for row in rows:

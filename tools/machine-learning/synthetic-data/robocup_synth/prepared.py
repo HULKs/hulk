@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 from pydantic import TypeAdapter
 
+from .captures.venue import Selection
 from .fields import Field
 from .plan import Batch
 from .records import Part, Scene
@@ -29,6 +30,7 @@ class Layout:
     field: Field
     instances: tuple[Instance, ...]
     lighting: dict = data_field(default_factory=dict)
+    capture: Selection | None = None
 
 
 _LAYOUT = TypeAdapter(Layout)
@@ -55,6 +57,9 @@ def _check_layout(batch: Batch, layout: Layout) -> int:
         raise ValueError(message)
     if len({frame.group for frame in frames}) != 1:
         message = "A batch must share one field, split and appearance"
+        raise ValueError(message)
+    if layout.capture and frames[0].split != "train":
+        message = "Measured fields are restricted to training"
         raise ValueError(message)
     rasters = set()
     for item in layout.instances:

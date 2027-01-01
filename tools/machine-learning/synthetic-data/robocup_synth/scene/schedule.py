@@ -8,7 +8,7 @@ from itertools import cycle
 import numpy as np
 
 from ..fields import FIELDS
-from ..recipe import FIELD_STRIDE, Allocation
+from ..recipe import FIELD_STRIDE, Allocation, Captured
 from ..records import SPLITS, Condition, Frame
 
 TEAM_SIZES = {
@@ -41,9 +41,10 @@ SKIES = (
 )
 MODES = {"positive": 74, "no_ball": 8, "no_robots": 15, "background": 3}
 BATCH_SIZE = 4
+# Native scene loading dominates when a batch includes a Gaussian field.
+CAPTURE_BATCH_SIZE = 12
 RARE_POSES = ("falling", "lying", "getting_up", "random")
 CROWD_DENSITY = 0.8
-ON_FIELD_PEOPLE_RATE = 0.35
 
 
 def pose_weights(role: str) -> dict[str, int]:
@@ -102,6 +103,8 @@ def shoe_matches(batch: list[Frame]) -> dict[str, Frame]:
         ):
             sources.append(f)
     pairs = {}
+    if slots[0].condition.venue == "capture":
+        sources.sort(key=lambda f: f.template != "quiet")
     for f in sources:
         options = negatives[f.condition.layout]
         if options:
@@ -167,8 +170,31 @@ def quotas(
 def _conditions(
     allocation: Allocation, division: int, split: int, size: int
 ) -> list[Condition]:
-    count = (size + BATCH_SIZE - 1) // BATCH_SIZE
+    limit = (
+        CAPTURE_BATCH_SIZE
+        if isinstance(allocation.venue, Captured)
+        else BATCH_SIZE
+    )
+    count = (size + limit - 1) // limit
     seed = allocation.seed
+    if isinstance(allocation.venue, Captured):
+        conditions = []
+        for slot in range(count):
+            appearance = seed + division * 10**12 + slot
+            scuff = np.random.default_rng([appearance, 7200])
+            conditions.append(
+                Condition(
+                    "capture",
+                    appearance,
+                    "ordinary",
+                    "captured",
+                    "",
+                    "captured",
+                    0.0,
+                    float(scuff.uniform(0, 0.2)) if slot % 3 else 0.0,
+                )
+            )
+        return conditions
     # Keep lighting, paint, colour and sky on independent random streams.
     lights = quotas(LIGHTS, count)
     paint = quotas(PAINT, count)
@@ -212,11 +238,18 @@ def _conditions(
     return conditions
 
 
-def _draw(seed: int, division: str) -> tuple[str, int, int]:
+def _draw(seed: int, division: str, *, measured: bool) -> tuple[str, int, int]:
     rng = np.random.default_rng([seed, 101])
     mode = str(rng.choice(list(MODES), p=np.array(list(MODES.values())) / 100))
     sizes = TEAM_SIZES[division]
-    size = int(rng.choice(list(sizes), p=np.array(list(sizes.values())) / 100))
+    if measured:
+        # Two-a-side drills require the procedural surround.
+        sizes = {n: weight for n, weight in sizes.items() if n != 2}
+    size = int(
+        rng.choice(
+            list(sizes), p=np.array(list(sizes.values())) / sum(sizes.values())
+        )
+    )
     return mode, size, int(rng.choice([-1, 1]))
 
 
@@ -230,12 +263,36 @@ def _template(play: str, mode: str, size: int, target: str | None) -> str:
     return play
 
 
+def _measured_targets(
+    positive: list[int], cases: list[str], plays: list[str]
+) -> dict[int, str]:
+    """Request ankle views on passes and edge views on open play first."""
+    available = defaultdict(list)
+    for i in positive:
+        available[plays[i]].append(i)
+    requested = {}
+    remaining = []
+    for case in cases:
+        template = "pass" if case == "small_ball_near_feet" else "open_play"
+        if available[template]:
+            requested[available[template].pop()] = case
+        else:
+            remaining.append(case)
+    spare = (i for i in positive if i not in requested)
+    requested.update(zip(spare, remaining, strict=False))
+    return requested
+
+
 def _division(
     allocation: Allocation, division: str, offset: int
 ) -> list[Frame]:
     seed, count = allocation.seed, allocation.per_field
     first = seed + offset * FIELD_STRIDE
-    draws = [_draw(first + index, division) for index in range(count)]
+    measured = isinstance(allocation.venue, Captured)
+    draws = [
+        _draw(first + index, division, measured=measured)
+        for index in range(count)
+    ]
     players = [
         i
         for i, (mode, _, _) in enumerate(draws)
@@ -247,7 +304,8 @@ def _division(
     plays = sorted(quotas(PLAYS, count), key=list(PLAYS).index)
     np.random.default_rng([seed + offset, 105]).shuffle(plays)
     ranks = np.random.default_rng(seed + offset).permutation(count)
-    splits = np.split(np.argsort(ranks), [int(count * 0.8), int(count * 0.9)])
+    cuts = [] if measured else [int(count * 0.8), int(count * 0.9)]
+    splits = np.split(np.argsort(ranks), cuts)
     frames = []
     for s, indices in enumerate(splits):
         conditions = _conditions(allocation, offset, s, len(indices))
@@ -257,7 +315,11 @@ def _division(
         cases = [case for case in targets if case != "ordinary"]
         if len(cases) > len(positive):
             cases = quotas(TARGETS, len(positive))
-        requested = dict(zip(positive, cases, strict=False))
+        requested = (
+            _measured_targets(positive, cases, plays)
+            if isinstance(allocation.venue, Captured)
+            else dict(zip(positive, cases, strict=False))
+        )
         order = np.random.default_rng([seed, offset, s, 105]).permutation(
             allocation.balls
         )
@@ -292,5 +354,7 @@ def _division(
 
 def frames(allocation: Allocation) -> Iterator[Frame]:
     """Yield stable slots in field order, independent of workers and devices."""
+    venue = allocation.venue
     for offset, division in enumerate(FIELDS):
-        yield from _division(allocation, division, offset)
+        if not isinstance(venue, Captured) or division == venue.division:
+            yield from _division(allocation, division, offset)

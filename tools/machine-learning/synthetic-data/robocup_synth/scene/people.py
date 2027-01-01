@@ -12,13 +12,17 @@ from numpy.random import Generator
 
 from ..assets import Asset, Lookup
 from ..camera import Camera
-from ..clothing.cast import SEAT
+from ..captures.survey import Survey
+from ..clothing.cast import CAST, SEAT
+from ..clothing.wardrobe import wardrobe
 from ..fields import FIELDS
+from ..recipe import COMPANION_RATE, ON_FIELD_PEOPLE_RATE, Captured
 from ..records import SPLITS, VIEWS, Ball, CameraPose, Frame, Person, Robot
+from .feet import sole_height
 from .hall.floor import GROUND, Floor, footprint, rectangle
 from .hall.furniture import Side
 from .hall.structure import OUT
-from .schedule import CROWD_DENSITY, ON_FIELD_PEOPLE_RATE
+from .schedule import CROWD_DENSITY
 from .venue import Venue
 
 # Probability of each event size and the share of groups attending it.
@@ -473,11 +477,14 @@ def _actors(
     robots: Sequence[Robot],
     ball: Ball | None,
 ) -> Floor:
-    floor = Floor([*venue.floor.low, *venue.floor.high], 0)
-    # Spectator slots already clear the furniture. Goals can project into play.
-    for end in (-1, 1):
-        low, high = venue.goal_bounds(end)
-        floor.take(rectangle(*low[:2], *high[:2]))
+    if venue.capture:
+        floor = deepcopy(venue.floor)
+    else:
+        # Spectator slots already clear furniture. Goals can project into play.
+        floor = Floor([*venue.floor.low, *venue.floor.high], 0)
+        for end in (-1, 1):
+            low, high = venue.goal_bounds(end)
+            floor.take(rectangle(*low[:2], *high[:2]))
     for robot in robots:
         _reserve_robot(floor, robot, venue.lookup)
     origin = camera.pos[:2]
@@ -554,6 +561,7 @@ class Play:
     extent: np.ndarray
     floor: Floor
     rng: Generator
+    survey: Survey | None = None
 
     def propose(
         self, kind: str, asset: Asset
@@ -577,6 +585,15 @@ class Play:
         elif kind == "official" and self.ball:
             target = np.array(self.ball.position[:2])
             distance, jitter = rng.uniform(1.5, 3.2), 0.25
+        elif self.survey and kind == "roam" and rng.random() < 0.65:
+            x, y = self.extent
+            xy = np.array(
+                [
+                    rng.uniform(-x, x),
+                    rng.choice([-1, 1]) * (y - rng.uniform(0.35, 0.85)),
+                ]
+            )
+            return xy, _toward(xy, np.zeros(2))
         else:
             return _walk(self.camera, kind, self.extent, rng), yaw
         xy = target + distance * np.array([cos(yaw), sin(yaw)])
@@ -585,6 +602,7 @@ class Play:
     def enter(
         self, kind: str, assets: list[Asset], seen: set[str], index: int
     ) -> Person | None:
+        camera_clearance = 1.15 if self.survey else 0.55
         # Keep the last tries for a walk elsewhere on a crowded pitch.
         for attempt in range(100):
             if attempt == 70:
@@ -608,7 +626,10 @@ class Play:
             choices = fresh or poses
             asset = choices[self.rng.integers(len(choices))]
             xy, yaw = self.propose(kind, asset)
-            if xy is None or np.linalg.norm(xy - self.camera.pos[:2]) < 0.55:
+            if (
+                xy is None
+                or np.linalg.norm(xy - self.camera.pos[:2]) < camera_clearance
+            ):
                 continue
             if attempt < 70 and not self.visible(xy):
                 continue
@@ -619,11 +640,12 @@ class Play:
                 continue
             self.floor.take(polygon)
             seen.add(asset.measurements["recipe"])
+            z = sole_height(self.survey, asset, xy, yaw) if self.survey else 0.0
             return Person(
                 f"human_field_{index}",
                 asset.id,
                 role,
-                (float(xy[0]), float(xy[1]), 0.0),
+                (float(xy[0]), float(xy[1]), z),
                 yaw,
             )
         return None
@@ -636,18 +658,48 @@ class Play:
         return bool(((z > 0) & inside.all(1)).any())
 
 
-def _visitors(frame: Frame, cast: Cast, play: Play) -> Iterator[Person]:
+@lru_cache(maxsize=1)
+def _dark_tops() -> set[str]:
+    looks = wardrobe({name: body["bottom"] for name, body in CAST.items()})
+    return {
+        f"{name}_o{outfit}"
+        for (name, outfit), look in looks.items()
+        if np.dot(
+            list(bytes.fromhex(look["top"]["color"])), [0.299, 0.587, 0.114]
+        )
+        < 72
+    }
+
+
+def _visitors(
+    frame: Frame, cast: Cast, play: Play, spec: Captured | None = None
+) -> Iterator[Person]:
     rng = play.rng
-    if rng.random() >= ON_FIELD_PEOPLE_RATE:
+    if rng.random() >= (spec.people if spec else ON_FIELD_PEOPLE_RATE):
         return
     shared = np.random.default_rng([frame.condition.seed, 406])
     by_person = defaultdict(list)
     for identity, assets in cast.near.items():
         by_person[assets[0].measurements["person"]].append(identity)
     people = shared.permutation(sorted(by_person))
+    if spec and shared.random() < spec.socks:
+        socked = {
+            key
+            for key, assets in cast.near.items()
+            if assets[0].measurements["footwear"] == "sock"
+        }
+        for person, outfits in by_person.items():
+            by_person[person] = sorted(socked.intersection(outfits)) or outfits
+        people = sorted(
+            people, key=lambda p: not socked.intersection(by_person[p])
+        )
+    companion = spec.companion if spec else COMPANION_RATE
     seen = set()
-    for i, person in enumerate(people[: 1 + int(rng.random() < 0.55)]):
-        identity = shared.choice(by_person[person])
+    for i, person in enumerate(people[: 1 + int(rng.random() < companion)]):
+        outfits = by_person[person]
+        if spec and shared.random() < spec.dark_tops:
+            outfits = sorted(_dark_tops().intersection(outfits)) or outfits
+        identity = shared.choice(outfits)
         assets = [
             a
             for a in cast.near[identity]
@@ -686,11 +738,17 @@ def populate(
     from .observer import camera as rectify
 
     cast = _cast(tuple(clothes), clothes.__getitem__)
-    places = _places(venue.layout.__getitem__, cast)
     view = rectify(camera, *VIEWS[0][:2])
     floor = _actors(venue, frame, view, robots, ball)
-    audience = list(_audience(places, frame, view, ball, floor, rng))
     f = venue.field
+    if venue.capture:
+        extent = np.array([f.length / 2 - 0.35, f.width / 2 - 0.05])
+        play = Play(
+            view, robots, ball, extent, floor, rng, venue.capture.survey
+        )
+        return tuple(_visitors(frame, cast, play, venue.spec))
+    places = _places(venue.layout.__getitem__, cast)
+    audience = list(_audience(places, frame, view, ball, floor, rng))
     extent = (
         np.array([f.length / 2 - f.post_diameter, f.width / 2 + f.border])
         - 0.05

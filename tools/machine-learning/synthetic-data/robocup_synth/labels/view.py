@@ -87,6 +87,11 @@ class View:
     def count(self, name: str) -> int:
         return int(self.counts[self.by_part.get(name, [])].sum())
 
+    def world(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        rays = self.camera.rays(np.column_stack((x, y)) + 0.5)
+        points = rays * self.depth[y, x, None]
+        return points @ self.camera.world_to_camera[:3, :3] + self.camera.pos
+
     def inside(self, pixel: np.ndarray, z: float) -> bool:
         x, y = pixel
         c = self.camera

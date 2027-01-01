@@ -1,11 +1,19 @@
 """Build landmark supports once per pitch, before labelling either camera."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from ..fields import PAINT_HEIGHT, Field
+
+
+def normals(points: np.ndarray, minimum: float = 1e-8) -> np.ndarray:
+    """Right normals along a sampled planar curve."""
+    normal = np.gradient(points, axis=0)[:, ::-1] * [1, -1]
+    return normal / np.maximum(
+        np.linalg.norm(normal, axis=1, keepdims=True), minimum
+    )
 
 
 def clip(triangles: np.ndarray, center: np.ndarray, side: float) -> np.ndarray:
@@ -37,6 +45,9 @@ def clip(triangles: np.ndarray, center: np.ndarray, side: float) -> np.ndarray:
 
 
 def length(line: dict) -> float:
+    if line["kind"] == "ribbon":
+        step = np.diff(np.mean(line["edges"], axis=1), axis=0)
+        return float(np.linalg.norm(step, axis=1).sum())
     if line["kind"] == "segment":
         return float(np.linalg.norm(np.subtract(line["end"], line["start"])))
     return abs(line["end_angle"] - line["start_angle"]) * line["radius"]
@@ -68,6 +79,12 @@ def _tape_edges(line: dict, t: np.ndarray) -> np.ndarray:
 
 def edges(line: dict, width: float, t: np.ndarray) -> np.ndarray:
     """Opposite edges at fractional distances along the painted stroke."""
+    if line["kind"] == "ribbon":
+        pairs = np.asarray(line["edges"])
+        station = t * (len(pairs) - 1)
+        i = np.minimum(station.astype(int), len(pairs) - 2)
+        u = (station - i)[:, None, None]
+        return (pairs[i] + u * (pairs[i + 1] - pairs[i])).swapaxes(0, 1)
     if "ribbons" in line:
         return _tape_edges(line, t)
     if line["kind"] == "segment":
@@ -88,14 +105,22 @@ def edges(line: dict, width: float, t: np.ndarray) -> np.ndarray:
 
 def centerline(line: dict, width: float) -> np.ndarray:
     """Sample every centimetre at the midpoint between rendered edges."""
+    if line["kind"] == "ribbon":
+        centers = np.mean(line["edges"], axis=1)
+        arc = np.r_[
+            0, np.cumsum(np.linalg.norm(np.diff(centers, axis=0), axis=1))
+        ]
+        steps = np.linspace(0, arc[-1], math.ceil(arc[-1] / 0.01) + 1)
+        return np.column_stack([np.interp(steps, arc, x) for x in centers.T])
     minimum = 2 if line["kind"] == "segment" else 8
     n = max(minimum, math.ceil(length(line) / 0.01) + 1)
     return edges(line, width, np.linspace(0, 1, n)).mean(axis=0)
 
 
-def branches(
-    lines: list[np.ndarray], point: np.ndarray, count: int
-) -> list[np.ndarray]:
+ARMS = {"LSpot": 2, "TSpot": 3, "XSpot": 4}
+
+
+def branches(lines: list[np.ndarray], point: np.ndarray) -> list[np.ndarray]:
     arms = []
     for line in lines:
         distance = np.linalg.norm(line - point, axis=1)
@@ -107,7 +132,7 @@ def branches(
             lengths = np.cumsum(np.linalg.norm(np.diff(arm, axis=0), axis=1))
             if len(lengths) and lengths[-1] >= 0.15:
                 arms.append(arm[: lengths.searchsorted(1.5) + 1])
-    return arms if len(arms) == count else []
+    return arms
 
 
 @dataclass
@@ -118,6 +143,8 @@ class Pitch:
     dimensions: Field
     lines: list[dict]
     meshes: dict[str, np.ndarray]
+    halfway: np.ndarray | None = None
+    ignore_crossings: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         lines = [
@@ -128,12 +155,16 @@ class Pitch:
         for point in self.landmarks:
             name, kind = point["id"], point["class_name"]
             xyz = np.asarray(point["position"])
-            if kind == "GoalPost" or name == "center":
+            if kind in {"GoalPost", "CenterSpot"}:
                 self.supports[name] = self.meshes[name]
                 continue
             side = (
                 self.dimensions.mark_diameter if kind == "PenaltySpot" else 0.30
             )
+            if self.halfway is not None and kind == "PenaltySpot":
+                # Include the full arms of taped crosses.
+                side = 0.24
             self.supports[name] = clip(self.meshes["markings"], xyz, side)
-            if count := {"LSpot": 2, "TSpot": 3, "XSpot": 4}.get(kind):
-                self.arms[name] = branches(lines, xyz, count)
+            if count := ARMS.get(kind):
+                arms = branches(lines, xyz)
+                self.arms[name] = arms if len(arms) == count else []

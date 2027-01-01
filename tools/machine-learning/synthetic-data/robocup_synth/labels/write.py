@@ -14,14 +14,17 @@ from scipy.spatial.transform import Rotation
 
 from ..assets import Lookup
 from ..camera import Camera
+from ..captures import marks
+from ..captures.survey import Survey
 from ..fields import PAINT_HEIGHT
+from ..inputs import cached_venue
 from ..plan import RejectedView
 from ..prepared import PreparedScene
 from ..records import VIEWS
 from ..scene import field, rig
 from . import coverage, goals, training
 from .geometry import Pitch
-from .robots import RobotModel
+from .robots import RobotModel, ground_point
 from .view import View
 
 
@@ -237,17 +240,46 @@ def _link_poses(links: dict) -> dict:
     return dict(zip(links, poses.tolist(), strict=True))
 
 
+def _field_model(pitch: Pitch) -> dict:
+    field = pitch.dimensions
+    model = {
+        "lines": pitch.lines,
+        "line_width": field.line_width,
+        "dimensions": asdict(field),
+        "paint_height": PAINT_HEIGHT,
+        "mark_shape": field.mark_shape,
+        "mark_diameter": field.mark_diameter,
+        "marks": [
+            {"id": p["id"], "center": p["position"][:2]}
+            for p in pitch.landmarks
+            if p["class_name"] in {"CenterSpot", "PenaltySpot"}
+        ],
+        "warp": None,
+    }
+    if pitch.halfway is not None:
+        model["nominal_fields"] = [
+            "dimensions",
+            "line_width",
+            "paint_height",
+            "mark_diameter",
+        ]
+        model["mark_shape"] = "cross"
+        for mark in model["marks"]:
+            mark["shape"] = "strip" if mark["id"] == "center" else "cross"
+    return model
+
+
 def _record(
     prepared: PreparedScene,
     index: int,
     view: View,
     exposure: dict,
     lookup: Lookup,
+    pitch: Pitch,
 ) -> dict:
     from . import annotate
 
     scene = prepared.layout.scenes[index]
-    pitch = _pitch(prepared, index)
     poses, models, balls = {}, {}, {}
     for robot in scene.robots:
         model = rig.model(robot.model, lookup)
@@ -269,26 +301,12 @@ def _record(
         ball_blur=exposure["ball_blur"],
         foot_blur=exposure["foot_blur"],
     )
-    dimensions = pitch.dimensions
     return {
         "scene": asdict(scene),
         "camera": camera_data(view.camera),
         "exposure": exposure,
         "parts": {i: asdict(p) for i, p in view.parts.items()},
-        "field_model": {
-            "lines": pitch.lines,
-            "line_width": dimensions.line_width,
-            "dimensions": asdict(dimensions),
-            "paint_height": PAINT_HEIGHT,
-            "mark_shape": dimensions.mark_shape,
-            "mark_diameter": dimensions.mark_diameter,
-            "marks": [
-                {"id": p["id"], "center": p["position"][:2]}
-                for p in pitch.landmarks
-                if p["class_name"] in {"CenterSpot", "PenaltySpot"}
-            ],
-            "warp": None,
-        },
+        "field_model": _field_model(pitch),
         "link_poses": {
             name: _link_poses(links) for name, links in poses.items()
         },
@@ -302,6 +320,17 @@ def _record(
     }
 
 
+@lru_cache(maxsize=3)
+def _measured(lookup: Lookup, field_id: str) -> Pitch:
+    return marks.pitch(cached_venue(lookup, field_id))
+
+
+def ground_height(survey: Survey, kind: str, links: dict) -> float:
+    """Sample relief at the same XY used by the training labels."""
+    xy = ground_point(kind, links)[:2]
+    return float(survey.height_at(np.asarray(xy)))
+
+
 def write_view(
     root: Path,
     prepared: PreparedScene,
@@ -311,7 +340,8 @@ def write_view(
     lookup: Lookup,
 ) -> None:
     """Write all artifacts under the frame root in private batch scratch."""
-    frame = prepared.layout.scenes[index].frame
+    scene = prepared.layout.scenes[index]
+    frame = scene.frame
     check_image(
         view,
         frame.name,
@@ -319,7 +349,32 @@ def write_view(
             frame.mode == "background" and frame.condition.venue == "stadium"
         ),
     )
-    record = _record(prepared, index, view, exposure, lookup)
+    selection = prepared.layout.capture
+    venue = None
+    if selection:
+        venue = cached_venue(lookup, selection.field_id)
+        pitch = _measured(lookup, selection.field_id)
+    else:
+        pitch = _pitch(prepared, index)
+    record = _record(prepared, index, view, exposure, lookup, pitch)
+    if venue:
+        record["ground_z"] = {
+            r.id: ground_height(
+                venue.survey, r.model, record["link_poses"][r.id]
+            )
+            for r in scene.robots
+        }
+        for item in marks.ignores(venue, view):
+            record["actor_ignores"].append(item)
+            record["rejected"].append(
+                {
+                    "id": item["id"],
+                    "class_name": item["class"],
+                    "reason": "captured_background_" + item["class"].lower(),
+                    "bbox": item["bbox"],
+                    "keypoints": [],
+                }
+            )
     camera = view.camera
     folder = root / f"{camera.width}x{camera.height}"
     record["goals"] = goals.label(view, prepared, index, record)

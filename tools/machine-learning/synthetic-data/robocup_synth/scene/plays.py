@@ -38,7 +38,9 @@ def roles(frame: Frame) -> Iterator[tuple[str, str]]:
         else:
             keepers.add(team)
             yield team, "goalkeeper"
-    if np.random.default_rng([frame.seed, 710]).integers(2):
+    if frame.condition.venue != "capture" and np.random.default_rng(
+        [frame.seed, 710]
+    ).integers(2):
         yield "b", "substitute"
 
 
@@ -124,10 +126,20 @@ def _ball(frame: Frame, seed: int, xy: np.ndarray, venue: Venue) -> Ball | None:
     goal = np.random.default_rng([seed, 312])
     if frame.target == "goal_mouth" and goal.random() < 0.15:
         # Keep the tactical anchor in front of goal when the ball rolls in.
-        room = venue.goal.measurements["ball"]
-        x = room["x"] if goal.random() < 0.5 else goal.uniform(0.2, room["x"])
+        if venue.goal:
+            room = venue.goal.measurements["ball"]
+            depth, half = room["x"], room["y"]
+        else:
+            # Leave one diameter of the frame for bowed side and rear rails.
+            inset = f.ball_radius + f.post_diameter
+            depth, half = f.goal_depth - inset, f.goal_width / 2 - inset
+        x = (
+            depth
+            if goal.random() < 0.5
+            else goal.uniform(min(0.2, depth), depth)
+        )
         position[0] = np.sign(xy[0]) * ((f.length - f.line_width) / 2 + x)
-        position[1] = goal.uniform(-1, 1) * room["y"]
+        position[1] = goal.uniform(-1, 1) * half
     elif frame.template in ("open_play", "contest"):
         rng = np.random.default_rng([seed, 108])
         if rng.random() < 0.3:
@@ -135,7 +147,7 @@ def _ball(frame: Frame, seed: int, xy: np.ndarray, venue: Venue) -> Ball | None:
     turn = Rotation.random(random_state=np.random.default_rng([seed, 104]))
     return Ball(
         frame.ball_asset,
-        (*position.tolist(), f.ball_radius),
+        (*position.tolist(), f.ball_radius + venue.height_at(position)),
         tuple(turn.as_quat(scalar_first=True).tolist()),
         f.ball_radius,
         (*velocity.tolist(), 0.0),

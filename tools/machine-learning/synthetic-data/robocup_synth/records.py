@@ -37,7 +37,7 @@ VIEWS = ((544, 448, 4), (1280, 1088, 2))
 
 @dataclass(frozen=True)
 class Condition:
-    """One venue appearance shared by up to four initial draws."""
+    """A venue appearance shared by a batch of physical scenes."""
 
     venue: str
     seed: int
