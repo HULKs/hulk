@@ -31,10 +31,11 @@ def grain_map() -> np.ndarray:
 
 
 def texture(
-    tree: bpy.types.NodeTree, name: str, rgb: np.ndarray
+    tree: bpy.types.NodeTree, name: str, rgb: np.ndarray, *, srgb: bool = False
 ) -> bpy.types.NodeSocket:
+    size = rgb.shape[0]
     image = bpy.data.images.new(name, size, size, alpha=False)
-    image.colorspace_settings.name = "Non-Color"
+    image.colorspace_settings.name = "sRGB" if srgb else "Non-Color"
     pixels = np.ones((size, size, 4), dtype=np.float32)
     pixels[:, :, :3] = rgb
     image.pixels.foreach_set(pixels.ravel())
@@ -97,11 +98,16 @@ def project(mesh: bpy.types.Mesh) -> None:
     mesh.polygons.foreach_get("normal", normals.ravel())
     mesh.polygons.foreach_get("loop_total", counts)
     mesh.loops.foreach_get("vertex_index", indices)
-    axis = np.repeat(np.argmax(abs(normals), axis=1), counts)
+    dominant = np.argmax(abs(normals), axis=1)
+    axis = np.repeat(dominant, counts)
     uv = (
         np.column_stack([vertices[indices, (axis + i) % 3] for i in (1, 2)])
         / tile
     )
+    # Nyx derives its basis from UVs and ignores tangent handedness.
+    # Reverse U on the negative sides to keep every box face right-handed.
+    side = normals[np.arange(len(normals)), dominant]
+    uv[np.repeat(side < 0, counts), 0] *= -1
     while mesh.uv_layers:
         mesh.uv_layers.remove(mesh.uv_layers[0])
     mesh.uv_layers.new(name="Grain").uv.foreach_set("vector", uv.ravel())
@@ -139,6 +145,13 @@ def repair_tangents(path: Path) -> None:
         for mesh in doc["meshes"]:
             for primitive in mesh["primitives"]:
                 attrs = primitive["attributes"]
+                if "material" in primitive:
+                    material = doc["materials"][primitive["material"]]
+                    if "normalTexture" in material:
+                        require(
+                            {"TANGENT", "TEXCOORD_0"} <= attrs.keys(),
+                            f"{mesh.get('name')}: missing normal map basis",
+                        )
                 if "TANGENT" not in attrs:
                     continue
                 tangents = vectors(attrs["TANGENT"], 4)
@@ -152,7 +165,9 @@ def repair_tangents(path: Path) -> None:
                     )
 
 
-def export(name: str, root: bpy.types.Object) -> None:
+def snapshot(
+    root: bpy.types.Object, textured: set[bpy.types.Material] | None = None
+) -> tuple[int, int]:
     scene = bpy.context.scene
     graph = bpy.context.evaluated_depsgraph_get()
     originals = [root] + [
@@ -169,14 +184,18 @@ def export(name: str, root: bpy.types.Object) -> None:
                 bool(mesh and len(mesh.polygons)), f"Empty mesh: {obj.name}"
             )
         copies[obj] = bpy.data.objects.new("Snapshot", mesh)
-    height = grain_map()
-    textured = {
-        m
-        for m in {
-            mat for o in copies.values() if o.data for mat in o.data.materials
+    if textured is None:
+        height = grain_map()
+        textured = {
+            m
+            for m in {
+                mat
+                for o in copies.values()
+                if o.data
+                for mat in o.data.materials
+            }
+            if m and portable_material(m, height)
         }
-        if m and portable_material(m, height)
-    }
     for obj, copy in copies.items():
         label = obj.name
         obj.name = "Source " + label
@@ -205,6 +224,11 @@ def export(name: str, root: bpy.types.Object) -> None:
             < 1e-5,
             f"Transform changed: {copy.name}",
         )
+    return len(copies), len(textured)
+
+
+def export(name: str, root: bpy.types.Object) -> None:
+    count, textured = snapshot(root)
     dest = OUTPUT / f"{name}.glb"
     dest.parent.mkdir(exist_ok=True)
     result = bpy.ops.export_scene.gltf(
@@ -220,9 +244,9 @@ def export(name: str, root: bpy.types.Object) -> None:
     repair_tangents(dest)
     print(
         name,
-        len(copies),
+        count,
         "nodes,",
-        len(textured),
+        textured,
         "textured materials,",
         dest.stat().st_size,
         "bytes",

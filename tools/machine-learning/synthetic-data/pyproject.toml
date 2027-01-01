@@ -1,0 +1,45 @@
+[project]
+name = "robocup-synth"
+version = "0.1.0"
+description = "Render labelled RoboCup scenes with Nyx"
+requires-python = "==3.12.*"
+dependencies = [
+    "moderngl>=5.12,<6",
+    "numpy>=1.26.4,<2.4",
+    "opencv-python-headless==5.1.0.95",
+    "pillow==13.0.0",
+    "pydantic==2.14.4",
+    "pyyaml>=6",
+    "rtree>=1.4,<2",
+    "scipy==1.18.1",
+    "trimesh==5.2.6",
+]
+
+[dependency-groups]
+render = ["gs-nyx==0.2.1", "torch==2.14.0"]
+rocm = ["gs-nyx==0.2.1", "torch==2.14.0+rocm7.2", "triton-rocm"]
+dev = ["pytest>=8", "ruff>=0.15", "ty>=0.0.78"]
+
+[tool.uv]
+conflicts = [[{ group = "render" }, { group = "rocm" }]]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[tool.ty.environment]
+extra-paths = ["../../models/src"]
+
+[[tool.ty.overrides]]
+include = ["robocup_synth/blender/reference.py"]
+# Blender registers these extension modules at import time, without stubs.
+analysis.replace-imports-with-any = ["bpy", "mathutils"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-rocm", group = "rocm" }]
+triton-rocm = { index = "pytorch-rocm" }
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true

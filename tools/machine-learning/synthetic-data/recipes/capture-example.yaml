@@ -1,0 +1,10 @@
+- name: morning
+  venue: {field_id: test, appearance: day, division: small}
+  seed: 1000000
+  per_field: 50
+  balls: [classic, orbit]
+- name: evening
+  venue: {field_id: test, appearance: night, division: small}
+  seed: 2000000
+  per_field: 50
+  balls: [classic, orbit]

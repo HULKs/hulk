@@ -1,0 +1,21 @@
+# Counts are physical scenes per division. Each produces both camera sizes.
+- name: stadium
+  venue: stadium
+  seed: 610000000
+  per_field: 900
+  balls: &match [classic, dleom_football, orbit, bars, tiles, pulse, hoops]
+- name: convention-hall
+  venue: convention-hall
+  seed: 611000000
+  per_field: 900
+  balls: *match
+- name: stadium-mixed
+  venue: stadium
+  seed: 612000000
+  per_field: 600
+  balls: &mixed [classic, polyhaven_football, dleom_football, orbit, bars, tiles, pulse, hoops]
+- name: convention-hall-mixed
+  venue: convention-hall
+  seed: 613000000
+  per_field: 600
+  balls: *mixed

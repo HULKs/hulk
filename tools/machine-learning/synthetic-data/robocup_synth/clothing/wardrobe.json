@@ -1,0 +1,61 @@
+{
+  "shoes": [
+    {"share": 8, "group": "dark", "style": "runner", "colors": {"upper": "17181b", "sole": "e6e5df", "mark": "e4e4e0", "laces": "1b1c1f", "side": "wave"}},
+    {"share": 6, "group": "dark", "style": "trainer", "colors": {"upper": "202329", "sole": "dedcd4", "mark": "d9d9d4", "laces": "dcdcd8", "side": "bars"}},
+    {"share": 6, "group": "dark", "style": "court", "colors": {"upper": "1a1a1c", "sole": "e8e7e1", "mark": "e8e7e2", "laces": "e4e4e0", "side": "bar"}},
+    {"share": 6, "group": "dark", "style": "canvas", "colors": {"upper": "1d1e22", "sole": "e9e7df", "panel": "e6e4dc", "laces": "eceae4", "line": "20222a"}},
+    {"share": 3, "group": "dark", "style": "knit", "colors": {"upper": "24272d", "sole": "e2e1dc", "mark": "3a3f47", "side": "panel"}},
+    {"share": 8, "group": "dark", "style": "runner", "colors": {"upper": "131416", "sole": "1c1d1f", "mark": "4a4d52", "laces": "17181a", "side": "arrow"}},
+    {"share": 6, "group": "dark", "style": "trainer", "colors": {"upper": "26292f", "sole": "2c2e32", "mark": "71767e", "panel": "17191d", "side": "bar"}},
+    {"share": 5, "group": "dark", "style": "leather", "colors": {"upper": "151413", "sole": "121212", "laces": "141312"}},
+    {"share": 5, "group": "dark", "style": "boot", "colors": {"upper": "2a2826", "sole": "191919", "panel": "1a1918", "laces": "3b3430"}},
+    {"share": 4, "group": "dark", "style": "court", "colors": {"upper": "2b3040", "sole": "33353b", "mark": "23262f", "laces": "2a2d36"}},
+    {"share": 10, "group": "light", "style": "court", "colors": {"upper": "e6e5e0", "sole": "e4e2da", "mark": "d2d2cd", "panel": "dddcd6", "laces": "ebeae6", "side": "bar"}},
+    {"share": 6, "group": "light", "style": "runner", "colors": {"upper": "dcdcd8", "sole": "e6e5df", "mark": "30343c", "panel": "c9cac8", "laces": "e2e2de", "side": "wave"}},
+    {"share": 5, "group": "light", "style": "court", "colors": {"upper": "e2e1dc", "sole": "e6e4dd", "mark": "23362c", "panel": "24372d", "laces": "e8e7e2"}},
+    {"share": 5, "group": "light", "style": "trainer", "colors": {"upper": "9a9da1", "sole": "dfded8", "mark": "e4e4e0", "panel": "7e8287", "laces": "b4b6b8", "side": "bars"}},
+    {"share": 4, "group": "light", "style": "canvas", "colors": {"upper": "dedbd0", "sole": "e6e3d8", "panel": "e2dfd4", "laces": "e6e4da", "line": "8a2a2c"}},
+    {"share": 2, "group": "light", "style": "knit", "colors": {"upper": "b8babb", "sole": "e4e3dd", "mark": "8d9093", "side": "panel"}},
+    {"share": 2, "group": "colored", "style": "runner", "colors": {"upper": "1f4fa0", "sole": "e4e3dd", "mark": "e8832a", "laces": "d9d9d4", "side": "wave"}},
+    {"share": 1.5, "group": "colored", "style": "runner", "colors": {"upper": "b5303a", "sole": "e6e4de", "mark": "26282d", "laces": "26282d", "side": "arrow"}},
+    {"share": 1.5, "group": "colored", "style": "trainer", "colors": {"upper": "d6e04a", "sole": "2a2c30", "mark": "20242c", "laces": "20242c", "side": "bars"}},
+    {"share": 1.5, "group": "colored", "style": "canvas", "colors": {"upper": "9c2a30", "sole": "e6e3d8", "panel": "e0ddd2", "laces": "e6e4da"}},
+    {"share": 2.5, "group": "brown", "style": "leather", "colors": {"upper": "5a3a22", "sole": "2c211a", "laces": "3c281a"}},
+    {"share": 2, "group": "brown", "style": "boot", "colors": {"upper": "7a5836", "sole": "3a2c20", "panel": "664728", "laces": "8c6a3c"}}
+  ],
+  "trousers": [
+    {"share": 26, "group": "dark", "look": {"color": "17181b"}},
+    {"share": 14, "group": "dark", "look": {"color": "1f232d"}},
+    {"share": 12, "group": "dark", "look": {"color": "2a2c30", "heather": 0.035}},
+    {"share": 10, "group": "dark", "look": {"color": "20262f", "denim": 0.1}},
+    {"share": 7, "group": "light", "look": {"color": "a89a80"}},
+    {"share": 4, "group": "light", "look": {"color": "8d9094", "heather": 0.035}},
+    {"share": 6, "group": "jeans", "look": {"color": "2c4364", "denim": 0.62}},
+    {"share": 2, "group": "other", "look": {"color": "4a4c38", "cargo": true}}
+  ],
+  "shorts": [
+    {"share": 45, "group": "dark", "look": {"color": "18191c"}},
+    {"share": 25, "group": "dark", "look": {"color": "232a38"}},
+    {"share": 18, "group": "light", "look": {"color": "a1937a", "cargo": true}},
+    {"share": 12, "group": "light", "look": {"color": "7d8186", "heather": 0.035}}
+  ],
+  "tops": [
+    {"share": 20, "look": {"color": "15161a", "accent": "e2e2de", "chest": "emblem", "back": "TEAM"}},
+    {"share": 12, "look": {"color": "17181c", "accent": "d8a13a", "chest": "large"}},
+    {"share": 9, "look": {"color": "1a1b1f", "accent": "46a0c8", "chest": "word", "back": "ROBOTICS"}},
+    {"share": 6, "look": {"color": "1c1d21", "accent": "8d9095"}},
+    {"share": 9, "look": {"color": "1e2740", "accent": "e6e6e2", "chest": "emblem", "back": "CREW"}},
+    {"share": 5, "look": {"color": "33363c", "accent": "c8c9c6", "chest": "large", "heather": 0.035}},
+    {"share": 3, "look": {"color": "24382e", "accent": "e0ddc8", "chest": "word"}},
+    {"share": 3, "look": {"color": "4a1f27", "accent": "e0ddd4", "chest": "emblem"}},
+    {"share": 6, "look": {"color": "85888c", "accent": "26282d", "heather": 0.035, "chest": "large"}},
+    {"share": 6, "look": {"color": "deddd8", "accent": "26304a", "chest": "large"}},
+    {"share": 3, "look": {"color": "d8d5cb", "accent": "2c3a5a", "stripes": true}},
+    {"share": 4, "look": {"color": "a8262c", "accent": "ecebe6", "chest": "word", "sides": true}},
+    {"share": 4, "look": {"color": "23559e", "accent": "ecebe6", "chest": "large", "back": "TEAM"}},
+    {"share": 2, "look": {"color": "1f8a7e", "accent": "ecebe6", "chest": "emblem"}},
+    {"share": 2, "look": {"color": "d2691f", "accent": "202227", "chest": "word"}},
+    {"share": 3, "look": {"color": "1a1b1f", "accent": "c02a30", "vest": "d8432a", "back": "STAFF"}},
+    {"share": 3, "look": {"color": "26282d", "accent": "d8792a", "vest": "e2721e", "back": "REFEREE"}}
+  ]
+}

@@ -1,0 +1,33 @@
+[package]
+name = "pose-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "../../../simulator/build.rs"
+
+[[bin]]
+name = "pose-export"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+simulator-physics = { path = "../../../simulator/physics" }
+booster.workspace = true
+color-eyre.workspace = true
+json5.workspace = true
+kinematics.workspace = true
+linear_algebra.workspace = true
+motion_inference.workspace = true
+nalgebra.workspace = true
+ort = { workspace = true, features = ["download-binaries", "tls-rustls"] }
+rand.workspace = true
+ros-z.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+types.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mujoco-rs = { workspace = true, features = ["download-static-mujoco"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mujoco-rs = { workspace = true, features = ["download-dynamic-mujoco"] }

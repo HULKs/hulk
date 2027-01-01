@@ -1,0 +1,98 @@
+{
+  "joints": [
+    "AAHead_yaw",
+    "Head_pitch",
+    "ALeft_Shoulder_Pitch",
+    "Left_Shoulder_Roll",
+    "Left_Elbow_Pitch",
+    "Left_Elbow_Yaw",
+    "ARight_Shoulder_Pitch",
+    "Right_Shoulder_Roll",
+    "Right_Elbow_Pitch",
+    "Right_Elbow_Yaw",
+    "Left_Hip_Pitch",
+    "Left_Hip_Roll",
+    "Left_Hip_Yaw",
+    "Left_Knee_Pitch",
+    "Left_Ankle_Pitch",
+    "Left_Ankle_Roll",
+    "Right_Hip_Pitch",
+    "Right_Hip_Roll",
+    "Right_Hip_Yaw",
+    "Right_Knee_Pitch",
+    "Right_Ankle_Pitch",
+    "Right_Ankle_Roll"
+  ],
+  "mujoco": "4.2.0",
+  "onnx_runtime": "ORT Build Info: git-branch=rel-1.28.0, git-commit-id=da9b5e3, fp8-kv-cache=1, build type=Release",
+  "radii": [
+    0.075,
+    0.095,
+    0.11,
+    0.105
+  ],
+  "seed": 42,
+  "sha256": "50111070eda97835f290daf0be6fdae28dc17a9715a7758a5bf3f4b5f5808d7a",
+  "versions": {
+    "python": "3.12.13",
+    "numpy": "2.3.5",
+    "scipy": "1.18.1"
+  },
+  "families": [
+    "standing",
+    "walking",
+    "kicking",
+    "falling",
+    "getting_up",
+    "lying",
+    "random"
+  ],
+  "phases": [
+    "steady",
+    "start",
+    "cruise",
+    "stop",
+    "windup",
+    "strike",
+    "follow_through",
+    "recovery",
+    "falling",
+    "getting_up",
+    "lying",
+    "random"
+  ],
+  "splits": [
+    "train",
+    "val",
+    "test"
+  ],
+  "counts": {
+    "train": {
+      "standing": 62,
+      "walking": 1870,
+      "kicking": 3000,
+      "falling": 1249,
+      "getting_up": 1407,
+      "lying": 96,
+      "random": 1920
+    },
+    "val": {
+      "walking": 232,
+      "kicking": 379,
+      "falling": 168,
+      "getting_up": 162,
+      "standing": 5,
+      "lying": 12,
+      "random": 240
+    },
+    "test": {
+      "standing": 6,
+      "walking": 230,
+      "kicking": 372,
+      "falling": 114,
+      "getting_up": 177,
+      "lying": 12,
+      "random": 240
+    }
+  }
+}

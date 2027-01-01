@@ -1,0 +1,2 @@
+[lfs]
+	fetchexclude = tools/models/robocup/**,tools/machine-learning/synthetic-data/assets/**,tools/machine-learning/synthetic-data/poses/*.npz
