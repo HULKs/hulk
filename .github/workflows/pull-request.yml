@@ -54,7 +54,7 @@ jobs:
           # checks whenever we cannot prove the inputs are unchanged.
           if git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet "$BASE" HEAD -- \
             .github/workflows/pull-request.yml flake.nix flake.lock nix/simulator \
-            Cargo.toml Cargo.lock .cargo simulator tools/simulator \
+            Cargo.toml Cargo.lock .cargo simulator tools/simulator tools/machine-learning/konerl/model/meshes \
             crates/booster crates/hsl_network_messages 'crates/ros-z*' \
             etc/parameters etc/neural_networks ':(exclude)*.md'; then
             echo 'unchanged=true' >> "$GITHUB_OUTPUT"
@@ -62,7 +62,7 @@ jobs:
       - name: Fetch simulator test assets
         if: steps.changes.outputs.unchanged != 'true'
         shell: bash
-        run: git lfs pull --include="tools/simulator/assets/**,etc/neural_networks/**"
+        run: git lfs pull --include="tools/simulator/assets/**,tools/machine-learning/konerl/model/meshes/**,etc/neural_networks/**"
       - name: Check external simulator and Booster compatibility
         if: steps.changes.outputs.unchanged != 'true'
         shell: nix develop .#external --no-update-lock-file --command bash -eo pipefail "{0}"
@@ -123,7 +123,7 @@ jobs:
       # Reused runners can retain LFS pointers for files unchanged between refs.
       - name: Check out simulator test assets
         shell: sh
-        run: git lfs checkout 'tools/simulator/assets/*.glb'
+        run: git lfs checkout 'tools/simulator/assets/**' 'tools/machine-learning/konerl/model/meshes/**'
       - name: Test
         run: ./pepsi nextest
       - name: Doctests
