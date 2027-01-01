@@ -109,3 +109,38 @@ from photographs. Use the manufacturer's mechanical descriptions for physics.
 
 Include the applicable manufacturer license and notices when redistributing
 the models or exports.
+
+## RoboCup models
+
+The [generator setup](../machine-learning/synthetic-data/docs/SETUP.md)
+includes the explicit Git LFS pull for [packed masters](robocup). From
+`tools/models`, convert a single source with the same CPU exporter as the
+generator. Each K1, T1 or T2 export also writes a JSON rig description.
+
+```sh
+uv run --locked python -m robot_models.nyx robocup/balls/classic.blend output/classic.glb
+uv run --locked python -m robot_models.nyx robots/k1/k1.blend output/k1.glb
+```
+
+Use metres and Z up for static meshes. Pack all images and keep lighting,
+including ambient occlusion, out of base colour. Use opaque Principled
+materials and unmirrored UV islands. Set the object property `export_name`
+to name the exported mesh and node. Set `bake_size` to the side length in
+pixels to bake base colour, metallic, roughness and normal onto the first
+UV layer. Bake normal strength into the pixels. Unsupported graphs stop
+conversion. Nyx 0.2.1 ignores coat (T2 visor and K1 lens and casing), sheen
+(K1 nylon) and specular level (K1 shin). The converter reports the affected
+materials and retains the corresponding glTF extensions.
+
+After installing the generator's render environment, run from
+`tools/machine-learning/synthetic-data` on a supported GPU. Replace `classic`
+with a manifest model ID or `k1`, `t1` or `t2`.
+
+```sh
+.venv/bin/python -m robocup_synth.blender.compare classic
+```
+
+Open `classic.png` to compare Cycles on the saved source with Nyx on its
+staged GLB. Both use a neutral stepped sky, one camera, the Cycles silhouette
+and Reinhard tone mapping. The view selects one near pose or shoe and hides
+goal drapes. It excludes scene-specific wear, outfits and lighting.
