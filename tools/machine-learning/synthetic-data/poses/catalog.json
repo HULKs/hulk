@@ -25,8 +25,14 @@
   ],
   "mujoco": "4.2.0",
   "onnx_runtime": "ORT Build Info: git-branch=rel-1.28.0, git-commit-id=da9b5e3, fp8-kv-cache=1, build type=Release",
+  "radii": [
+    0.075,
+    0.095,
+    0.11,
+    0.105
+  ],
   "seed": 42,
-  "sha256": "0fe3812f19922712e78e7aa2c69308bf17b8449c6bf9239fc87f8dc2c1815367",
+  "sha256": "50111070eda97835f290daf0be6fdae28dc17a9715a7758a5bf3f4b5f5808d7a",
   "versions": {
     "python": "3.12.13",
     "numpy": "2.3.5",
@@ -64,7 +70,7 @@
     "train": {
       "standing": 62,
       "walking": 1870,
-      "kicking": 2250,
+      "kicking": 3000,
       "falling": 1249,
       "getting_up": 1407,
       "lying": 96,
@@ -72,7 +78,7 @@
     },
     "val": {
       "walking": 232,
-      "kicking": 283,
+      "kicking": 379,
       "falling": 168,
       "getting_up": 162,
       "standing": 5,
@@ -82,7 +88,7 @@
     "test": {
       "standing": 6,
       "walking": 230,
-      "kicking": 279,
+      "kicking": 372,
       "falling": 114,
       "getting_up": 177,
       "lying": 12,

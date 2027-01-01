@@ -4,6 +4,7 @@ import json
 import platform
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from itertools import groupby
 from pathlib import Path
@@ -13,6 +14,7 @@ import scipy
 from scipy.spatial import KDTree
 from scipy.spatial.transform import Rotation
 
+from ..fields import FIELDS
 from ..storage import digest
 from . import DATA, SPLITS, Pose
 from .visual import Rig, transform
@@ -37,6 +39,9 @@ JOINT_Q = slice(7, 29)
 JOINT_V = slice(6, 28)
 BALL_Q = slice(29, 32)
 BALL_V = slice(28, 31)
+FIELD_RADII = [field.ball_radius for field in FIELDS.values()]
+EPISODES_PER_RADIUS = 40  # Ten initializations at each of four frictions.
+STATIC_EPISODES = 120
 
 
 def split(episode: int) -> str:
@@ -192,7 +197,7 @@ def select(rig: Rig, rows: list[dict]) -> list[Pose]:
 
 def static_poses(rig: Rig, rng: np.random.Generator, first: int) -> list[Pose]:
     result = []
-    for i in range(120):
+    for i in range(STATIC_EPISODES):
         episode = first + i
         for kind in ("lying", "random"):
             count = 0
@@ -278,14 +283,14 @@ def distinct(poses: list[Pose]) -> list[Pose]:
     return [pose for i, pose in enumerate(poses) if i not in drop]
 
 
-def verify(poses: list[Pose]) -> None:
+def verify(poses: list[Pose], radii: list[float]) -> None:
     for s in SPLITS:
         pool = [p for p in poses if p.split == s]
         for family in QUOTAS:
             if not any(p.family == family for p in pool):
                 message = f"No {family} poses for {s}"
                 raise ValueError(message)
-        for radius in (0.075, 0.095, 0.11):
+        for radius in radii:
             near = [
                 p
                 for p in pool
@@ -348,6 +353,39 @@ def write_catalog(folder: Path, header: dict, poses: list[Pose]) -> None:
     (folder / "catalog.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
+def episodes(stream: Iterable[str], radii: list[float]) -> Iterator[list[dict]]:
+    if radii[: len(FIELD_RADII)] != FIELD_RADII:
+        message = "Expected the procedural field radii first"
+        raise ValueError(message)
+    groups = groupby(map(json.loads, stream), key=lambda r: r.get("episode"))
+    count = 0
+    for index, radius in enumerate(radii):
+        for _ in range(EPISODES_PER_RADIUS):
+            episode, group = next(groups, (None, ()))
+            rows = list(group)
+            if episode != count or any(r["radius"] != radius for r in rows):
+                message = f"Expected episode {count} at radius {radius}"
+                raise ValueError(message)
+            if index < len(FIELD_RADII):
+                complete = rows[-1]["phase"] == "getting_up"
+            else:
+                # Scheduled kicks end at 2.38 s. Contact can add later ticks.
+                complete = rows[-1]["tick"] >= 1190 and all(
+                    r["phase"] in {"kicking", "strike"} for r in rows
+                )
+                # Leave the static episode IDs and split assignment intact.
+                for row in rows:
+                    row["episode"] += STATIC_EPISODES
+            if not complete:
+                message = f"Truncated or invalid episode {episode}"
+                raise ValueError(message)
+            yield rows
+            count += 1
+    if [r for _, group in groups for r in group] != [{"episodes": count}]:
+        message = "Incomplete simulation"
+        raise ValueError(message)
+
+
 def build(rig_path: Path, raw: Path, output: Path) -> None:
     rig = Rig(rig_path)
     poses = []
@@ -356,24 +394,15 @@ def build(rig_path: Path, raw: Path, output: Path) -> None:
         if tuple(header["joints"]) != rig.names:
             message = "K1 joint order differs from visual rig"
             raise ValueError(message)
-        count = 0
-        for episode, group in groupby(
-            map(json.loads, stream), key=lambda r: r.get("episode")
-        ):
-            rows = list(group)
-            if episode is None and rows == [{"episodes": count}] and count:
-                break
-            if episode != count or rows[-1]["phase"] != "getting_up":
-                message = "Truncated episode"
-                raise ValueError(message)
+        radii = header["radii"]
+        first_static = len(FIELD_RADII) * EPISODES_PER_RADIUS
+        for count, rows in enumerate(episodes(stream, radii), start=1):
             poses.extend(select(rig, rows))
-            count += 1
-        else:
-            message = "Incomplete simulation"
-            raise ValueError(message)
-    poses += static_poses(rig, np.random.default_rng(header["seed"]), count)
+            if count == first_static:
+                rng = np.random.default_rng(header["seed"])
+                poses.extend(static_poses(rig, rng, first_static))
     poses = distinct(poses)
-    verify(poses)
+    verify(poses, radii)
     write_catalog(output, header, poses)
 
 

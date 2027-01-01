@@ -378,6 +378,22 @@ fn actions(rng: &mut StdRng, id: usize) -> [Action; 3] {
     [Action::Walk(walk), kick, Action::Fall(push)]
 }
 
+const FIELD_RADII: [f64; 3] = [0.075, 0.095, 0.11];
+
+fn radii(args: impl Iterator<Item = String>) -> Result<Vec<f64>> {
+    let mut radii = FIELD_RADII.to_vec();
+    for arg in args {
+        let radius: f64 = arg.parse()?;
+        // Two pools must never match the same query (1e-8 m tolerance).
+        ensure!(
+            radius.is_finite() && radius > 0. && radii.iter().all(|r| (r - radius).abs() > 2e-8),
+            "expected a distinct positive ball radius in metres, got {arg}"
+        );
+        radii.push(radius);
+    }
+    Ok(radii)
+}
+
 fn main() -> Result<()> {
     #[derive(Deserialize)]
     struct Motion {
@@ -386,6 +402,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let stops = serde_json::from_slice(&fs::read(args.next().expect("expected rig.json"))?)?;
     let seed: u64 = args.next().unwrap_or_else(|| "42".into()).parse()?;
+    let radii = radii(args)?;
     let mut rng = StdRng::seed_from_u64(seed);
     let base = Path::new("etc/parameters/base");
     let config = fs::read_to_string(base.join("motion_inference.json5"))?;
@@ -404,10 +421,11 @@ fn main() -> Result<()> {
     writeln!(
         export.out,
         "{}",
-        json!({"joints": JOINTS,"seed":seed,"mujoco":mujoco_rs::mujoco_version(),"onnx_runtime":ort::info()})
+        json!({"joints": JOINTS, "seed": seed, "radii": radii,
+               "mujoco": mujoco_rs::mujoco_version(), "onnx_runtime": ort::info()})
     )?;
     let mut id = 0;
-    for radius in [0.075, 0.095, 0.11] {
+    for (index, radius) in radii.into_iter().enumerate() {
         for friction in [1., 1.1, 1.2, 1.3] {
             let mut data = world(radius, friction, &stops)?;
             for _ in 0..10 {
@@ -423,7 +441,9 @@ fn main() -> Result<()> {
                 };
                 // All branches from this initialization keep a common source id.
                 for action in actions(&mut rng, id) {
-                    export.episode(&mut data, id, action, radius, [yaw, pitch])?;
+                    if index < FIELD_RADII.len() || matches!(action, Action::Kick { .. }) {
+                        export.episode(&mut data, id, action, radius, [yaw, pitch])?;
+                    }
                 }
                 id += 1;
             }

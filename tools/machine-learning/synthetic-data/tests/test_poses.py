@@ -1,8 +1,9 @@
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
-from robocup_synth.poses import motion_key, read_catalog
+from robocup_synth.poses import DATA, motion_key, read_catalog
 from robocup_synth.poses.build import (
     decode,
     distinct,
@@ -193,7 +194,8 @@ def test_mirrored_motion_never_crosses_splits() -> None:
     from robocup_synth.scene.observer import measurements
 
     poses = read_catalog().poses
-    verify(list(poses))
+    radii = json.loads((DATA / "catalog.json").read_bytes())["radii"]
+    verify(list(poses), radii)
     owners = {}
     episodes = {}
     bodies = set()

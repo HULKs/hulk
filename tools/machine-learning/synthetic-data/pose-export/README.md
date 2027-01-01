@@ -17,20 +17,31 @@ libclang-dev`, Fedora: `gcc-c++ pkgconf-pkg-config clang-libs`). The first
 build downloads Rust dependencies, MuJoCo and ONNX Runtime. The simulator
 also needs the K1 policies and collision meshes from Git LFS.
 
-From the repository root, with Rust 1.100.0 and uv available,
-run the following commands in Bash. The models lock selects Blender 5.3.0.
+From the repository root, with Rust 1.100.0 and uv available, run this
+Bash block. The models lock selects Blender 5.3.0. To add a ball, append
+its radius in metres to `extra`. Keep the list in order to preserve row IDs.
 
-```sh
+```bash
+(
 set -eu
+extra=(0.105)
 s=tools/machine-learning/synthetic-data
 git lfs pull --include="etc/neural_networks/K1*.onnx,tools/machine-learning/konerl/model/meshes/**,tools/models/robots/k1/**"
 work=$(mktemp -d)
 uv run --managed-python --locked --project tools/models python "$s/pose-export/rig.py" "$work/rig.npz"
-CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo run --locked -p pose-export -- "$work/rig.json" 42 > "$work/episodes.jsonl"
+CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo run --locked -p pose-export -- "$work/rig.json" 42 "${extra[@]}" > "$work/episodes.jsonl"
 (cd "$s" && uv run --managed-python --locked python -m robocup_synth.poses.build "$work/rig.npz" "$work/episodes.jsonl")
 rm "$work"/{rig.json,rig.npz,episodes.jsonl}
 rmdir "$work"
+)
 ```
+
+The three division radii (0.075, 0.095 and 0.110 m) supply episodes
+0–119. Static poses occupy 120–239. Each extra radius adds 40 kick-only
+episodes after these, using the same policy and four floor frictions.
+Each split must retain a strike, a fast foot (≥1.5 m/s) and a fast ball
+(≥1 m/s) within 0.35 m of an ankle for every radius. A failed check
+stops the build before writing the catalog.
 
 The catalog records the seed, versions, joint order and SHA-256. Changes
 to floating-point kernels, policies or solver versions can alter contacts.
