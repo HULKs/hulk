@@ -128,6 +128,39 @@
 
       devShells.${system} = rec {
         default = native-sdk;
+        synth = pkgs.mkShell {
+          packages = with pkgs; [
+            uv git git-lfs rustToolchain pkg-config rustPlatform.bindgenHook
+          ];
+          env = {
+            UV_MANAGED_PYTHON = "1";
+            # The pinned uv predates the emSign root removal in 0.13.4.
+            UV_SYSTEM_CERTS = "true";
+            # The bpy wheel links X11 even for headless exports.
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
+              stdenv.cc.cc.lib
+              zlib
+              vulkan-loader
+              libglvnd
+              libx11
+              libxrender
+              libxfixes
+              libxi
+              libxkbcommon
+              libxext
+              libsm
+              libice
+            ]) + ":/run/opengl-driver/lib";
+            # Select Mesa only for the CPU tests. Rendering uses the host driver.
+            SYNTH_MESA_EGL = "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
+            GLCONTEXT_LINUX_LIBGL = "${pkgs.libglvnd}/lib/libGL.so.1";
+            GLCONTEXT_LINUX_LIBEGL = "${pkgs.libglvnd}/lib/libEGL.so.1";
+          };
+          # Both Vulkan loaders need the host manifests, including Mesa RADV.
+          shellHook = ''
+            export XDG_DATA_DIRS="/run/opengl-driver/share:/usr/share:/etc''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+          '';
+        };
         native-sdk = (pkgs.mkShell.override { stdenv = nativeStdenv; }) {
           strictDeps = true;
           nativeBuildInputs = with pkgs; [
