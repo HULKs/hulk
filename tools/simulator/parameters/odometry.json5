@@ -1,0 +1,5 @@
+{
+  // On the simulated K1 the contact estimator covered about 0.70 m for a
+  // 0.88 m forward walk. Calibrate only the forward axis for this model.
+  translation_scale: [1.2, 1.0],
+}

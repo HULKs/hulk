@@ -1,0 +1,5 @@
+{
+  // RPC deadlines use wall time. A busy host can deschedule inference while
+  // physics waits for the next command and no simulation time elapses.
+  inference_timeout: { secs: 0, nanos: 500000000 },
+}

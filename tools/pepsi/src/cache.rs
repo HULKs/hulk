@@ -32,10 +32,13 @@ pub struct PushArguments {
     token: Option<String>,
 }
 
-const CACHE_PACKAGES: [&str; 7] = [
+const CACHE_PACKAGES: [&str; 10] = [
     ".#packages.x86_64-linux.pepsi^out",
     ".#packages.x86_64-linux.twix^out",
     ".#packages.x86_64-linux.rosz^out",
+    ".#packages.x86_64-linux.simulator-bhuman^*",
+    ".#packages.x86_64-linux.simulator-nubots^*",
+    ".#packages.x86_64-linux.simulator-roboeireann^*",
     ".#packages.x86_64-linux.zenoh-bridge-dds^out",
     ".#packages.aarch64-linux.zenoh-bridge-dds^out",
     ".#packages.aarch64-linux.onnxruntime-jetson^*",
@@ -208,6 +211,9 @@ mod tests {
                 ".#packages.x86_64-linux.pepsi^out",
                 ".#packages.x86_64-linux.twix^out",
                 ".#packages.x86_64-linux.rosz^out",
+                ".#packages.x86_64-linux.simulator-bhuman^*",
+                ".#packages.x86_64-linux.simulator-nubots^*",
+                ".#packages.x86_64-linux.simulator-roboeireann^*",
                 ".#packages.x86_64-linux.zenoh-bridge-dds^out",
                 ".#packages.aarch64-linux.zenoh-bridge-dds^out",
                 ".#packages.aarch64-linux.onnxruntime-jetson^*",
