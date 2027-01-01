@@ -30,6 +30,7 @@ from robocup_synth.render import (
     nyx,
     raster,
 )
+from robocup_synth.render.capture import Projection
 from robocup_synth.scene.schedule import frames
 from scipy.spatial.transform import Rotation
 
@@ -353,6 +354,7 @@ def test_pair_order_and_early_close(
         sharp.draw.side_effect = lambda _i, _c: (
             np.full((2, 2), 1.0),
             np.full((2, 2), 3),
+            None,
         )
         try:
             yield sharp
@@ -373,9 +375,17 @@ def test_pair_order_and_early_close(
         return rgb, {"scale": scale}
 
     monkeypatch.setattr(image, "develop", develop)
-    sequence = capture(prepared, 0)
+
+    def measured(_scene: Scene, projection: Projection) -> tuple:
+        corrected = replace(
+            projection, depth=projection.depth / 2, ids=projection.ids - 1
+        )
+        return corrected.view(projection.rgb), {"meter": {}}
+
+    sequence = capture(prepared, 0, develop=measured)
     first = next(sequence)
     assert first[1].parts[3].name == "hall/lamps"
+    assert np.all(first[1].depth == 0.5) and np.all(first[1].ids == 2)
     sequence.close()
     assert closed == [True]
     renderer.unload_scene.assert_called_once()

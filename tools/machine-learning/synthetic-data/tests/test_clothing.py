@@ -204,6 +204,9 @@ def test_equipment_cache_separates_wear_and_print(tmp_path: Path) -> None:
     clean = ball(asset, day, tmp_path)
     assert clean == ball(asset, replace(day, fade=1), tmp_path)
     assert clean != ball(asset, replace(day, ball_wear=0.1), tmp_path)
+    matte = ball(asset, replace(day, venue="capture"), tmp_path)
+    [panel] = gltf.parts(matte).values()
+    assert matte != clean and panel.pbr["roughnessFactor"] == 1.0
     cut = asset
     one, two = (bib(cut, "cyan", "band", n, tmp_path) for n in (1, 2))
     assert one.read_bytes() != two.read_bytes()

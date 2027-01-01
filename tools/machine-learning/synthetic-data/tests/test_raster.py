@@ -75,7 +75,8 @@ def test_sparse_depth_and_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(raster, "_samples", lambda cam: (cam, texels))
     with raster.batch(scene) as batch:
         for i, (expected, z) in enumerate([(1, 2), (2, 2), (4, 0.05), (0, 20)]):
-            depth, ids = batch.draw(i, camera)
+            depth, ids, surfaces = batch.draw(i, camera)
+            assert surfaces is None
             assert ids[2, 4] == expected
             assert depth[2, 4] == pytest.approx(z, rel=1e-4)
             assert depth.flags.owndata and ids.flags.owndata
@@ -88,7 +89,7 @@ def test_sparse_depth_and_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
         poses[0, :2, :3, :3] *= 100
         for z in (99.9, 99.99):
             poses[0, :2, 2, 3] = z
-            depth, ids = batch.draw(0, camera)
+            depth, ids, surfaces = batch.draw(0, camera)
             if z == 99.9:
                 assert ids[2, 4] == 1
             assert np.all(depth[ids != 0] <= camera.far)

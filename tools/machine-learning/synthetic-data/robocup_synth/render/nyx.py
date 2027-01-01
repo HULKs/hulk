@@ -143,7 +143,12 @@ def _orientation(camera: Camera) -> np.ndarray:
 
 
 def _instance(
-    sdk: Any, item: Instance, scale: float, glow: dict, *, target: bool
+    sdk: Any,
+    item: Instance,
+    scale: float,
+    glow: dict,
+    *,
+    target: bool,
 ) -> Any:
     asset = sdk.InstanceAsset()
     asset.uuid = sdk.generate_uuid()
@@ -178,7 +183,15 @@ def _instance(
 
 def _light(sdk: Any, source: dict) -> Any:
     light = sdk.LightAsset()
-    if source["type"] == "spot":
+    # Survey lamps and ceiling spots are calibrated by on-axis intensity.
+    if source["type"] == "point":
+        light.type = sdk.ELightType.Point
+        light.point_position = sdk.float3_z_up_to_y_up_a(
+            sdk.float3(*source["pos"])
+        )
+        light.point_range = 100.0
+        light.unit = sdk.ELightUnit.Candela
+    elif source["type"] == "spot":
         light.type = sdk.ELightType.Spot
         light.spot_position = sdk.float3_z_up_to_y_up_a(
             sdk.float3(*source["pos"])
@@ -248,6 +261,7 @@ class Bindings:
         self, prepared: PreparedScene, radius: float | None = None
     ) -> None:
         self.targets = radius is not None
+        self.sky_enabled = not self.targets and prepared.layout.capture is None
         self.indices = np.array(
             [
                 i
@@ -256,7 +270,7 @@ class Bindings:
             ],
             dtype=int,
         )
-        if not len(self.indices):
+        if not len(self.indices) and prepared.layout.capture is None:
             message = "No visible meshes"
             raise ValueError(message)
         active = prepared.active[:, self.indices]
@@ -303,6 +317,7 @@ class Bindings:
         scene = sdk.SceneAsset()
         scene.rootFolder = str(folder)
         lighting = prepared.layout.lighting
+        capture = prepared.layout.capture if not self.targets else None
         instances = prepared.layout.instances
         scene.instance_resize(len(self.indices))
         ids = {}
@@ -330,15 +345,26 @@ class Bindings:
         scene.light_resize(len(lighting["lights"]))
         for i, light in enumerate(lighting["lights"]):
             scene.set_light(i, _light(sdk, light))
-        scene.env_map_resize(0 if self.targets else 1)
-        if not self.targets:
+        scene.env_map_resize(int(self.sky_enabled))
+        if self.sky_enabled:
             sky = sdk.EnvironmentMapAsset()
             sky.texture = lighting["path"]
             # The pinned bridge reads panorama rotation in degrees.
             sky.rotation = lighting["rotation"]
             sky.multiplier = lighting["intensity"]
             scene.set_env_map(0, sky)
-        scene.light_field_resize(0)
+        scene.light_field_resize(int(capture is not None))
+        if capture:
+            pose = capture.source_to_field
+            field = sdk.LightFieldAsset()
+            field.type = sdk.ELightFieldType.GaussianField
+            field.uri = str(capture.splat.path.resolve())
+            field.position = sdk.float3_z_up_to_y_up_a(
+                sdk.float3(*pose.translation)
+            )
+            field.rotation = _rotation(sdk, np.asarray(pose.rotation))
+            field.scale = sdk.float3(pose.scale, pose.scale, pose.scale)
+            scene.set_light_field(0, field)
         return scene, ids
 
 

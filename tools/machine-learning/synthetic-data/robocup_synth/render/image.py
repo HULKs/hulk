@@ -328,14 +328,13 @@ HEAD_MS = (
 # fmt: on
 
 
-def _optics(scene: Scene, camera: Camera) -> dict:
+def optics(scene: Scene, camera: Camera) -> tuple[dict, float]:
     pose = scene.camera
     rng = np.random.default_rng([pose.sensor_seed, 4821])
-    # Real edges are about equally wide in pixels at both sizes. Scale lens
-    # blur by picture width, not by focal length, and keep noise per pixel.
+    # Both views use the same lens blur relative to picture width.
     footprint = camera.width / 1280
     # The middle draw is read noise, supplied separately by the ISP.
-    blur, _, vignette = rng.uniform([0.35, 0.5, 0.02], [0.7, 1.1, 0.05])
+    blur, noise, vignette = rng.uniform([0.35, 0.5, 0.02], [0.7, 1.1, 0.05])
     if pose.motion_index < 0:
         length = rng.uniform(0.6, 1.5) * footprint if rng.random() < 0.2 else 0
         angle = rng.uniform(0, np.pi)
@@ -346,7 +345,7 @@ def _optics(scene: Scene, camera: Camera) -> dict:
         "vignette": vignette,
         "motion_length_px": length,
         "motion_angle": angle,
-    }
+    }, float(noise)
 
 
 def _head_motion(scene: Scene, camera: Camera) -> tuple[float, float]:
@@ -362,6 +361,60 @@ def _head_motion(scene: Scene, camera: Camera) -> tuple[float, float]:
         if sweep <= 7 / 216:
             break
     return float(sweep * camera.intrinsics[0, 0]), float(np.arctan2(pitch, yaw))
+
+
+def check_buffers(
+    camera: Camera,
+    scale: int,
+    rgb: np.ndarray,
+    depth: np.ndarray,
+    ids: np.ndarray,
+) -> None:
+    native = render_camera(camera, scale)
+    if rgb.shape != (native.height, native.width, 3) or rgb.dtype != np.uint8:
+        message = "Expected padded 8-bit RGB from the native camera"
+        raise ValueError(message)
+    if depth.shape != (camera.height, camera.width) or ids.shape != depth.shape:
+        message = "Depth and part IDs must match the output projection"
+        raise ValueError(message)
+
+
+def crop(camera: Camera, scale: int, metered: np.ndarray) -> np.ndarray:
+    x, y = sample_map(camera, scale, high=True)
+    crop = cv2.remap(metered, x, y, cv2.INTER_LINEAR)
+    return cv2.resize(
+        crop, (camera.width, camera.height), interpolation=cv2.INTER_AREA
+    )
+
+
+def motion(
+    scene: Scene,
+    camera: Camera,
+    image: np.ndarray,
+    depth: np.ndarray,
+    ids: np.ndarray,
+    parts: dict[int, Part],
+) -> tuple[np.ndarray, dict, float]:
+    seed = scene.camera.sensor_seed
+    ms = (
+        np.random.default_rng([seed, 205]).uniform(4, 16)
+        if scene.camera.motion_index >= 0
+        else 8.0
+    )
+    image, lengths = _moving(scene, camera, image, depth, ids, parts, ms)
+    return image, lengths, ms
+
+
+def sweep(image: np.ndarray, optics: dict) -> np.ndarray:
+    if length := optics["motion_length_px"]:
+        image = cv2.filter2D(image, -1, _kernel(length, optics["motion_angle"]))
+    return image
+
+
+def vignette(x: np.ndarray, optics: dict) -> None:
+    height, width = x.shape[:2]
+    v, u = np.ogrid[-1 : 1 : height * 1j, -1 : 1 : width * 1j]
+    x *= (1 - optics["vignette"] * (u * u + v * v) / 2)[..., None]
 
 
 def sharpening(optics: dict) -> float:
@@ -409,8 +462,7 @@ def _process(rgb: np.ndarray, optics: dict, isp: dict, seed: int) -> np.ndarray:
     wide = image.shape[:2] == (1088, 1280)
     if not wide:
         image = cv2.GaussianBlur(image, (0, 0), sigma)
-    if length := optics["motion_length_px"]:
-        image = cv2.filter2D(image, -1, _kernel(length, optics["motion_angle"]))
+    image = sweep(image, optics)
     if wide:
         # Sweep in pinhole pixels, then apply blur and grain on the sensor.
         image = cv2.GaussianBlur(lens(image), (0, 0), sigma)
@@ -431,9 +483,7 @@ def _process(rgb: np.ndarray, optics: dict, isp: dict, seed: int) -> np.ndarray:
     luma = x @ weights
     detail = luma - cv2.GaussianBlur(luma, (0, 0), isp["sharpen_sigma_px"])
     x += isp["sharpen"] * sharpening(optics) * detail[..., None]
-    height, width = x.shape[:2]
-    v, u = np.ogrid[-1 : 1 : height * 1j, -1 : 1 : width * 1j]
-    x *= (1 - optics["vignette"] * (u * u + v * v) / 2)[..., None]
+    vignette(x, optics)
     sigma = np.sqrt(
         isp["noise_sigma"] ** 2 + isp["shot_noise"] * np.maximum(x, 0)
     )
@@ -466,40 +516,25 @@ def develop(
     parts: dict[int, Part],
 ) -> tuple[np.ndarray, dict]:
     """Meter the native buffer, develop RGB with sharp mid-exposure labels."""
-    native = render_camera(camera, scale)
-    if rgb.shape != (native.height, native.width, 3) or rgb.dtype != np.uint8:
-        message = "Expected padded 8-bit RGB from the native camera"
-        raise ValueError(message)
-    if depth.shape != (camera.height, camera.width) or ids.shape != depth.shape:
-        message = "Depth and part IDs must match the output projection"
-        raise ValueError(message)
+    check_buffers(camera, scale, rgb, depth, ids)
     condition = scene.frame.condition
     small = observer.camera(scene.camera, *VIEWS[0][:2])
     isp = _response(condition, camera.width / 544)
     balance = _balance(condition)
     meter = _meter(rgb, condition, balance, isp)
     metered = _expose(rgb, meter)
-    x, y = sample_map(camera, scale, high=True)
-    crop = cv2.remap(metered, x, y, cv2.INTER_LINEAR)
-    image = cv2.resize(
-        crop, (camera.width, camera.height), interpolation=cv2.INTER_AREA
-    )
+    image = crop(camera, scale, metered)
     seed = scene.camera.sensor_seed
-    ms = (
-        np.random.default_rng([seed, 205]).uniform(4, 16)
-        if scene.camera.motion_index >= 0
-        else 8.0
-    )
-    image, lengths = _moving(scene, camera, image, depth, ids, parts, ms)
+    image, lengths, ms = motion(scene, camera, image, depth, ids, parts)
     exposure = 1 / min(balance)
     table = np.arange(256, dtype=float)[:, None] * exposure * balance
     image = cv2.LUT(
         image, table.clip(0, 255).astype(np.uint8).reshape(256, 1, 3)
     )
-    optics = {}
+    settings = {}
     if isp:
-        optics = _optics(scene, camera)
-        image = _process(image, optics, isp, seed)
+        settings, _ = optics(scene, camera)
+        image = _process(image, settings, isp, seed)
     else:
         image = lens(lens(image), rectify=True)
     return image, {
@@ -508,7 +543,7 @@ def develop(
         "white_balance": balance,
         "exposure_ms": ms,
         "isp": isp,
-        "optics": optics,
+        "optics": settings,
         "focal_544": float(small.intrinsics[0, 0]),
         **lengths,
     }

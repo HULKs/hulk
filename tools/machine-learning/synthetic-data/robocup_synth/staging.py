@@ -171,6 +171,10 @@ def _color_images(tree: dict) -> set[int]:
     return color
 
 
+def roughness_gain(seed: int) -> float:
+    return float(np.random.default_rng([seed, 428]).uniform(0.8, 1.2))
+
+
 class Staging:
     """One scene's texture inventory, backed by the shared run cache."""
 
@@ -185,7 +189,7 @@ class Staging:
         if not tree.get("images") and robot_seed is None:
             return source
         if robot_seed is not None:
-            gain = np.random.default_rng([robot_seed, 428]).uniform(0.8, 1.2)
+            gain = roughness_gain(robot_seed)
             for material in tree["materials"]:
                 pbr = material.setdefault("pbrMetallicRoughness", {})
                 pbr["roughnessFactor"] = min(

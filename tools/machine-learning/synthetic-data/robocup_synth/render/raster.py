@@ -3,13 +3,45 @@
 import threading
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+import trimesh
 
 from ..camera import Camera
 from ..prepared import PreparedScene
 from ..records import VIEWS
+from ..staging import read_glb
+
+# Two low bits of the internal label distinguish surfaces on the same
+# person. The exported IDs still identify whole people.
+SKIN, SHOE = 1, 2
+
+
+@lru_cache(maxsize=32)
+def outfit(path: Path) -> list[tuple[str, np.ndarray, int]]:
+    """Recover garment boundaries from the staged mesh without its texture."""
+    tree, _ = read_glb(path)
+    scene = trimesh.load_scene(path, process=False, skip_materials=True)
+    parts = {}
+    # Outfit meshes may be unnamed. Trimesh assigns keys in primitive order.
+    for key, entry in zip(scene.geometry, tree["meshes"], strict=True):
+        (primitive,) = entry["primitives"]
+        name = tree["materials"][primitive["material"]]["name"]
+        parts[key] = name.rsplit("_", 1)[-1]
+    # Match the node order and transforms of load_mesh in scene.assemble.
+    return [
+        (
+            parts[mesh.metadata["name"]],
+            np.asarray(mesh.vertices),
+            len(mesh.faces),
+        )
+        for mesh in scene.dump()
+        if isinstance(mesh, trimesh.Trimesh)
+    ]
+
 
 _VERTEX = """
 #version 430
@@ -20,7 +52,7 @@ uniform mat4 view;
 layout(std430,binding=1) readonly buffer World { mat4 model[]; };
 uniform int part;
 void main() {
-    gl_Position = (projection * view) * model[part-1]
+    gl_Position = (projection * view) * model[(part >> 2)-1]
                   * instance_matrix * vec4(position, 1.0);
 }
 """
@@ -168,7 +200,9 @@ class Raster:
             )
         return self.targets[key]
 
-    def draw(self, index: int, camera: Camera) -> tuple[np.ndarray, np.ndarray]:
+    def draw(
+        self, index: int, camera: Camera
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         import moderngl as gl
 
         if threading.current_thread() is not self.owner:
@@ -198,8 +232,25 @@ class Raster:
                 self.ctx.disable(gl.CULL_FACE)
             else:
                 self.ctx.enable(gl.CULL_FACE)
-            self.program["part"].value = i + 1
-            self.arrays[item.raster].render(gl.TRIANGLES)
+            label = (i + 1) << 2
+            array = self.arrays[item.raster]
+            if (
+                self.scene.layout.capture
+                and item.part.kind == "person"
+                and item.mesh
+            ):
+                first = 0
+                for name, _, faces in outfit(item.mesh):
+                    tag = {"skin": SKIN, "shoe": SHOE}.get(name, 0)
+                    self.program["part"].value = label | tag
+                    count = 3 * faces
+                    array.render(gl.TRIANGLES, vertices=count, first=first)
+                    first += count
+                if first != array.vertices:
+                    raise ValueError(item.mesh)
+            else:
+                self.program["part"].value = label
+                array.render(gl.TRIANGLES)
 
         for unit, (name, texture) in enumerate(
             (("depths", depths), ("labels", labels), ("texels", texels))
@@ -213,7 +264,11 @@ class Raster:
         self.ctx.memory_barrier()
         pixels = np.empty((camera.height, camera.width, 2), dtype=np.int32)
         output.read_into(pixels)
-        return pixels[:, :, 0].view(np.float32).copy(), pixels[:, :, 1].copy()
+        labels = pixels[:, :, 1]
+        surfaces = (
+            (labels & 3).astype(np.uint8) if self.scene.layout.capture else None
+        )
+        return pixels[:, :, 0].view(np.float32).copy(), labels >> 2, surfaces
 
 
 @contextmanager
@@ -234,4 +289,4 @@ def draw(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Draw a single independent view, as used for calibration."""
     with batch(prepared) as raster:
-        return raster.draw(index, camera)
+        return raster.draw(index, camera)[:2]

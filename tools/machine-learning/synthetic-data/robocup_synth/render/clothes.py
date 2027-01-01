@@ -105,8 +105,13 @@ def bib(cut: Asset, color: str, design: str, number: int, cache: Path) -> Path:
 
 def ball(asset: Asset, condition: Condition, scratch: Path) -> Path:
     wear, seed = condition.ball_wear, condition.seed
-    key = content_key(BUILDER, asset.id, asset.sha256, wear, seed)
+    captured = condition.venue == "capture"
+    key = content_key(BUILDER, asset.id, asset.sha256, wear, seed, captured)
     path = scratch / "balls" / f"{key}.glb"
     if not path.exists():
-        gltf.write(path, match_ball(asset.path, wear, seed))
+        panels = match_ball(asset.path, wear, seed)
+        if captured:
+            for panel in panels:
+                panel.pbr["roughnessFactor"] = 1.0
+        gltf.write(path, panels)
     return path
