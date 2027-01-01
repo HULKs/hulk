@@ -6,13 +6,13 @@ import signal
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
 from ..assets import Asset, Lookup
-from ..inputs import Inputs
+from ..inputs import Captures, Inputs
 from ..records import ROBOTS, Frame, Scene
 from ..render.clothes import clothes
 from .audit import negative
@@ -50,6 +50,7 @@ class Planner:
     lookup: Lookup
     models: dict[str, Geometry]
     clothes: dict[str, Asset]
+    captures: Captures = field(default_factory=dict)
 
     def scene(self, draw: Draw, venue: Venue) -> Scene:
         frame = draw.frame
@@ -69,12 +70,19 @@ class Planner:
             if camera is None:
                 continue
             pose, observer, foot = camera
+            if venue.capture and venue.spec and venue.capture.survey.doubts:
+                from ..captures.review import avoid
+
+                if avoid(venue.capture, venue.spec.appearance, pose):
+                    continue
             robots = tuple(b.robot for b in bodies)
             people = populate(
                 venue,
                 frame,
                 pose,
-                robots,
+                (*robots, observer.robot)
+                if venue.capture and observer
+                else robots,
                 ball,
                 self.clothes,
                 np.random.default_rng([seed, 7140]),
@@ -106,7 +114,11 @@ class Planner:
         for draw in draws:
             condition = draw.frame.condition
             if condition not in venues:
-                venues[condition] = build(draw.frame, self.lookup)
+                venues[condition] = build(
+                    draw.frame,
+                    self.lookup,
+                    self.captures.get(draw.frame.allocation),
+                )
             result = self.scene(draw, venues[condition])
             scenes.append(result)
             if draw.partner:
@@ -117,7 +129,7 @@ class Planner:
 def _planner(inputs: Inputs, cache: Path) -> Planner:
     lookup = inputs.assets.__getitem__
     models = {name: Geometry(model(name, lookup)) for name in ROBOTS}
-    return Planner(lookup, models, clothes(lookup, cache))
+    return Planner(lookup, models, clothes(lookup, cache), inputs.captures)
 
 
 _worker: Planner

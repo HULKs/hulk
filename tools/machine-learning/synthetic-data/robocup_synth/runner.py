@@ -17,7 +17,7 @@ from typing import IO
 from . import population
 from .inputs import Inputs
 from .plan import Batch, Plan, RejectedView, RetryFrame, verify_checkpoint
-from .scene.schedule import BATCH_SIZE
+from .scene.schedule import BATCH_SIZE, CAPTURE_BATCH_SIZE
 from .worker import Worker, WorkerLost
 
 
@@ -75,12 +75,28 @@ def _groups(
 ) -> Generator[tuple[str, ...]]:
     groups = defaultdict(list)
     for frame in plan.frames:
-        groups[frame.group, pairs.get(frame.name)].append(frame.name)
+        name = frame.name
+        # A camera may change volumes, but must never change range owners.
+        history = plan.history.get(name)
+        volume = (
+            history[0]["before_volume"]
+            if history and name not in pairs
+            else plan.volumes.get(name)
+        )
+        groups[frame.group, pairs.get(name), volume].append(name)
     positions = {f.name: i for i, f in enumerate(plan.frames)}
-    for group in groups.values():
-        for names in batched(group, BATCH_SIZE):
+    for (_, _, volume), group in groups.items():
+        size = CAPTURE_BATCH_SIZE if volume else BATCH_SIZE
+        for names in batched(group, size):
             if positions[names[0]] in indices:
-                yield names
+                yield from _volumes(plan, names)
+
+
+def _volumes(plan: Plan, names: tuple[str, ...]) -> Generator[tuple[str, ...]]:
+    volumes = defaultdict(list)
+    for name in names:
+        volumes[plan.volumes.get(name)].append(name)
+    yield from map(tuple, volumes.values())
 
 
 def _pending(
@@ -215,8 +231,9 @@ class _Run:
                 except RejectedView as error:
                     self.reject(batch, names, error)
                 shutil.rmtree(batch.output.parent)
-                if self.pending.intersection(names):
-                    self.todo.appendleft(names)
+                for group in _volumes(self.plan, names):
+                    if self.pending.intersection(group):
+                        self.todo.appendleft(group)
                 if not any(w is planner for _, _, w in self.prepared):
                     self.prepare(planner)
                 if len(self.pending) < before:

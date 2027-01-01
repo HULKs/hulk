@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from math import isclose
 
-from ..fields import FIELDS
+from ..fields import FIELDS, Field
 from ..records import SPLITS, Frame, Robot, Scene
 from .observer import measurements
 from .plays import roles
@@ -24,7 +24,7 @@ def negative(source: Scene, slot: Frame) -> Scene:
     return replace(source, frame=frame, ball=None)
 
 
-def _robot(robot: Robot, frame: Frame) -> None:
+def _robot(robot: Robot, frame: Frame, radius: float) -> None:
     expected = frame.opponent if robot.team == "b" else "K1"
     if robot.model != expected:
         raise ValueError((frame.name, robot.id, robot.model))
@@ -48,7 +48,7 @@ def _robot(robot: Robot, frame: Frame) -> None:
     ):
         raise ValueError((frame.name, robot.id, robot.pose_id))
     if robot.role == "kicker" and not isclose(
-        pose.ball_radius, FIELDS[frame.division].ball_radius, abs_tol=1e-8
+        pose.ball_radius, radius, abs_tol=1e-8
     ):
         raise ValueError((frame.name, pose.ball_radius))
 
@@ -66,7 +66,7 @@ def _observer(robot: Robot, frame: Frame) -> None:
         raise ValueError((frame.name, robot.pose_id))
 
 
-def _scene(scene: Scene) -> None:
+def _scene(scene: Scene, radius: float) -> None:
     frame = scene.frame
     if (
         scene.ball.asset_id if scene.ball else None
@@ -74,7 +74,7 @@ def _scene(scene: Scene) -> None:
         frame.mode in ("positive", "no_robots")
     ):
         raise ValueError((frame.name, frame.ball_asset))
-    if scene.ball and scene.ball.radius != FIELDS[frame.division].ball_radius:
+    if scene.ball and scene.ball.radius != radius:
         raise ValueError((frame.name, scene.ball.radius))
     if scene.observer:
         _observer(scene.observer, frame)
@@ -98,7 +98,7 @@ def _scene(scene: Scene) -> None:
     for i, robot in enumerate(scene.robots):
         if robot.id != f"robot_{i}":
             raise ValueError((frame.name, robot.id))
-        _robot(robot, frame)
+        _robot(robot, frame, radius)
 
 
 def _pair(siblings: list[Scene]) -> None:
@@ -117,7 +117,9 @@ def _pair(siblings: list[Scene]) -> None:
         raise ValueError((source.frame.name, partner.frame.name))
 
 
-def audit(scenes: Sequence[Scene]) -> None:
+def audit(
+    scenes: Sequence[Scene], measured: dict[str, Field] | None = None
+) -> None:
     """Check role, catalog split and per-layout quotas against final records."""
     names = set()
     counts = Counter()
@@ -128,7 +130,12 @@ def audit(scenes: Sequence[Scene]) -> None:
         if frame.name in names:
             raise ValueError(frame.name)
         names.add(frame.name)
-        _scene(scene)
+        field = (measured or {}).get(frame.allocation)
+        if (field is not None) != (frame.condition.venue == "capture") or (
+            field and frame.split != "train"
+        ):
+            raise ValueError(frame.name)
+        _scene(scene, (field or FIELDS[frame.division]).ball_radius)
         layout = group(frame)
         counts[layout[:3]] += 1
         if scene.shoe_pair:

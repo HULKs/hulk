@@ -106,9 +106,15 @@ class Plan:
     scenes: dict[str, str] = field(default_factory=dict)
     history: dict[str, list[dict]] = field(default_factory=dict)
     pending: tuple[str, ...] = ()
+    volumes: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         names = {f.name for f in self.frames}
+        if self.volumes.keys() != {
+            f.name for f in self.frames if f.condition.venue == "capture"
+        }:
+            message = "Missing or unexpected capture volume"
+            raise ValueError(message)
         if (
             not names
             or len(names) != len(self.frames)

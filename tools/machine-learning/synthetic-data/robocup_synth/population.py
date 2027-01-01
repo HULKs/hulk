@@ -12,7 +12,7 @@ from pathlib import Path
 from pydantic import TypeAdapter
 
 from . import MODELS, PROJECT, scene
-from .inputs import Inputs
+from .inputs import Captures, Inputs
 from .plan import Plan, verify_checkpoint
 from .records import ROBOTS, VIEWS, Frame, Scene
 from .scene.schedule import frames
@@ -31,6 +31,7 @@ def runtime_sources() -> list[Path]:
         path
         for path in package.rglob("*.py")
         if path != package / "poses/build.py"
+        and not path.is_relative_to(package / "captures/fit")
         and (
             path.parent != package / "blender"
             or path.name in {"__init__.py", "links.py"}
@@ -134,6 +135,36 @@ def read_scene(path: Path) -> Scene:
     return _SCENE.validate_json(data, strict=True)
 
 
+def _volumes(draws: Sequence[Scene], captures: Captures) -> dict[str, str]:
+    keys = {}
+    for draw in draws:
+        frame = draw.frame
+        if frame.allocation in captures:
+            spec, venue = captures[frame.allocation]
+            selection = venue.select(spec.appearance, draw.camera.position)
+            keys[frame.name] = content_key(
+                selection.field_id,
+                selection.appearance,
+                selection.volume.model_dump(),
+            )
+    return keys
+
+
+def _audit(
+    draws: Sequence[Scene], captures: Captures, plan: Plan | None = None
+) -> None:
+    if not captures:
+        scene.audit(draws)
+        return
+    fields = {
+        name: venue.manifest.field for name, (_, venue) in captures.items()
+    }
+    scene.audit(draws, fields)
+    if plan and plan.volumes != _volumes(draws, captures):
+        message = "Capture volumes do not match frozen cameras"
+        raise ValueError(message)
+
+
 def freeze(
     inputs: Inputs,
     cache: Path,
@@ -146,7 +177,7 @@ def freeze(
         slots = schedule(inputs)
     draws = scene.place(slots, inputs, cache, workers=workers)
     _check_slots(slots, draws)
-    scene.audit(draws)
+    _audit(draws, inputs.captures)
     if keys is None:
         keys = {}
     for draw in draws:
@@ -189,13 +220,20 @@ def open_plan(
             raise ValueError(message)
         draws = load_draws(output, plan)
         _check_slots(slots, draws)
-        scene.audit(draws)
+        _audit(draws, inputs.captures, plan)
         if plan.pending:
             _withdraw(output, plan)
     else:
         keys = {}
         draws = freeze(inputs, cache, slots=slots, workers=workers, keys=keys)
-        plan = Plan(backend, stamp, key, tuple(d.frame for d in draws), keys)
+        plan = Plan(
+            backend,
+            stamp,
+            key,
+            tuple(d.frame for d in draws),
+            keys,
+            volumes=_volumes(draws, inputs.captures),
+        )
         plan.save(output)
     return plan, siblings(draws)
 
@@ -243,7 +281,12 @@ def _withdraw(output: Path, plan: Plan) -> None:
 
 
 def _reserve(plan: Plan, names: tuple[str, ...], failed: str) -> int:
-    venues = {f.name: f.condition.venue for f in plan.frames}
+    venues = {
+        f.name: ("capture", f.allocation)
+        if f.condition.venue == "capture"
+        else f.condition.venue
+        for f in plan.frames
+    }
     counts = Counter(venues.values())
     failures = {
         event["failed"] for events in plan.history.values() for event in events
@@ -276,8 +319,9 @@ def redraw(
     attempt = _reserve(plan, group, failed)
     original = tuple(by_name[name] for name in group)
     cache = output / "cache"
-    if attempt:
-        changed = scene.redraw(original, attempt, read_inputs(output), cache)
+    inputs = read_inputs(output) if attempt or plan.volumes else None
+    if attempt and inputs:
+        changed = scene.redraw(original, attempt, inputs, cache)
         _check_slots([d.frame for d in original], changed)
         if siblings(changed) != siblings(original):
             message = f"Changed shoe partners: {group}"
@@ -292,13 +336,17 @@ def redraw(
                 replace(draw, camera=replace(draw.camera, sensor_seed=seed)),
             )
     by_name.update(zip(group, changed, strict=True))
-    scene.audit(tuple(by_name.values()))
+    captures = inputs.captures if inputs else {}
+    _audit(tuple(by_name.values()), captures)
+    previous_volume = plan.volumes.get(failed)
+    plan.volumes.update(_volumes(changed, captures))
     plan.frames = tuple(d.frame for d in by_name.values())
     for draw in changed:
         plan.scenes[draw.frame.name] = store(cache, draw)
     plan.history.setdefault(group[0], []).append(
         {
             "failed": failed,
+            "before_volume": previous_volume,
             "width": width,
             "reason": reason,
             "before": [[d.frame.seed, d.camera.sensor_seed] for d in original],
@@ -352,5 +400,5 @@ def verify(
     for _ in ordered(_verify_pair, jobs, workers):
         pass
     siblings(draws)
-    scene.audit(draws)
+    _audit(draws, inputs.captures, plan)
     return draws
