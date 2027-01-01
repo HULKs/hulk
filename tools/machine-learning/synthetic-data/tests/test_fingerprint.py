@@ -48,6 +48,7 @@ def test_runtime_imports_are_stamped() -> None:
     }
     assert {
         "robocup_synth.blender.compare",
+        "robocup_synth.captures.fit",
         "robocup_synth.poses.build",
     } <= offline
     for path in sources:
